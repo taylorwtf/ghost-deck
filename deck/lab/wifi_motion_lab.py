@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import collections
 import dataclasses
+import datetime
 import json
 import math
 import os
@@ -40,7 +41,7 @@ import socket
 import stat
 import sys
 import time
-from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Sequence, Tuple
 
 try:
     from deck.lab.runtime import (
@@ -128,6 +129,7 @@ DEFAULT_IFACE = "wlan0"
 DEFAULT_STATE_FILE = str(lab_runtime_path("wifi_motion_lab", "wifi_motion_state.json"))
 DEFAULT_EVENTS_FILE = str(lab_runtime_path("wifi_motion_lab", "wifi_motion_events.jsonl"))
 DEFAULT_LOCKFILE = str(lab_runtime_path("wifi_motion_lab", "wifi_motion_lab.lock"))
+DEFAULT_LTE_STATE_FILE = str(lab_runtime_path("lte_phy_tap", "lte_phy_tap_state.json"))
 
 DEFAULT_POLL_HZ = 2.0
 DEFAULT_STATE_HEARTBEAT_S = 3.0
@@ -149,8 +151,23 @@ DEFAULT_AMBIENT_WARMUP_SAMPLES = 3
 DEFAULT_AMBIENT_SHORT_WINDOW_S = 20.0
 MIN_AMBIENT_BSSIDS = 2
 
+DEFAULT_SECONDARY_MAX_AGE_S = 15.0
+DEFAULT_LTE_VARIANCE_THRESHOLD = 1.5
+DEFAULT_BLE_VARIANCE_THRESHOLD = 2.0
+DEFAULT_MAX_SECONDARY_READ_BYTES = 64 * 1024  # 64 KiB tail read cap per secondary file
+DEFAULT_MAX_SECONDARY_JSONL_RECORDS = 256
+DEFAULT_SECONDARY_WINDOW_MAX_LEN = 64
+DEFAULT_FUSED_MOTION_THRESHOLD = 0.5
+DEFAULT_FUSION_WEIGHTS: Dict[str, float] = {
+    "wifi": 0.60,
+    "lte": 0.25,
+    "ble": 0.15,
+}
+
 MIN_VALID_RSSI_DBM = -120.0
 MAX_VALID_RSSI_DBM = -1.0
+MIN_VALID_LTE_RSSI_DBM = -140.0
+MAX_VALID_LTE_RSSI_DBM = -20.0
 MIN_VALID_NOISE_DBM = -150.0
 MAX_VALID_NOISE_DBM = 0.0
 
@@ -1665,7 +1682,7 @@ def build_summary(
         else:
             stale = True
 
-    return {
+    summary_doc: Dict[str, Any] = {
         "state": state.get("state", "STANDBY"),
         "link_status": state.get("link_status", "STANDBY"),
         "reason": state.get("reason", "UNKNOWN"),
@@ -1696,6 +1713,16 @@ def build_summary(
         "reconnect_count": state.get("reconnect_count"),
         "recent_transitions": transitions,
     }
+    for fusion_key in (
+        "fused_state",
+        "fused_confidence",
+        "lte_variance",
+        "ble_variance",
+        "radio_sources",
+    ):
+        if fusion_key in state:
+            summary_doc[fusion_key] = state[fusion_key]
+    return summary_doc
 
 
 def format_summary(summary: Dict[str, Any], width: Optional[int] = None) -> str:
@@ -1751,6 +1778,16 @@ def format_summary(summary: Dict[str, Any], width: Optional[int] = None) -> str:
             ),
             ("Stats", stats_str),
         ]
+        if "fused_state" in summary:
+            narrow_items.append(
+                (
+                    "Fusion",
+                    f"{_fmt(summary.get('fused_state'))} "
+                    f"(conf={_fmt(summary.get('fused_confidence'))}, "
+                    f"lte_var={_fmt(summary.get('lte_variance'))}, "
+                    f"ble_var={_fmt(summary.get('ble_variance'))})",
+                )
+            )
         lines.extend(render_kv_section(narrow_items, width=w))
     else:
         kv_items = [
@@ -1782,6 +1819,16 @@ def format_summary(summary: Dict[str, Any], width: Optional[int] = None) -> str:
             ),
             ("Stats", stats_str),
         ]
+        if "fused_state" in summary:
+            kv_items.append(
+                (
+                    "Fusion",
+                    f"{_fmt(summary.get('fused_state'))} "
+                    f"(conf={_fmt(summary.get('fused_confidence'))}, "
+                    f"lte_var={_fmt(summary.get('lte_variance'))}, "
+                    f"ble_var={_fmt(summary.get('ble_variance'))})",
+                )
+            )
         lines.extend(render_kv_section(kv_items, width=w, label_width=11))
 
     transitions = summary.get("recent_transitions") or []
@@ -1824,6 +1871,867 @@ def format_summary(summary: Dict[str, Any], width: Optional[int] = None) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Optional embedded read-only LTE & BLE readers and multi-radio fusion
+# ---------------------------------------------------------------------------
+
+
+def _coerce_finite_float(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        fval = float(value)
+        return fval if math.isfinite(fval) else None
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        try:
+            fval = float(raw)
+        except ValueError:
+            return None
+        return fval if math.isfinite(fval) else None
+    return None
+
+
+def _extract_ts_epoch(
+    record: Mapping[str, Any],
+    keys: Sequence[str] = ("ts", "ts_epoch", "rx_ts", "last_frame_ts", "timestamp"),
+) -> Optional[float]:
+    for key in keys:
+        val = record.get(key)
+        if val is None or isinstance(val, bool):
+            continue
+        fval = _coerce_finite_float(val)
+        if fval is not None:
+            return fval
+        if isinstance(val, str):
+            raw = val.strip()
+            if not raw:
+                continue
+            try:
+                iso = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+                dt = datetime.datetime.fromisoformat(iso)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=datetime.timezone.utc)
+                epoch = dt.timestamp()
+                if math.isfinite(epoch):
+                    return epoch
+            except ValueError:
+                continue
+    return None
+
+
+def _sample_variance(values: Sequence[float]) -> Optional[float]:
+    n = len(values)
+    if n < 2:
+        return None
+    mean = sum(values) / n
+    return sum((x - mean) ** 2 for x in values) / (n - 1)
+
+
+def _read_regular_tail_bytes(
+    path: str,
+    max_bytes: int = DEFAULT_MAX_SECONDARY_READ_BYTES,
+) -> Tuple[Optional[bytes], Optional[Tuple[int, int, int]], Optional[str]]:
+    """Read up to ``max_bytes`` from the tail of a regular non-symlink file (read-only).
+
+    Returns ``(data, stat_sig, error_code)`` where ``stat_sig`` is
+    ``(st_ino, st_mtime_ns, st_size)`` and ``error_code`` is None on success.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = -1
+    try:
+        try:
+            fd = os.open(path, flags)
+        except FileNotFoundError:
+            return None, None, "FILE_MISSING"
+        except OSError:
+            return None, None, "UNSAFE_OR_UNREADABLE"
+
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, None, "NON_REGULAR_FILE"
+
+        sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+        truncated = False
+        if st.st_size > max_bytes:
+            os.lseek(fd, st.st_size - max_bytes, os.SEEK_SET)
+            truncated = True
+
+        chunks: List[bytes] = []
+        remaining = max_bytes
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+        if truncated:
+            nl = raw.find(b"\n")
+            if nl >= 0:
+                raw = raw[nl + 1 :]
+        return raw, sig, None
+    except OSError:
+        return None, None, "READ_ERROR"
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _stat_regular_file(path: str) -> Tuple[Optional[Tuple[int, int, int]], Optional[str]]:
+    """Non-following lstat check returning ``((ino, mtime_ns, size), None)`` for regular files."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None, "FILE_MISSING"
+    except OSError:
+        return None, "READ_ERROR"
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None, "NON_REGULAR_FILE"
+    return (st.st_ino, st.st_mtime_ns, st.st_size), None
+
+
+def _parse_json_or_jsonl(
+    raw: bytes,
+    *,
+    max_records: int = DEFAULT_MAX_SECONDARY_JSONL_RECORDS,
+) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]], Optional[str]]:
+    """Parse bytes as either a single JSON object or bounded tail of newline-delimited JSON objects."""
+    text = raw.decode("utf-8", errors="replace").strip()
+    if not text:
+        return None, [], "EMPTY_FILE"
+    try:
+        obj = json.loads(text, parse_constant=_reject_json_constant)
+        if isinstance(obj, dict):
+            return obj, [], None
+    except ValueError:
+        pass
+
+    buf: Deque[Dict[str, Any]] = collections.deque(maxlen=max_records)
+    for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            rec = json.loads(s, parse_constant=_reject_json_constant)
+        except ValueError:
+            continue
+        if isinstance(rec, dict):
+            buf.append(rec)
+    if not buf:
+        return None, [], "MALFORMED_JSON"
+    return None, list(buf), None
+
+
+def _normalize_variance_score(variance: float, threshold: float) -> float:
+    """Map non-negative variance onto a bounded [0.0, 1.0] motion score.
+
+    At ``variance == threshold`` the score is 0.60 (above the 0.50 decision
+    boundary); values above threshold saturate smoothly to 1.0 at 2.5x.
+    """
+    ratio = max(0.0, float(variance)) / max(1e-6, float(threshold))
+    if ratio <= 1.0:
+        return round(min(1.0, 0.6 * ratio), 4)
+    return round(min(1.0, 0.6 + 0.4 * min(1.0, (ratio - 1.0) / 1.5)), 4)
+
+
+class LteStateReader:
+    """Lightweight read-only reader for ``lte_phy_tap_state.json`` and sibling 0xB112 JSONL."""
+
+    def __init__(
+        self,
+        state_file: str,
+        *,
+        max_age_s: float = DEFAULT_SECONDARY_MAX_AGE_S,
+        max_read_bytes: int = DEFAULT_MAX_SECONDARY_READ_BYTES,
+    ) -> None:
+        self.state_file = state_file
+        self.max_age_s = require_positive_float(max_age_s, "secondary_max_age_s")
+        self.max_read_bytes = require_int(max_read_bytes, "max_read_bytes", min_value=1024)
+        self._cached_sig: Optional[Tuple[int, int, int]] = None
+        self._cached_obj: Optional[Dict[str, Any]] = None
+        self._cached_records: List[Dict[str, Any]] = []
+        self._cached_parse_err: Optional[str] = None
+        self._rolling_rssi: Deque[Tuple[float, float]] = collections.deque(
+            maxlen=DEFAULT_SECONDARY_WINDOW_MAX_LEN
+        )
+        self._last_rolling_ts: Optional[float] = None
+
+    def _standby(
+        self,
+        reason: str,
+        *,
+        age_s: Optional[float] = None,
+        sample_count: int = 0,
+        rssi_dbm: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        return {
+            "status": "STANDBY",
+            "reason": reason,
+            "fresh": False,
+            "age_s": age_s,
+            "variance": None,
+            "rssi_dbm": rssi_dbm,
+            "sample_count": sample_count,
+            "source_path": self.state_file,
+        }
+
+    def _read_sibling_phy_tap_rssis(self, cutoff: float) -> List[float]:
+        parent = os.path.dirname(self.state_file)
+        if not parent:
+            return []
+        phy_dir = os.path.join(parent, "phy_tap")
+        try:
+            if not os.path.isdir(phy_dir) or os.path.islink(phy_dir):
+                return []
+            jsonl_files = sorted(
+                os.path.join(phy_dir, name)
+                for name in os.listdir(phy_dir)
+                if name.endswith(".jsonl")
+            )
+        except OSError:
+            return []
+        if not jsonl_files:
+            return []
+
+        rssis: List[float] = []
+        for path in jsonl_files[-2:]:
+            raw, _, err = _read_regular_tail_bytes(path, max_bytes=self.max_read_bytes)
+            if err or raw is None:
+                continue
+            _, records, parse_err = _parse_json_or_jsonl(raw)
+            if parse_err:
+                continue
+            for rec in records:
+                if rec.get("type") != "phy_0xb112" and rec.get("log_code") != "0xB112":
+                    continue
+                ts = _extract_ts_epoch(rec, keys=("rx_ts", "ts_epoch", "ts"))
+                if ts is None or ts < cutoff:
+                    continue
+                rssi = _coerce_finite_float(rec.get("rssi_ant0_dbm"))
+                if rssi is None:
+                    rssi = _coerce_finite_float(rec.get("rssi_dbm"))
+                if rssi is not None and MIN_VALID_LTE_RSSI_DBM <= rssi <= MAX_VALID_LTE_RSSI_DBM:
+                    rssis.append(rssi)
+        return rssis
+
+    def read(self, wall_now: float) -> Dict[str, Any]:
+        sig, stat_err = _stat_regular_file(self.state_file)
+        if stat_err is not None:
+            self._cached_sig = None
+            self._cached_obj = None
+            self._cached_records = []
+            self._cached_parse_err = None
+            return self._standby(f"LTE_{stat_err}")
+
+        if sig != self._cached_sig:
+            raw, new_sig, read_err = _read_regular_tail_bytes(
+                self.state_file, max_bytes=self.max_read_bytes
+            )
+            if read_err is not None or raw is None:
+                self._cached_sig = None
+                return self._standby(f"LTE_{read_err or 'READ_ERROR'}")
+            obj, records, parse_err = _parse_json_or_jsonl(raw)
+            self._cached_sig = new_sig
+            self._cached_obj = obj
+            self._cached_records = records
+            self._cached_parse_err = parse_err
+
+        if self._cached_parse_err is not None:
+            return self._standby(f"LTE_{self._cached_parse_err}")
+
+        cutoff = wall_now - self.max_age_s
+
+        # Direct JSONL file of 0xB112 frames
+        if self._cached_obj is None:
+            rssis: List[float] = []
+            newest_ts: Optional[float] = None
+            for rec in self._cached_records:
+                if (
+                    "type" in rec
+                    and rec.get("type") != "phy_0xb112"
+                    and rec.get("log_code") != "0xB112"
+                ):
+                    continue
+                ts = _extract_ts_epoch(rec, keys=("rx_ts", "ts_epoch", "ts"))
+                if ts is None:
+                    continue
+                if newest_ts is None or ts > newest_ts:
+                    newest_ts = ts
+                if ts < cutoff:
+                    continue
+                rssi = _coerce_finite_float(rec.get("rssi_ant0_dbm"))
+                if rssi is None:
+                    rssi = _coerce_finite_float(rec.get("rssi_dbm"))
+                if rssi is None:
+                    rssi = _coerce_finite_float(rec.get("rssi"))
+                if rssi is not None and MIN_VALID_LTE_RSSI_DBM <= rssi <= MAX_VALID_LTE_RSSI_DBM:
+                    rssis.append(rssi)
+            if newest_ts is None:
+                return self._standby("LTE_NO_TIMESTAMP")
+            age_s = round(max(0.0, wall_now - newest_ts), 2)
+            if newest_ts < cutoff:
+                return self._standby("LTE_STATE_STALE", age_s=age_s)
+            var = _sample_variance(rssis)
+            if var is None:
+                return self._standby(
+                    "LTE_INSUFFICIENT_SAMPLES",
+                    age_s=age_s,
+                    sample_count=len(rssis),
+                    rssi_dbm=round(rssis[-1], 3) if rssis else None,
+                )
+            return {
+                "status": "LIVE",
+                "reason": "OK",
+                "fresh": True,
+                "age_s": age_s,
+                "variance": round(var, 4),
+                "rssi_dbm": round(sum(rssis) / len(rssis), 3),
+                "sample_count": len(rssis),
+                "source_path": self.state_file,
+            }
+
+        # Standard lte_phy_tap_state.json object
+        obj = self._cached_obj
+        raw_status = obj.get("status")
+        if isinstance(raw_status, str) and raw_status.strip().upper() != "LIVE":
+            reason = str(obj.get("reason") or raw_status).strip() or "LTE_STANDBY"
+            return self._standby(reason)
+
+        ts = _extract_ts_epoch(obj, keys=("ts", "ts_epoch", "last_frame_ts"))
+        if ts is None:
+            return self._standby("LTE_NO_TIMESTAMP")
+        age_s = round(max(0.0, wall_now - ts), 2)
+        if ts < cutoff:
+            return self._standby("LTE_STATE_STALE", age_s=age_s)
+
+        # 1. Explicit variance field in state JSON
+        for var_key in ("rssi_var", "lte_variance", "rssi_variance", "variance"):
+            val = _coerce_finite_float(obj.get(var_key))
+            if val is not None and val >= 0.0:
+                rssi = _coerce_finite_float(obj.get("rssi_ant0_dbm"))
+                if rssi is None:
+                    rssi = _coerce_finite_float(obj.get("rssi_dbm"))
+                if rssi is None:
+                    rssi = _coerce_finite_float(obj.get("rssi_mean_dbm"))
+                sample_count = obj.get("sample_count")
+                if not isinstance(sample_count, int) or isinstance(sample_count, bool):
+                    sample_count = obj.get("frames_0xb112")
+                if not isinstance(sample_count, int) or isinstance(sample_count, bool):
+                    sample_count = 1
+                return {
+                    "status": "LIVE",
+                    "reason": "OK",
+                    "fresh": True,
+                    "age_s": age_s,
+                    "variance": round(val, 4),
+                    "rssi_dbm": round(rssi, 3) if rssi is not None else None,
+                    "sample_count": max(0, sample_count),
+                    "source_path": self.state_file,
+                }
+
+        # 2. Explicit rssi_samples array in state JSON
+        raw_samples = obj.get("rssi_samples")
+        if isinstance(raw_samples, list):
+            vals = []
+            for item in raw_samples:
+                v = _coerce_finite_float(item)
+                if v is not None and MIN_VALID_LTE_RSSI_DBM <= v <= MAX_VALID_LTE_RSSI_DBM:
+                    vals.append(v)
+            var = _sample_variance(vals)
+            if var is not None:
+                return {
+                    "status": "LIVE",
+                    "reason": "OK",
+                    "fresh": True,
+                    "age_s": age_s,
+                    "variance": round(var, 4),
+                    "rssi_dbm": round(sum(vals) / len(vals), 3),
+                    "sample_count": len(vals),
+                    "source_path": self.state_file,
+                }
+
+        # 3. Sibling phy_tap/*.jsonl 0xB112 records (standard lte_phy_tap.py layout)
+        sibling_rssis = self._read_sibling_phy_tap_rssis(cutoff)
+        if len(sibling_rssis) >= 2:
+            var = _sample_variance(sibling_rssis)
+            if var is not None:
+                return {
+                    "status": "LIVE",
+                    "reason": "OK",
+                    "fresh": True,
+                    "age_s": age_s,
+                    "variance": round(var, 4),
+                    "rssi_dbm": round(sum(sibling_rssis) / len(sibling_rssis), 3),
+                    "sample_count": len(sibling_rssis),
+                    "source_path": self.state_file,
+                }
+
+        # 4. Inline single RSSI sample tracked in bounded rolling window across ticks
+        inline_rssi = _coerce_finite_float(obj.get("rssi_ant0_dbm"))
+        if inline_rssi is None:
+            inline_rssi = _coerce_finite_float(obj.get("rssi_dbm"))
+        if inline_rssi is not None and MIN_VALID_LTE_RSSI_DBM <= inline_rssi <= MAX_VALID_LTE_RSSI_DBM:
+            while self._rolling_rssi and self._rolling_rssi[0][0] < cutoff:
+                self._rolling_rssi.popleft()
+            if self._last_rolling_ts is None or ts > self._last_rolling_ts:
+                self._rolling_rssi.append((ts, inline_rssi))
+                self._last_rolling_ts = ts
+            vals = [v for _, v in self._rolling_rssi]
+            var = _sample_variance(vals)
+            if var is not None:
+                return {
+                    "status": "LIVE",
+                    "reason": "OK",
+                    "fresh": True,
+                    "age_s": age_s,
+                    "variance": round(var, 4),
+                    "rssi_dbm": round(sum(vals) / len(vals), 3),
+                    "sample_count": len(vals),
+                    "source_path": self.state_file,
+                }
+            return self._standby(
+                "LTE_INSUFFICIENT_SAMPLES",
+                age_s=age_s,
+                sample_count=len(vals),
+                rssi_dbm=round(inline_rssi, 3),
+            )
+
+        return self._standby(
+            "LTE_INSUFFICIENT_SAMPLES",
+            age_s=age_s,
+            sample_count=len(sibling_rssis),
+            rssi_dbm=round(sibling_rssis[-1], 3) if sibling_rssis else None,
+        )
+
+
+class BleStateReader:
+    """Lightweight read-only reader for optional BLE JSONL or state JSON telemetry."""
+
+    def __init__(
+        self,
+        state_file: str,
+        *,
+        max_age_s: float = DEFAULT_SECONDARY_MAX_AGE_S,
+        max_read_bytes: int = DEFAULT_MAX_SECONDARY_READ_BYTES,
+    ) -> None:
+        self.state_file = state_file
+        self.max_age_s = require_positive_float(max_age_s, "secondary_max_age_s")
+        self.max_read_bytes = require_int(max_read_bytes, "max_read_bytes", min_value=1024)
+        self._cached_sig: Optional[Tuple[int, int, int]] = None
+        self._cached_obj: Optional[Dict[str, Any]] = None
+        self._cached_records: List[Dict[str, Any]] = []
+        self._cached_parse_err: Optional[str] = None
+        self._rolling_rssi: Deque[Tuple[float, float]] = collections.deque(
+            maxlen=DEFAULT_SECONDARY_WINDOW_MAX_LEN
+        )
+        self._last_rolling_ts: Optional[float] = None
+
+    def _standby(
+        self,
+        reason: str,
+        *,
+        age_s: Optional[float] = None,
+        sample_count: int = 0,
+        device_count: int = 0,
+    ) -> Dict[str, Any]:
+        return {
+            "status": "STANDBY",
+            "reason": reason,
+            "fresh": False,
+            "age_s": age_s,
+            "variance": None,
+            "sample_count": sample_count,
+            "device_count": device_count,
+            "source_path": self.state_file,
+        }
+
+    @staticmethod
+    def _extract_device_key(rec: Mapping[str, Any]) -> Optional[str]:
+        for key in ("mac", "addr", "address", "device_id", "id"):
+            val = rec.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip().lower()
+        return None
+
+    def _compute_records_result(
+        self, records: Sequence[Dict[str, Any]], wall_now: float, cutoff: float
+    ) -> Dict[str, Any]:
+        newest_ts: Optional[float] = None
+        latest_explicit_var: Optional[Tuple[float, float, int]] = None
+        per_device: Dict[str, List[float]] = {}
+        anon_rssis: List[float] = []
+
+        for rec in records:
+            ts = _extract_ts_epoch(rec)
+            if ts is None:
+                continue
+            if newest_ts is None or ts > newest_ts:
+                newest_ts = ts
+            if ts < cutoff:
+                continue
+            raw_status = rec.get("status")
+            if isinstance(raw_status, str) and raw_status.strip().upper() != "LIVE":
+                continue
+
+            for var_key in ("rssi_var", "ble_variance", "variance"):
+                v = _coerce_finite_float(rec.get(var_key))
+                if v is not None and v >= 0.0:
+                    dev_cnt = rec.get("device_count")
+                    if not isinstance(dev_cnt, int) or isinstance(dev_cnt, bool):
+                        dev_cnt = 1
+                    if latest_explicit_var is None or ts >= latest_explicit_var[0]:
+                        latest_explicit_var = (ts, v, max(0, dev_cnt))
+                    break
+
+            rssi = _coerce_finite_float(rec.get("rssi_dbm"))
+            if rssi is None:
+                rssi = _coerce_finite_float(rec.get("rssi"))
+            if rssi is not None and is_valid_rssi(rssi):
+                dev_key = self._extract_device_key(rec)
+                if dev_key is not None:
+                    per_device.setdefault(dev_key, []).append(rssi)
+                else:
+                    anon_rssis.append(rssi)
+
+        if newest_ts is None:
+            return self._standby("BLE_NO_TIMESTAMP")
+        age_s = round(max(0.0, wall_now - newest_ts), 2)
+        if newest_ts < cutoff:
+            return self._standby("BLE_STATE_STALE", age_s=age_s)
+
+        if latest_explicit_var is not None:
+            _, v, dev_cnt = latest_explicit_var
+            return {
+                "status": "LIVE",
+                "reason": "OK",
+                "fresh": True,
+                "age_s": age_s,
+                "variance": round(v, 4),
+                "sample_count": len(records),
+                "device_count": dev_cnt,
+                "source_path": self.state_file,
+            }
+
+        dev_vars: List[float] = []
+        total_samples = 0
+        for vals in per_device.values():
+            total_samples += len(vals)
+            v = _sample_variance(vals)
+            if v is not None:
+                dev_vars.append(v)
+
+        if dev_vars:
+            agg_var = sum(dev_vars) / len(dev_vars)
+            return {
+                "status": "LIVE",
+                "reason": "OK",
+                "fresh": True,
+                "age_s": age_s,
+                "variance": round(agg_var, 4),
+                "sample_count": total_samples,
+                "device_count": len(per_device),
+                "source_path": self.state_file,
+            }
+
+        if len(anon_rssis) >= 2:
+            v = _sample_variance(anon_rssis)
+            if v is not None:
+                return {
+                    "status": "LIVE",
+                    "reason": "OK",
+                    "fresh": True,
+                    "age_s": age_s,
+                    "variance": round(v, 4),
+                    "sample_count": len(anon_rssis),
+                    "device_count": 1,
+                    "source_path": self.state_file,
+                }
+
+        return self._standby(
+            "BLE_INSUFFICIENT_SAMPLES",
+            age_s=age_s,
+            sample_count=total_samples + len(anon_rssis),
+            device_count=len(per_device),
+        )
+
+    def read(self, wall_now: float) -> Dict[str, Any]:
+        sig, stat_err = _stat_regular_file(self.state_file)
+        if stat_err is not None:
+            self._cached_sig = None
+            self._cached_obj = None
+            self._cached_records = []
+            self._cached_parse_err = None
+            return self._standby(f"BLE_{stat_err}")
+
+        if sig != self._cached_sig:
+            raw, new_sig, read_err = _read_regular_tail_bytes(
+                self.state_file, max_bytes=self.max_read_bytes
+            )
+            if read_err is not None or raw is None:
+                self._cached_sig = None
+                return self._standby(f"BLE_{read_err or 'READ_ERROR'}")
+            obj, records, parse_err = _parse_json_or_jsonl(raw)
+            self._cached_sig = new_sig
+            self._cached_obj = obj
+            self._cached_records = records
+            self._cached_parse_err = parse_err
+
+        if self._cached_parse_err is not None:
+            return self._standby(f"BLE_{self._cached_parse_err}")
+
+        cutoff = wall_now - self.max_age_s
+
+        if self._cached_obj is None:
+            return self._compute_records_result(self._cached_records, wall_now, cutoff)
+
+        obj = self._cached_obj
+        raw_status = obj.get("status")
+        if isinstance(raw_status, str) and raw_status.strip().upper() != "LIVE":
+            reason = str(obj.get("reason") or raw_status).strip() or "BLE_STANDBY"
+            return self._standby(reason)
+
+        ts = _extract_ts_epoch(obj)
+        if ts is None:
+            return self._standby("BLE_NO_TIMESTAMP")
+        age_s = round(max(0.0, wall_now - ts), 2)
+        if ts < cutoff:
+            return self._standby("BLE_STATE_STALE", age_s=age_s)
+
+        for var_key in ("rssi_var", "ble_variance", "variance"):
+            v = _coerce_finite_float(obj.get(var_key))
+            if v is not None and v >= 0.0:
+                dev_cnt = obj.get("device_count")
+                if not isinstance(dev_cnt, int) or isinstance(dev_cnt, bool):
+                    dev_cnt = 1
+                sample_cnt = obj.get("sample_count")
+                if not isinstance(sample_cnt, int) or isinstance(sample_cnt, bool):
+                    sample_cnt = 1
+                return {
+                    "status": "LIVE",
+                    "reason": "OK",
+                    "fresh": True,
+                    "age_s": age_s,
+                    "variance": round(v, 4),
+                    "sample_count": max(0, sample_cnt),
+                    "device_count": max(0, dev_cnt),
+                    "source_path": self.state_file,
+                }
+
+        raw_samples = obj.get("rssi_samples")
+        if isinstance(raw_samples, list):
+            vals = [v for item in raw_samples if (v := _coerce_finite_float(item)) is not None and is_valid_rssi(v)]
+            var = _sample_variance(vals)
+            if var is not None:
+                return {
+                    "status": "LIVE",
+                    "reason": "OK",
+                    "fresh": True,
+                    "age_s": age_s,
+                    "variance": round(var, 4),
+                    "sample_count": len(vals),
+                    "device_count": 1,
+                    "source_path": self.state_file,
+                }
+
+        inline_rssi = _coerce_finite_float(obj.get("rssi_dbm"))
+        if inline_rssi is None:
+            inline_rssi = _coerce_finite_float(obj.get("rssi"))
+        if inline_rssi is not None and is_valid_rssi(inline_rssi):
+            while self._rolling_rssi and self._rolling_rssi[0][0] < cutoff:
+                self._rolling_rssi.popleft()
+            if self._last_rolling_ts is None or ts > self._last_rolling_ts:
+                self._rolling_rssi.append((ts, inline_rssi))
+                self._last_rolling_ts = ts
+            vals = [v for _, v in self._rolling_rssi]
+            var = _sample_variance(vals)
+            if var is not None:
+                return {
+                    "status": "LIVE",
+                    "reason": "OK",
+                    "fresh": True,
+                    "age_s": age_s,
+                    "variance": round(var, 4),
+                    "sample_count": len(vals),
+                    "device_count": 1,
+                    "source_path": self.state_file,
+                }
+            return self._standby("BLE_INSUFFICIENT_SAMPLES", age_s=age_s, sample_count=len(vals))
+
+        return self._standby("BLE_INSUFFICIENT_SAMPLES", age_s=age_s)
+
+
+def compute_radio_fusion(
+    wifi_res: Mapping[str, Any],
+    *,
+    wifi_variance_threshold: float = DEFAULT_VARIANCE_THRESHOLD,
+    wifi_z_threshold: float = DEFAULT_Z_THRESHOLD,
+    lte_reading: Optional[Mapping[str, Any]] = None,
+    ble_reading: Optional[Mapping[str, Any]] = None,
+    lte_variance_threshold: float = DEFAULT_LTE_VARIANCE_THRESHOLD,
+    ble_variance_threshold: float = DEFAULT_BLE_VARIANCE_THRESHOLD,
+    weights: Mapping[str, float] = DEFAULT_FUSION_WEIGHTS,
+    motion_threshold: float = DEFAULT_FUSED_MOTION_THRESHOLD,
+) -> Dict[str, Any]:
+    """Compute weighted multi-radio fusion across Wi-Fi and optional fresh LTE/BLE sources.
+
+    Degrades cleanly to Wi-Fi-only whenever secondary sources are disabled, absent,
+    in STANDBY, or stale. Never synthesizes telemetry when all sources are STANDBY.
+    """
+    wifi_live = (
+        wifi_res.get("link_status") == "LIVE"
+        and wifi_res.get("state") != "STANDBY"
+        and wifi_res.get("warmup_complete") is not False
+    )
+    wifi_var = _coerce_finite_float(wifi_res.get("variance"))
+    wifi_z = _coerce_finite_float(wifi_res.get("z_score"))
+    wifi_score: Optional[float] = None
+    if wifi_live:
+        var_ratio = (
+            max(0.0, wifi_var) / max(1e-6, wifi_variance_threshold)
+            if wifi_var is not None
+            else 0.0
+        )
+        z_ratio = (
+            abs(wifi_z) / max(1e-6, wifi_z_threshold)
+            if wifi_z is not None
+            else 0.0
+        )
+        raw_ratio = max(var_ratio, z_ratio)
+        if raw_ratio <= 1.0:
+            score = min(1.0, 0.6 * raw_ratio)
+        else:
+            score = min(1.0, 0.6 + 0.4 * min(1.0, (raw_ratio - 1.0) / 1.5))
+        if wifi_res.get("state") == "MOTION" and score < 0.55:
+            score = 0.55
+        wifi_score = round(score, 4)
+
+    lte_live = (
+        lte_reading is not None
+        and lte_reading.get("status") == "LIVE"
+        and bool(lte_reading.get("fresh"))
+        and _coerce_finite_float(lte_reading.get("variance")) is not None
+    )
+    lte_var = _coerce_finite_float(lte_reading.get("variance")) if lte_live and lte_reading else None
+    lte_score = (
+        _normalize_variance_score(lte_var, lte_variance_threshold)
+        if lte_live and lte_var is not None
+        else None
+    )
+
+    ble_live = (
+        ble_reading is not None
+        and ble_reading.get("status") == "LIVE"
+        and bool(ble_reading.get("fresh"))
+        and _coerce_finite_float(ble_reading.get("variance")) is not None
+    )
+    ble_var = _coerce_finite_float(ble_reading.get("variance")) if ble_live and ble_reading else None
+    ble_score = (
+        _normalize_variance_score(ble_var, ble_variance_threshold)
+        if ble_live and ble_var is not None
+        else None
+    )
+
+    active_base_weights: Dict[str, float] = {}
+    if wifi_live and wifi_score is not None:
+        active_base_weights["wifi"] = max(0.0, float(weights.get("wifi", 0.60)))
+    if lte_live and lte_score is not None:
+        active_base_weights["lte"] = max(0.0, float(weights.get("lte", 0.25)))
+    if ble_live and ble_score is not None:
+        active_base_weights["ble"] = max(0.0, float(weights.get("ble", 0.15)))
+
+    total_w = sum(active_base_weights.values())
+    norm_weights: Dict[str, float] = {
+        k: (v / total_w) if total_w > 0.0 else 0.0
+        for k, v in active_base_weights.items()
+    }
+
+    if total_w <= 0.0:
+        fused_confidence: Optional[float] = None
+        fused_state = "STANDBY"
+    else:
+        scores_by_src = {"wifi": wifi_score, "lte": lte_score, "ble": ble_score}
+        weighted_sum = sum(
+            norm_weights[k] * float(scores_by_src[k])  # type: ignore[arg-type]
+            for k in norm_weights
+        )
+        fused_confidence = round(max(0.0, min(1.0, weighted_sum)), 4)
+        fused_state = "MOTION" if fused_confidence >= motion_threshold else "STILL"
+
+    radio_sources: Dict[str, Any] = {
+        "wifi": {
+            "status": "LIVE" if wifi_live else "STANDBY",
+            "reason": wifi_res.get("reason", "UNKNOWN"),
+            "fresh": wifi_live,
+            "variance": wifi_var,
+            "z_score": wifi_z,
+            "score": wifi_score,
+            "weight": round(norm_weights.get("wifi", 0.0), 4),
+        },
+        "lte": (
+            {
+                "status": "DISABLED",
+                "reason": "NOT_CONFIGURED",
+                "fresh": False,
+                "age_s": None,
+                "variance": None,
+                "sample_count": 0,
+                "score": None,
+                "weight": 0.0,
+            }
+            if lte_reading is None
+            else {
+                "status": lte_reading.get("status", "STANDBY"),
+                "reason": lte_reading.get("reason", "UNKNOWN"),
+                "fresh": bool(lte_reading.get("fresh", False)),
+                "age_s": lte_reading.get("age_s"),
+                "variance": lte_var,
+                "sample_count": lte_reading.get("sample_count", 0),
+                "score": lte_score,
+                "weight": round(norm_weights.get("lte", 0.0), 4),
+            }
+        ),
+        "ble": (
+            {
+                "status": "DISABLED",
+                "reason": "NOT_CONFIGURED",
+                "fresh": False,
+                "age_s": None,
+                "variance": None,
+                "sample_count": 0,
+                "device_count": 0,
+                "score": None,
+                "weight": 0.0,
+            }
+            if ble_reading is None
+            else {
+                "status": ble_reading.get("status", "STANDBY"),
+                "reason": ble_reading.get("reason", "UNKNOWN"),
+                "fresh": bool(ble_reading.get("fresh", False)),
+                "age_s": ble_reading.get("age_s"),
+                "variance": ble_var,
+                "sample_count": ble_reading.get("sample_count", 0),
+                "device_count": ble_reading.get("device_count", 0),
+                "score": ble_score,
+                "weight": round(norm_weights.get("ble", 0.0), 4),
+            }
+        ),
+    }
+
+    return {
+        "fused_state": fused_state,
+        "fused_confidence": fused_confidence,
+        "lte_variance": lte_var,
+        "ble_variance": ble_var,
+        "radio_sources": radio_sources,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Main daemon runner
 # ---------------------------------------------------------------------------
 
@@ -1844,6 +2752,11 @@ class WifiMotionLabDaemon:
         monotonic_fn: Callable[[], float] = time.monotonic,
         wall_time_fn: Callable[[], float] = time.time,
         sleep_fn: Callable[[float], None] = time.sleep,
+        lte_state_file: Optional[str] = None,
+        ble_state_file: Optional[str] = None,
+        secondary_max_age_s: float = DEFAULT_SECONDARY_MAX_AGE_S,
+        lte_variance_threshold: float = DEFAULT_LTE_VARIANCE_THRESHOLD,
+        ble_variance_threshold: float = DEFAULT_BLE_VARIANCE_THRESHOLD,
     ) -> None:
         validated_poll_hz = require_positive_float(poll_hz, "poll_hz")
         validated_state_heartbeat_s = require_non_negative_float(
@@ -1854,6 +2767,15 @@ class WifiMotionLabDaemon:
         )
         validated_recent_obs_max_len = require_int(
             recent_obs_max_len, "recent_obs_max_len", min_value=1
+        )
+        validated_secondary_max_age_s = require_positive_float(
+            secondary_max_age_s, "secondary_max_age_s"
+        )
+        validated_lte_var_threshold = require_positive_float(
+            lte_variance_threshold, "lte_variance_threshold"
+        )
+        validated_ble_var_threshold = require_positive_float(
+            ble_variance_threshold, "ble_variance_threshold"
         )
         self.sampler = sampler
         self.detector = detector
@@ -1868,6 +2790,23 @@ class WifiMotionLabDaemon:
         self._monotonic = monotonic_fn
         self._wall_time = wall_time_fn
         self._sleep = sleep_fn
+
+        lte_path = lte_state_file.strip() if isinstance(lte_state_file, str) and lte_state_file.strip() else None
+        ble_path = ble_state_file.strip() if isinstance(ble_state_file, str) and ble_state_file.strip() else None
+        self._lte_reader: Optional[LteStateReader] = (
+            LteStateReader(lte_path, max_age_s=validated_secondary_max_age_s)
+            if lte_path is not None
+            else None
+        )
+        self._ble_reader: Optional[BleStateReader] = (
+            BleStateReader(ble_path, max_age_s=validated_secondary_max_age_s)
+            if ble_path is not None
+            else None
+        )
+        self._fusion_enabled: bool = (self._lte_reader is not None or self._ble_reader is not None)
+        self._lte_variance_threshold: float = validated_lte_var_threshold
+        self._ble_variance_threshold: float = validated_ble_var_threshold
+        self._last_fused_state: Optional[str] = None
 
         self._stop = False
         self.samples_total = 0
@@ -2043,6 +2982,30 @@ class WifiMotionLabDaemon:
             if extra in res:
                 state_doc[extra] = res[extra]
 
+        fused_state_changed = False
+        if self._fusion_enabled:
+            lte_reading = self._lte_reader.read(wall_now) if self._lte_reader is not None else None
+            ble_reading = self._ble_reader.read(wall_now) if self._ble_reader is not None else None
+            fusion = compute_radio_fusion(
+                res,
+                wifi_variance_threshold=self.detector.cfg.variance_threshold,
+                wifi_z_threshold=self.detector.cfg.z_threshold,
+                lte_reading=lte_reading,
+                ble_reading=ble_reading,
+                lte_variance_threshold=self._lte_variance_threshold,
+                ble_variance_threshold=self._ble_variance_threshold,
+            )
+            state_doc["fused_state"] = fusion["fused_state"]
+            state_doc["fused_confidence"] = fusion["fused_confidence"]
+            state_doc["lte_variance"] = fusion["lte_variance"]
+            state_doc["ble_variance"] = fusion["ble_variance"]
+            state_doc["radio_sources"] = fusion["radio_sources"]
+            fused_state_changed = (
+                self._last_fused_state is not None
+                and fusion["fused_state"] != self._last_fused_state
+            )
+            self._last_fused_state = fusion["fused_state"]
+
         prev_event_log_status = self._event_log_status
         prev_event_log_error = self._event_log_error
         if res["state_changed"]:
@@ -2101,6 +3064,7 @@ class WifiMotionLabDaemon:
         should_write_state = (
             self._last_state_write_mono is None
             or res["state_changed"]
+            or fused_state_changed
             or event_log_changed
             or (mono_now - self._last_state_write_mono) >= self.state_heartbeat_s
         )
@@ -2273,6 +3237,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Minimum interval in seconds between active SCAN triggers in unassociated mode (default: 5.0)",
     )
     p.add_argument(
+        "--fuse-lte-state",
+        action="store_true",
+        help="Opt-in read-only LTE 0xB112 fusion using default lte_phy_tap_state.json (overridden by --lte-state-file)",
+    )
+    p.add_argument(
+        "--lte-state-file",
+        default=None,
+        help="Optional read-only path to lte_phy_tap_state.json (or 0xB112 JSONL) for multi-radio fusion",
+    )
+    p.add_argument(
+        "--ble-state-file",
+        default=None,
+        help="Optional read-only path to BLE JSONL or state JSON file for multi-radio fusion",
+    )
+    p.add_argument(
+        "--secondary-max-age-s",
+        type=argparse_positive_float,
+        default=DEFAULT_SECONDARY_MAX_AGE_S,
+        help="Max age in seconds before LTE/BLE secondary telemetry is treated as stale (default: 15.0)",
+    )
+    p.add_argument(
         "--duration-s",
         type=argparse_non_negative_float,
         default=None,
@@ -2350,6 +3335,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         max_total_bytes=args.max_events_bytes,
         backup_count=args.backup_count,
     )
+    lte_state_file = args.lte_state_file
+    if not lte_state_file and args.fuse_lte_state:
+        lte_state_file = DEFAULT_LTE_STATE_FILE
+
     daemon = WifiMotionLabDaemon(
         sampler=sampler,
         detector=detector,
@@ -2358,6 +3347,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         poll_hz=args.poll_hz,
         log_samples=not args.transitions_only,
         state_heartbeat_s=args.state_heartbeat_s,
+        lte_state_file=lte_state_file,
+        ble_state_file=args.ble_state_file,
+        secondary_max_age_s=args.secondary_max_age_s,
     )
 
     def _handle_sig(_signum: int, _frame: Any) -> None:
