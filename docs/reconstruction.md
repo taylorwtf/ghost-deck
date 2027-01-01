@@ -425,12 +425,41 @@ icacls C:\diag\usb_pull_token /inheritance:r /grant:r "SYSTEM:(R,W)" "Administra
 ```
 
 `C:\diag\cap_sync.ps1` must authenticate every HTTP response using the shared
-token:
+token and serve a JSON manifest at `http://127.0.0.1:8099/manifest.json`:
 
 - Verify incoming client headers `X-USB-Pull-Nonce` and `X-USB-Pull-Auth`
   (`HMAC-SHA256(token, "REQ:<path>:<nonce>")`).
 - Return `X-USB-Pull-Auth: HMAC-SHA256(token, "RESP:<path>:<nonce>")` (preferred)
   or `X-USB-Pull-Token: <token>` on every response.
+- Generate and atomically replace `C:\diag\ring\manifest.json` whenever a
+  capture window finishes or rotates, listing only finished `.pcap` and `.dlf`
+  files with their exact byte sizes and SHA-256 digests:
+
+```powershell
+# Atomic manifest generation in C:\diag\cap_sync.ps1 after capture rotation
+function Write-CaptureManifest {
+    param([string]$RingDir = "C:\diag\ring")
+    $entries = @()
+    Get-ChildItem -Path $RingDir -File | Where-Object {
+        $_.Name -match '^[A-Za-z0-9._-]+\.(pcap|dlf)$'
+    } | Sort-Object Name | ForEach-Object {
+        $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        $entries += [ordered]@{
+            name   = $_.Name
+            size   = [int64]$_.Length
+            sha256 = $hash
+        }
+    }
+    $manifest = [ordered]@{
+        version = 1
+        files   = $entries
+    } | ConvertTo-Json -Depth 4
+    $tmpPath = Join-Path $RingDir "manifest.json.tmp"
+    $dstPath = Join-Path $RingDir "manifest.json"
+    [System.IO.File]::WriteAllText($tmpPath, $manifest, [System.Text.UTF8Encoding]::new($false))
+    Move-Item -Path $tmpPath -Destination $dstPath -Force
+}
+```
 
 ### Inspecting USB pull auth health
 
@@ -439,7 +468,13 @@ Operators can inspect USB pull status without SSH via the authenticated deck
 `/data/adb/edge-core/usb-pull-auth/usb_pull_token` is never allowlisted for
 `readf` and remains root-only (`0600`/`0400`):
 
-- `"status": "ok"` — mutual auth succeeded and pulls are active.
+- `"status": "ok"` — mutual auth and manifest validation succeeded and pulls are active.
+- `"status": "degraded"` — manifest was valid, but one or more files failed
+  SHA-256, size, framing, or ring-capacity checks (see `errors`,
+  `sha256_mismatches`, `size_mismatches`, and `last_error`).
+- `"status": "manifest_error"` — `/manifest.json` returned HTML (e.g., stale
+  `adb reverse` tunnel), non-JSON, an oversized body, or a schema/entry
+  violation (see `manifest_errors` and `last_error`).
 - `"status": "channel_down"` — token is loaded, but `127.0.0.1:8099` is
   unreachable or the host failed mutual auth (check `adb reverse tcp:8099 tcp:8099`
   and confirm `C:\diag\cap_sync.ps1` has the matching token).

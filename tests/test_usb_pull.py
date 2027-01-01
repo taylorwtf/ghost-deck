@@ -118,7 +118,9 @@ class TestUsbPull(unittest.TestCase):
         self.truncated_files = {}
         self.truncated_listing = None
         self.omit_content_length_files = set()
-        self.custom_listing_html = None
+        self.custom_manifest_body = None
+        self.custom_manifest_content_type = "application/json"
+        self.manifest_overrides = {}
         self.download_counts = {}
         self.server_enabled = True
 
@@ -140,33 +142,68 @@ class TestUsbPull(unittest.TestCase):
                     self.send_response(503)
                     self.end_headers()
                     return
-                if self.path == "/":
+                if self.path == "/manifest.json":
                     if test_case.truncated_listing is not None:
                         declared_len, partial_body = test_case.truncated_listing
                         self.send_response(200)
                         self._send_auth_header()
-                        self.send_header("Content-Type", "text/html")
+                        self.send_header("Content-Type", "application/json")
                         self.send_header("Content-Length", str(declared_len))
                         self.end_headers()
                         self.wfile.write(partial_body)
                         self.wfile.flush()
                         self.close_connection = True
                         return
-                    if test_case.custom_listing_html is not None:
-                        body = test_case.custom_listing_html.encode("utf-8")
+                    if test_case.custom_manifest_body is not None:
+                        raw_body = test_case.custom_manifest_body
+                        body = (
+                            raw_body
+                            if isinstance(raw_body, bytes)
+                            else raw_body.encode("utf-8")
+                        )
+                        ctype = test_case.custom_manifest_content_type
                     else:
                         all_names = sorted(
                             set(test_case.remote_files.keys())
                             | set(test_case.streaming_files.keys())
                             | set(test_case.truncated_files.keys())
                         )
-                        links = "\n".join(
-                            f'<a href="{name}">{name}</a>' for name in all_names
-                        )
-                        body = f"<html><body>{links}</body></html>".encode("utf-8")
+                        entries = []
+                        for name in all_names:
+                            if name in test_case.truncated_files:
+                                declared_len, partial_data = test_case.truncated_files[name]
+                                size = (
+                                    declared_len
+                                    if declared_len is not None
+                                    else len(partial_data)
+                                )
+                                digest = hashlib.sha256(partial_data).hexdigest()
+                            elif name in test_case.streaming_files:
+                                spec = test_case.streaming_files[name]
+                                if len(spec) == 3:
+                                    size, _chunk_iter, digest = spec
+                                else:
+                                    size, chunk_iter = spec
+                                    h = hashlib.sha256()
+                                    for ch in chunk_iter():
+                                        h.update(ch)
+                                    digest = h.hexdigest()
+                            else:
+                                data = test_case.remote_files[name]
+                                size = len(data)
+                                digest = hashlib.sha256(data).hexdigest()
+                            entry = {"name": name, "size": size, "sha256": digest}
+                            if name in test_case.manifest_overrides:
+                                entry.update(test_case.manifest_overrides[name])
+                            entries.append(entry)
+                        body = json.dumps(
+                            {"version": 1, "files": entries}
+                        ).encode("utf-8")
+                        ctype = "application/json"
                     self.send_response(200)
                     self._send_auth_header()
-                    self.send_header("Content-Type", "text/html")
+                    if ctype is not None:
+                        self.send_header("Content-Type", ctype)
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
                     self.wfile.write(body)
@@ -187,7 +224,8 @@ class TestUsbPull(unittest.TestCase):
                     return
                 if name in test_case.streaming_files:
                     test_case.download_counts[name] = test_case.download_counts.get(name, 0) + 1
-                    total_len, chunk_iter = test_case.streaming_files[name]
+                    spec = test_case.streaming_files[name]
+                    total_len, chunk_iter = spec[0], spec[1]
                     self.send_response(200)
                     self._send_auth_header()
                     self.send_header("Content-Type", "application/octet-stream")
@@ -224,6 +262,8 @@ class TestUsbPull(unittest.TestCase):
         self._orig_token_file = usb_pull.TOKEN_FILE
         self._orig_lock = usb_pull.LOCK
         self._orig_cap = usb_pull.CAP
+        self._orig_max_manifest_bytes = usb_pull.MAX_MANIFEST_BYTES
+        self._orig_max_listing_bytes = usb_pull.MAX_LISTING_BYTES
         self._orig_max_evicted = usb_pull.MAX_EVICTED
         self._orig_max_files_per_sync = usb_pull.MAX_FILES_PER_SYNC
         self._orig_last_sync_status = usb_pull._last_sync_status
@@ -236,6 +276,8 @@ class TestUsbPull(unittest.TestCase):
         usb_pull.TOKEN_FILE = os.path.join(self.tmpdir, "missing_usb_pull_token")
         usb_pull.LOCK = os.path.join(self.tmpdir, "usb_pull.lock")
         usb_pull.CAP = 250 * 1024 * 1024
+        usb_pull.MAX_MANIFEST_BYTES = 256 * 1024
+        usb_pull.MAX_LISTING_BYTES = 256 * 1024
         usb_pull.MAX_EVICTED = 2000
         usb_pull._last_sync_status = None
 
@@ -248,6 +290,8 @@ class TestUsbPull(unittest.TestCase):
         usb_pull.TOKEN_FILE = self._orig_token_file
         usb_pull.LOCK = self._orig_lock
         usb_pull.CAP = self._orig_cap
+        usb_pull.MAX_MANIFEST_BYTES = self._orig_max_manifest_bytes
+        usb_pull.MAX_LISTING_BYTES = self._orig_max_listing_bytes
         usb_pull.MAX_EVICTED = self._orig_max_evicted
         usb_pull.MAX_FILES_PER_SYNC = self._orig_max_files_per_sync
         usb_pull._last_sync_status = self._orig_last_sync_status
@@ -260,7 +304,6 @@ class TestUsbPull(unittest.TestCase):
     def test_streaming_chunked_download_uses_64kib_chunks(self):
         payload = _make_valid_dlf(200 * 1024)  # > 3x 64 KiB
         self.remote_files["cap_001.dlf"] = payload
-        self.remote_files["ignore.txt"] = b"not a capture"
 
         download_read_sizes = []
         orig_urlopen = urllib.request.urlopen
@@ -285,7 +328,6 @@ class TestUsbPull(unittest.TestCase):
         dst = os.path.join(self.out_dir, "cap_001.dlf")
         with open(dst, "rb") as fh:
             self.assertEqual(fh.read(), payload)
-        self.assertFalse(os.path.exists(os.path.join(self.out_dir, "ignore.txt")))
         part_files = [f for f in os.listdir(self.out_dir) if f.endswith(".part")]
         self.assertEqual(part_files, [])
 
@@ -294,6 +336,9 @@ class TestUsbPull(unittest.TestCase):
         self.assertEqual(st["status"], "ok")
         self.assertEqual(st["pulled"], 1)
         self.assertEqual(st["files"], 1)
+        self.assertEqual(st["sha256_mismatches"], 0)
+        self.assertEqual(st["size_mismatches"], 0)
+        self.assertEqual(st["manifest_errors"], 0)
 
     def test_evicted_files_not_redownloaded_when_still_listed(self):
         usb_pull.CAP = 180 * 1024
@@ -485,7 +530,11 @@ class TestUsbPull(unittest.TestCase):
             for _ in range(num_chunks - 1):
                 yield body_chunk
 
-        self.streaming_files["large_16m.pcap"] = (total_bytes, _stream_16mib)
+        self.streaming_files["large_16m.pcap"] = (
+            total_bytes,
+            _stream_16mib,
+            expected_sha256,
+        )
 
         tracemalloc.start()
         try:
@@ -526,17 +575,29 @@ class TestUsbPull(unittest.TestCase):
             "..%2f..%2fescape.dlf",
             "../escape.pcap",
             r"win\traversal.pcap",
+            ".hidden.pcap",
+            "ignore.txt",
         ]
-        self.custom_listing_html = (
-            "<html><body>"
-            + "".join(f'<a href="{n}">{n}</a>' for n in unsafe_names)
-            + '<a href="valid_capture-01.pcap">valid_capture-01.pcap</a>'
-            + '<a href="valid.capture_02.dlf">valid.capture_02.dlf</a>'
-            + "</body></html>"
-        )
+        for bad_name in unsafe_names:
+            self.custom_manifest_body = json.dumps(
+                {
+                    "version": 1,
+                    "files": [
+                        {
+                            "name": bad_name,
+                            "size": 128,
+                            "sha256": hashlib.sha256(valid_pcap).hexdigest(),
+                        }
+                    ],
+                }
+            )
+            with self.assertLogs("usb_pull", level="WARNING"):
+                self.assertEqual(usb_pull.sync(), "manifest_error", bad_name)
+            self.assertEqual(os.listdir(self.out_dir), [])
 
+        self.custom_manifest_body = None
         listed = usb_pull.listing()
-        self.assertEqual(listed, ["valid_capture-01.pcap", "valid.capture_02.dlf"])
+        self.assertEqual(listed, ["valid.capture_02.dlf", "valid_capture-01.pcap"])
 
         got = usb_pull.sync()
         self.assertEqual(got, 2)
@@ -680,8 +741,8 @@ class TestUsbPull(unittest.TestCase):
         self.assertIn("drop.dlf", st["last_error"])
 
     def test_truncated_content_length_listing_returns_none_and_channel_down(self):
-        partial_html = b'<html><body><a href="a.pcap">a.pcap</a>'
-        self.truncated_listing = (len(partial_html) + 500, partial_html)
+        partial_manifest = b'{"version": 1, "files": [{"name": "a.pcap"'
+        self.truncated_listing = (len(partial_manifest) + 500, partial_manifest)
 
         self.assertIsNone(usb_pull.listing())
         res = usb_pull.sync()
@@ -1060,9 +1121,9 @@ class TestUsbPull(unittest.TestCase):
         staged_names = []
         orig_download = usb_pull._download_file
 
-        def spy_download(fname, tmp_path, tok, max_bytes, base=None):
+        def spy_download(fname, tmp_path, tok, max_bytes, *args, **kwargs):
             staged_names.append(os.path.basename(tmp_path))
-            return orig_download(fname, tmp_path, tok, max_bytes, base=base)
+            return orig_download(fname, tmp_path, tok, max_bytes, *args, **kwargs)
 
         self.remote_files["fresh.pcap"] = _make_valid_pcap(128, b"F")
         with mock.patch("usb_pull._is_pid_alive", return_value=False), mock.patch(
@@ -1330,8 +1391,8 @@ class TestUsbPull(unittest.TestCase):
         orig_download = usb_pull._download_file
         forged_sig = "f" * 64
 
-        def tamper_mid_sync(fname, tmp_path, tok, max_bytes, base=None):
-            written = orig_download(fname, tmp_path, tok, max_bytes, base=base)
+        def tamper_mid_sync(fname, tmp_path, tok, max_bytes, *args, **kwargs):
+            written = orig_download(fname, tmp_path, tok, max_bytes, *args, **kwargs)
             with open(self.state_file, "w", encoding="utf-8") as fh:
                 json.dump(
                     {
@@ -1386,6 +1447,253 @@ class TestUsbPull(unittest.TestCase):
             st["eviction_sig"],
             usb_pull.compute_eviction_signature(self.test_token, ["first_old.pcap"]),
         )
+
+    def test_html_response_on_manifest_endpoint_records_manifest_error_and_preserves_ring(self):
+        # Seed a valid capture first so we verify the ring and evicted state remain intact
+        self.remote_files["existing.pcap"] = _make_valid_pcap(128, b"E")
+        self.assertEqual(usb_pull.sync(), 1)
+
+        # Simulate stale adb reverse tunnel serving deck index.html
+        self.custom_manifest_content_type = "text/html; charset=utf-8"
+        self.custom_manifest_body = (
+            '<!DOCTYPE html><html><body><a href="stray.pcap">stray.pcap</a></body></html>'
+        )
+        with self.assertLogs("usb_pull", level="WARNING") as cm:
+            res = usb_pull.sync()
+        self.assertEqual(res, "manifest_error")
+        self.assertTrue(any("Invalid manifest" in msg for msg in cm.output), cm.output)
+        self.assertEqual(os.listdir(self.out_dir), ["existing.pcap"])
+
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st = json.load(fh)
+        self.assertEqual(st["status"], "manifest_error")
+        self.assertEqual(st["pulled"], 0)
+        self.assertEqual(st["files"], 1)
+        self.assertEqual(st["manifest_errors"], 1)
+        self.assertIn("manifest.json", st["last_error"])
+
+        # Even if Content-Type is application/json, HTML body is still rejected as manifest_error
+        self.custom_manifest_content_type = "application/json"
+        with self.assertLogs("usb_pull", level="WARNING"):
+            res2 = usb_pull.sync()
+        self.assertEqual(res2, "manifest_error")
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st2 = json.load(fh)
+        self.assertEqual(st2["status"], "manifest_error")
+        self.assertEqual(st2["manifest_errors"], 2)
+
+    def test_manifest_schema_validation_rejects_invalid_payloads(self):
+        good_hash = hashlib.sha256(_make_valid_pcap(128)).hexdigest()
+        bad_payloads = [
+            ("invalid_utf8", b"\xff\xfe\xfd"),
+            ("invalid_json", b"{not json"),
+            ("list_root", b"[]"),
+            ("missing_version", json.dumps({"files": []}).encode("utf-8")),
+            ("wrong_version", json.dumps({"version": 2, "files": []}).encode("utf-8")),
+            ("bool_version", json.dumps({"version": True, "files": []}).encode("utf-8")),
+            ("non_list_files", json.dumps({"version": 1, "files": {}}).encode("utf-8")),
+            ("non_dict_entry", json.dumps({"version": 1, "files": ["a.pcap"]}).encode("utf-8")),
+            (
+                "duplicate_names",
+                json.dumps(
+                    {
+                        "version": 1,
+                        "files": [
+                            {"name": "dup.pcap", "size": 128, "sha256": good_hash},
+                            {"name": "dup.pcap", "size": 128, "sha256": good_hash},
+                        ],
+                    }
+                ).encode("utf-8"),
+            ),
+            (
+                "negative_size",
+                json.dumps(
+                    {
+                        "version": 1,
+                        "files": [{"name": "a.pcap", "size": -1, "sha256": good_hash}],
+                    }
+                ).encode("utf-8"),
+            ),
+            (
+                "bool_size",
+                json.dumps(
+                    {
+                        "version": 1,
+                        "files": [{"name": "a.pcap", "size": True, "sha256": good_hash}],
+                    }
+                ).encode("utf-8"),
+            ),
+            (
+                "non_hex_sha256",
+                json.dumps(
+                    {
+                        "version": 1,
+                        "files": [{"name": "a.pcap", "size": 128, "sha256": "z" * 64}],
+                    }
+                ).encode("utf-8"),
+            ),
+            (
+                "short_sha256",
+                json.dumps(
+                    {
+                        "version": 1,
+                        "files": [{"name": "a.pcap", "size": 128, "sha256": "abcd"}],
+                    }
+                ).encode("utf-8"),
+            ),
+        ]
+
+        for label, payload in bad_payloads:
+            with self.subTest(case=label):
+                self.custom_manifest_body = payload
+                self.custom_manifest_content_type = "application/json"
+                with self.assertLogs("usb_pull", level="WARNING"):
+                    res = usb_pull.sync()
+                self.assertEqual(res, "manifest_error", label)
+                self.assertEqual(os.listdir(self.out_dir), [])
+
+        # Oversized manifest is also rejected with manifest_error
+        usb_pull.MAX_MANIFEST_BYTES = 128
+        self.custom_manifest_body = json.dumps(
+            {
+                "version": 1,
+                "files": [
+                    {"name": f"cap_{i:02d}.pcap", "size": 128, "sha256": good_hash}
+                    for i in range(5)
+                ],
+            }
+        ).encode("utf-8")
+        with self.assertLogs("usb_pull", level="WARNING"):
+            self.assertEqual(usb_pull.sync(), "manifest_error")
+
+    def test_manifest_error_refuses_to_launder_tampered_eviction_signature(self):
+        forged_sig = "0" * 64
+        with open(self.state_file, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "ts": "2026-01-01T00:00:00+0000",
+                    "status": "ok",
+                    "pulled": 0,
+                    "files": 0,
+                    "evicted": ["victim.dlf"],
+                    "eviction_sig_version": usb_pull.EVICTION_SIG_VERSION,
+                    "eviction_sig": forged_sig,
+                },
+                fh,
+            )
+
+        self.custom_manifest_content_type = "text/html"
+        self.custom_manifest_body = b"<html>wrong endpoint</html>"
+        with self.assertLogs("usb_pull", level="WARNING"):
+            self.assertEqual(usb_pull.sync(), "manifest_error")
+
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st = json.load(fh)
+        self.assertEqual(st["status"], "manifest_error")
+        self.assertEqual(st["evicted"], ["victim.dlf"])
+        self.assertEqual(st["eviction_sig"], forged_sig)
+        self.assertTrue(st["eviction_sig_tampered"])
+        self.assertEqual(st["eviction_sig_error"], "eviction_sig_mismatch")
+
+    def test_sha256_mismatch_deletes_part_increments_counter_and_retries_cleanly(self):
+        good_pcap = _make_valid_pcap(1024, b"A")
+        corrupt_pcap = _make_valid_pcap(1024, b"B")
+        self.assertEqual(len(good_pcap), len(corrupt_pcap))
+        self.assertNotEqual(
+            hashlib.sha256(good_pcap).hexdigest(),
+            hashlib.sha256(corrupt_pcap).hexdigest(),
+        )
+
+        # Server serves corrupt_pcap while manifest declares good_pcap's SHA-256
+        self.remote_files["flaky.pcap"] = corrupt_pcap
+        self.manifest_overrides["flaky.pcap"] = {
+            "sha256": hashlib.sha256(good_pcap).hexdigest()
+        }
+
+        with self.assertLogs("usb_pull", level="WARNING") as cm:
+            got1 = usb_pull.sync()
+        self.assertEqual(got1, 0)
+        self.assertEqual(os.listdir(self.out_dir), [])
+        self.assertTrue(any("SHA-256 mismatch" in msg for msg in cm.output), cm.output)
+
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st1 = json.load(fh)
+        self.assertEqual(st1["status"], "degraded")
+        self.assertEqual(st1["errors"], 1)
+        self.assertEqual(st1["sha256_mismatches"], 1)
+        self.assertEqual(st1["size_mismatches"], 0)
+        self.assertIn("SHA-256 mismatch", st1["last_error"])
+
+        # Next sync serves the uncorrupted file -> commits cleanly and preserves cumulative counter
+        self.remote_files["flaky.pcap"] = good_pcap
+        got2 = usb_pull.sync()
+        self.assertEqual(got2, 1)
+        self.assertEqual(os.listdir(self.out_dir), ["flaky.pcap"])
+        with open(os.path.join(self.out_dir, "flaky.pcap"), "rb") as fh:
+            self.assertEqual(fh.read(), good_pcap)
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st2 = json.load(fh)
+        self.assertEqual(st2["status"], "ok")
+        self.assertEqual(st2["errors"], 0)
+        self.assertEqual(st2["sha256_mismatches"], 1)
+
+    def test_size_mismatch_deletes_part_and_increments_counter(self):
+        payload = _make_valid_pcap(512, b"S")
+        # Case 1: Content-Length disagrees with manifest size
+        self.remote_files["cl_mismatch.pcap"] = payload
+        self.manifest_overrides["cl_mismatch.pcap"] = {"size": 1024}
+
+        with self.assertLogs("usb_pull", level="WARNING") as cm1:
+            self.assertEqual(usb_pull.sync(), 0)
+        self.assertEqual(os.listdir(self.out_dir), [])
+        self.assertTrue(any("Size mismatch" in msg for msg in cm1.output), cm1.output)
+
+        # Case 2: Omitted Content-Length, server sends fewer bytes than manifest size
+        self.remote_files.clear()
+        self.manifest_overrides.clear()
+        self.remote_files["short_stream.pcap"] = payload
+        self.omit_content_length_files.add("short_stream.pcap")
+        self.manifest_overrides["short_stream.pcap"] = {"size": 1024}
+
+        with self.assertLogs("usb_pull", level="WARNING"):
+            self.assertEqual(usb_pull.sync(), 0)
+        self.assertEqual(os.listdir(self.out_dir), [])
+
+        # Case 3: Omitted Content-Length, server streams more bytes than manifest size
+        self.remote_files.clear()
+        self.manifest_overrides.clear()
+        self.omit_content_length_files.clear()
+        self.remote_files["over_stream.pcap"] = payload
+        self.omit_content_length_files.add("over_stream.pcap")
+        self.manifest_overrides["over_stream.pcap"] = {"size": 256}
+
+        with self.assertLogs("usb_pull", level="WARNING"):
+            self.assertEqual(usb_pull.sync(), 0)
+        self.assertEqual(os.listdir(self.out_dir), [])
+
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st = json.load(fh)
+        self.assertEqual(st["status"], "degraded")
+        self.assertEqual(st["size_mismatches"], 3)
+        self.assertEqual(st["sha256_mismatches"], 0)
+
+    def test_manifest_uppercase_sha256_accepted_and_declared_oversize_rejected(self):
+        usb_pull.CAP = 1024
+        small_dlf = _make_valid_dlf(256, b"U")
+        huge_dlf = _make_valid_dlf(2048, b"H")
+        self.remote_files["upper.dlf"] = small_dlf
+        self.remote_files["too_big.dlf"] = huge_dlf
+        self.manifest_overrides["upper.dlf"] = {
+            "sha256": hashlib.sha256(small_dlf).hexdigest().upper()
+        }
+
+        with self.assertLogs("usb_pull", level="WARNING") as cm:
+            got = usb_pull.sync()
+        self.assertEqual(got, 1)
+        self.assertEqual(os.listdir(self.out_dir), ["upper.dlf"])
+        # too_big.dlf was rejected from declared manifest size before downloading
+        self.assertEqual(self.download_counts.get("too_big.dlf", 0), 0)
+        self.assertTrue(any("declared size" in msg for msg in cm.output), cm.output)
 
 
 if __name__ == "__main__":
