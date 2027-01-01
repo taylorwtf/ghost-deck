@@ -281,16 +281,78 @@ def _next_wav_path(now):
     return candidate
 
 
+PR_SET_PDEATHSIG = 1
+_LIBC_PRCTL = None
+_LIBC_PRCTL_RESOLVED = False
+
+
+def _get_libc_prctl():
+    """Resolve libc prctl once before fork; fail open on non-Linux or missing symbol."""
+    global _LIBC_PRCTL, _LIBC_PRCTL_RESOLVED
+    if not sys.platform.startswith("linux"):
+        return None
+    if _LIBC_PRCTL_RESOLVED:
+        return _LIBC_PRCTL
+    _LIBC_PRCTL_RESOLVED = True
+    try:
+        import ctypes
+        prctl = None
+        for lib_name in (None, "libc.so.6"):
+            try:
+                libc = ctypes.CDLL(lib_name, use_errno=False)
+                prctl = getattr(libc, "prctl", None)
+                if prctl is not None:
+                    break
+            except OSError:
+                continue
+        if prctl is not None:
+            prctl.argtypes = [
+                ctypes.c_int,
+                ctypes.c_ulong,
+                ctypes.c_ulong,
+                ctypes.c_ulong,
+                ctypes.c_ulong,
+            ]
+            prctl.restype = ctypes.c_int
+            _LIBC_PRCTL = prctl
+    except Exception:
+        _LIBC_PRCTL = None
+    return _LIBC_PRCTL
+
+
+def _make_pdeathsig_preexec(parent_pid=None, sig=signal.SIGINT):
+    """Return a minimal fork-safe preexec_fn setting PR_SET_PDEATHSIG on Linux, or None."""
+    prctl = _get_libc_prctl()
+    if prctl is None:
+        return None
+    expected_ppid = os.getpid() if parent_pid is None else int(parent_pid)
+    sig_num = int(sig)
+
+    def _set_pdeathsig():
+        prctl(PR_SET_PDEATHSIG, sig_num, 0, 0, 0)
+        if os.getppid() != expected_ppid:
+            os._exit(128 + sig_num)
+
+    return _set_pdeathsig
+
+
 def start_rec(now):
     global rec_proc, rec_start, rec_path, n_events, active
     os.makedirs(TALK_DIR, exist_ok=True)
     _acquire_alsa_lock()
     rec_path = _next_wav_path(now)
     prune_talk_wavs(active_path=rec_path)
+    preexec = _make_pdeathsig_preexec()
+    popen_kwargs = {
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if preexec is not None:
+        popen_kwargs["preexec_fn"] = preexec
     try:
         rec_proc = subprocess.Popen(
             [TINYCAP, rec_path, "-D", "0", "-d", "8", "-c", "1", "-b", "16", "-r", "16000"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            **popen_kwargs)
     except Exception:
         rec_proc = None
         rec_start = None

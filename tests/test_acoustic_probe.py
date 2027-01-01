@@ -373,6 +373,138 @@ class TestTalkPttMaxDurAndLock(unittest.TestCase):
             proc.stdout.close()
             proc.stderr.close()
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "PR_SET_PDEATHSIG is Linux-only")
+    def test_sigkill_triggers_pdeathsig_and_stops_tinycap_without_orphan(self):
+        lock_path = os.path.join(self.tmpdir, "talk_ptt_kill.lock")
+        alsa_lock = os.path.join(self.tmpdir, "alsa_pcm0c8_kill.lock")
+        talk_dir = os.path.join(self.tmpdir, "talk_sigkill")
+        talk_jsonl = os.path.join(self.tmpdir, "talk_sigkill.jsonl")
+        alerts_jsonl = os.path.join(self.tmpdir, "alerts_sigkill.jsonl")
+        tinycap_pid_file = os.path.join(self.tmpdir, "tinycap_kill.pid")
+        sigint_marker = os.path.join(self.tmpdir, "tinycap_got_sigint")
+        fifo_path = os.path.join(self.tmpdir, "event1_kill.fifo")
+        os.mkfifo(fifo_path)
+
+        stub_tinycap = _write_executable(
+            os.path.join(self.tmpdir, "stub_tinycap_sigkill.py"),
+            "#!/usr/bin/env python3\n"
+            "import os, signal, sys, time, wave\n"
+            "out = sys.argv[1]\n"
+            "running = True\n"
+            "def on_int(s, f):\n"
+            "    global running\n"
+            "    running = False\n"
+            f"    with open({sigint_marker!r}, 'w', encoding='utf-8') as mfh:\n"
+            "        mfh.write('sigint')\n"
+            "signal.signal(signal.SIGINT, on_int)\n"
+            f"with open({tinycap_pid_file!r}, 'w', encoding='utf-8') as fh:\n"
+            "    fh.write(str(os.getpid()))\n"
+            "while running:\n"
+            "    time.sleep(0.02)\n"
+            "with wave.open(out, 'wb') as wf:\n"
+            "    wf.setnchannels(1)\n"
+            "    wf.setsampwidth(2)\n"
+            "    wf.setframerate(16000)\n"
+            "    wf.writeframes(b'\\x01\\x00' * 160)\n"
+            "sys.exit(0)\n",
+        )
+
+        runner_code = (
+            "import os, sys\n"
+            f"sys.path.insert(0, {DECK_DIR!r})\n"
+            "import talk_ptt\n"
+            f"talk_ptt.LOCK = {lock_path!r}\n"
+            f"talk_ptt.ALSA_LOCK = {alsa_lock!r}\n"
+            f"talk_ptt.TALK_DIR = {talk_dir!r}\n"
+            f"talk_ptt.TALK_JSONL = {talk_jsonl!r}\n"
+            f"talk_ptt.ALERTS = {alerts_jsonl!r}\n"
+            f"talk_ptt.TINYCAP = {stub_tinycap!r}\n"
+            "_orig_open_node = talk_ptt.open_node\n"
+            "def _patched_open_node(path):\n"
+            "    if path == '/dev/input/event1':\n"
+            f"        return _orig_open_node({fifo_path!r})\n"
+            "    raise OSError('disabled in test')\n"
+            "talk_ptt.open_node = _patched_open_node\n"
+            "talk_ptt.main()\n"
+        )
+
+        proc = subprocess.Popen(
+            [sys.executable, "-c", runner_code],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        fifo_w = None
+        tinycap_pid = None
+        try:
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                try:
+                    wfd = os.open(fifo_path, os.O_WRONLY | os.O_NONBLOCK)
+                    fifo_w = os.fdopen(wfd, "wb", buffering=0)
+                    break
+                except OSError:
+                    time.sleep(0.02)
+            self.assertIsNotNone(fifo_w, "talk_ptt did not open test input FIFO")
+
+            fifo_w.write(talk_ptt.EVT.pack(0, 0, 3, talk_ptt.TRACKING_ID, 1))
+            self._wait_for_file(tinycap_pid_file, timeout_s=3.0)
+            with open(tinycap_pid_file, "r", encoding="utf-8") as fh:
+                tinycap_pid = int(fh.read().strip())
+
+            # Abruptly SIGKILL talk_ptt.py (no Python handler can run)
+            proc.send_signal(signal.SIGKILL)
+            rc = proc.wait(timeout=5)
+            self.assertEqual(rc, -signal.SIGKILL)
+
+            # Kernel must deliver SIGINT via PR_SET_PDEATHSIG so tinycap exits without orphaning
+            self._wait_for_file(sigint_marker, timeout_s=3.0)
+            exit_deadline = time.monotonic() + 3.0
+            still_alive = True
+            while time.monotonic() < exit_deadline:
+                try:
+                    os.kill(tinycap_pid, 0)
+                except ProcessLookupError:
+                    still_alive = False
+                    break
+                time.sleep(0.02)
+            self.assertFalse(still_alive, f"stub tinycap pid={tinycap_pid} remained orphaned after SIGKILL")
+            tinycap_pid = None
+
+            # WAV file finalized by stub tinycap on SIGINT
+            wavs = [f for f in os.listdir(talk_dir) if f.startswith("talk_") and f.endswith(".wav")]
+            self.assertEqual(len(wavs), 1)
+            self.assertGreater(os.path.getsize(os.path.join(talk_dir, wavs[0])), 0)
+        finally:
+            if fifo_w is not None:
+                try:
+                    fifo_w.close()
+                except OSError:
+                    pass
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2)
+            if tinycap_pid is not None:
+                try:
+                    os.kill(tinycap_pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            proc.stdout.close()
+            proc.stderr.close()
+
+    def test_pdeathsig_fails_open_when_non_linux_or_prctl_missing(self):
+        from unittest import mock
+
+        with mock.patch.object(talk_ptt.sys, "platform", "darwin"):
+            self.assertIsNone(talk_ptt._make_pdeathsig_preexec())
+
+        with mock.patch.object(talk_ptt, "_get_libc_prctl", return_value=None):
+            self.assertIsNone(talk_ptt._make_pdeathsig_preexec())
+            talk_ptt.start_rec(1700000100.25)
+            self.assertTrue(talk_ptt.active)
+            self._wait_ready()
+            talk_ptt.stop_rec(1700000101.25, "ts-up")
+            self.assertFalse(talk_ptt.active)
+
     def test_stop_rec_clears_slots_and_source_flags_on_normal_and_early_return(self):
         # Early-return path (rec_proc is None)
         talk_ptt.slots.update({0, 1})

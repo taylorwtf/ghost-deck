@@ -79,6 +79,16 @@ BATTERY_CAPACITY_PATH = os.environ.get(
 BATTERY_SHED_UI_PCT = 15
 BATTERY_SHED_DAEMONS_PCT = 8
 BATTERY_RESTORE_PCT = 22
+BATTERY_SHED_DRAIN_DEFAULT_TIMEOUT = 3.0
+BATTERY_SHED_DRAIN_MAX_TIMEOUT = 10.0
+BATTERY_SHED_DRAIN_TIMEOUT = min(
+    _parse_positive_timeout(
+        os.environ.get("DECK_BATTERY_SHED_DRAIN_TIMEOUT"),
+        default=BATTERY_SHED_DRAIN_DEFAULT_TIMEOUT,
+    ),
+    BATTERY_SHED_DRAIN_MAX_TIMEOUT,
+)
+BATTERY_SHED_DRAIN_POLL_INTERVAL = 0.05
 
 INPUT_DEVICES_PATH = os.environ.get(
     "DECK_INPUT_DEVICES_PATH", "/proc/bus/input/devices"
@@ -1152,6 +1162,126 @@ def maybe_daily_export(now=None):
     return False
 
 
+def _is_isolated_session_leader(pid):
+    """Return True only if pid is a session and process-group leader distinct from our pgrp."""
+    if pid <= 0 or pid == os.getpid():
+        return False
+    try:
+        my_pgrp = os.getpgrp()
+        sid = os.getsid(pid)
+        pgid = os.getpgid(pid)
+    except OSError:
+        return False
+    if sid != pid or pgid != pid or pgid == my_pgrp:
+        return False
+    try:
+        os.killpg(pgid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def _read_proc_stat_state_and_pgrp(pid_str, proc_root="/proc"):
+    """Return (state_char, pgrp_int) from /proc/<pid>/stat, or (None, None) on error."""
+    try:
+        with open(os.path.join(proc_root, str(pid_str), "stat"), "r", encoding="utf-8") as fh:
+            raw = fh.read()
+    except OSError:
+        return None, None
+    idx = raw.rfind(")")
+    if idx < 0:
+        return None, None
+    fields = raw[idx + 1:].split()
+    if len(fields) < 3:
+        return None, None
+    try:
+        return fields[0], int(fields[2])
+    except ValueError:
+        return None, None
+
+
+def _is_pgroup_alive(pgid):
+    """Return True if process group pgid has at least one live (non-zombie) process."""
+    if pgid <= 0:
+        return False
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+    if not os.path.isdir("/proc"):
+        return True
+
+    state, leader_pgrp = _read_proc_stat_state_and_pgrp(pgid)
+    if state is not None and state != "Z" and leader_pgrp == pgid:
+        return True
+
+    # Leader exited or is a zombie; check whether any non-zombie member remains in pgid.
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return True
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        p_state, p_pgrp = _read_proc_stat_state_and_pgrp(entry)
+        if p_state is not None and p_state != "Z" and p_pgrp == pgid:
+            return True
+    return False
+
+
+def _drain_and_kill_pgroups(
+    tracked_pgroups,
+    timeout=None,
+    log_line=None,
+    poll_interval=BATTERY_SHED_DRAIN_POLL_INTERVAL,
+):
+    """Wait up to bounded timeout for shed daemon process groups to exit, then SIGKILL survivors."""
+    raw_timeout = BATTERY_SHED_DRAIN_TIMEOUT if timeout is None else float(timeout)
+    drain_secs = max(0.0, min(raw_timeout, BATTERY_SHED_DRAIN_MAX_TIMEOUT))
+    remaining = list(tracked_pgroups)
+    deadline = time.monotonic() + drain_secs
+
+    while remaining:
+        remaining = [(rel, pid) for rel, pid in remaining if _is_pgroup_alive(pid)]
+        if not remaining:
+            return []
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        time.sleep(min(poll_interval, left))
+
+    escalated = []
+    my_pid = os.getpid()
+    my_pgrp = os.getpgrp()
+    for rel, pid in remaining:
+        if pid <= 0 or pid == my_pid or pid == my_pgrp:
+            continue
+        if not _is_pgroup_alive(pid):
+            continue
+        try:
+            os.killpg(pid, signal.SIGKILL)
+            escalated.append((rel, pid))
+            if log_line is not None:
+                log_line(
+                    "[SUP] battery shed_daemons escalated SIGKILL pgrp=%d (%s) after %.1fs drain"
+                    % (pid, rel, drain_secs)
+                )
+        except ProcessLookupError:
+            pass
+        except OSError as exc:
+            if log_line is not None:
+                log_line(
+                    "[SUP] battery shed_daemons failed SIGKILL pgrp=%d (%s): %s"
+                    % (pid, rel, exc)
+                )
+    return escalated
+
+
 def _evaluate_battery_shedding(
     base_deck,
     snapshot,
@@ -1159,6 +1289,7 @@ def _evaluate_battery_shedding(
     shed_state,
     log_line,
     battery_capacity_path=None,
+    drain_timeout=None,
 ):
     """Evaluate tiered battery load shedding with in-memory hysteresis (<15 UI, <8 daemons, >=22 restore)."""
     shed_state.setdefault("shed_ui", False)
@@ -1207,15 +1338,26 @@ def _evaluate_battery_shedding(
     if cap < BATTERY_SHED_DAEMONS_PCT and not shed_state["shed_daemons"]:
         shed_state["shed_daemons"] = True
         log_line("[SUP] battery cap=%d%% shed_daemons: %s" % (cap, " ".join(SHED_DAEMON_REL)))
+        tracked_pgroups = []
         for rel in SHED_DAEMON_REL:
             daemon_path = os.path.join(base_deck, rel)
             for pid in find_python_daemon_pids(daemon_path, snapshot):
+                is_leader = _is_isolated_session_leader(pid)
                 try:
                     os.kill(pid, signal.SIGTERM)
                 except ProcessLookupError:
-                    pass
+                    continue
                 except OSError as exc:
                     log_line("[SUP] battery shed_daemons failed SIGTERM %s pid=%d: %s" % (rel, pid, exc))
+                    continue
+                if is_leader:
+                    tracked_pgroups.append((rel, pid))
+        if tracked_pgroups:
+            _drain_and_kill_pgroups(
+                tracked_pgroups,
+                timeout=drain_timeout,
+                log_line=log_line,
+            )
 
     if cap >= BATTERY_RESTORE_PCT and (shed_state["shed_ui"] or shed_state["shed_daemons"]):
         shed_state["shed_ui"] = False

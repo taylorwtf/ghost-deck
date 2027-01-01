@@ -1596,6 +1596,204 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
         self.assertEqual(m_call.call_count, 1)
         self.assertNotIn("kiosk", refusal_state)
 
+    def test_is_isolated_session_leader_rejects_own_pgrp_and_non_leaders(self):
+        self.assertFalse(deck_supervisor._is_isolated_session_leader(os.getpid()))
+        self.assertFalse(deck_supervisor._is_isolated_session_leader(0))
+        self.assertFalse(deck_supervisor._is_isolated_session_leader(-1))
+
+        # Child in same session/process group must NOT be treated as an isolated session leader
+        same_pgrp = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=False,
+        )
+        # Child in its own session (like _spawn_daemon) MUST be verified as an isolated session leader
+        new_sess = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        try:
+            self.assertFalse(deck_supervisor._is_isolated_session_leader(same_pgrp.pid))
+            self.assertTrue(deck_supervisor._is_isolated_session_leader(new_sess.pid))
+        finally:
+            for p in (same_pgrp, new_sess):
+                if p.poll() is None:
+                    p.kill()
+                    p.wait(timeout=2)
+
+    def test_battery_shedding_escalates_sigkill_to_hung_daemon_process_group(self):
+        import time as _time
+
+        self._populate_procs(exclude_rels=("talk_ptt.py",), include_kiosk=True)
+        child_pid_file = os.path.join(self.tmpdir.name, "hung_child.pid")
+        hung_ready_file = os.path.join(self.tmpdir.name, "hung_daemon.ready")
+        hung_code = (
+            "import os, signal, subprocess, sys, time\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'])\n"
+            f"with open({child_pid_file!r}, 'w', encoding='utf-8') as fh:\n"
+            "    fh.write(str(child.pid))\n"
+            f"with open({hung_ready_file!r}, 'w', encoding='utf-8') as fh:\n"
+            "    fh.write('ready')\n"
+            "while True:\n"
+            "    time.sleep(0.1)\n"
+        )
+        daemon_proc = subprocess.Popen(
+            [sys.executable, "-c", hung_code],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        child_pid = None
+        try:
+            deadline = _time.monotonic() + 3.0
+            while not os.path.exists(hung_ready_file) and _time.monotonic() < deadline:
+                _time.sleep(0.02)
+            self.assertTrue(os.path.exists(hung_ready_file), "hung daemon did not become ready")
+            with open(child_pid_file, "r", encoding="utf-8") as fh:
+                child_pid = int(fh.read().strip())
+
+            # Point fake /proc entry for talk_ptt.py to the real hung session-leader PID
+            talk_path = os.path.join(self.deck, "talk_ptt.py")
+            _make_fake_proc(
+                self.proc_root,
+                {str(daemon_proc.pid): ["/usr/bin/python3", "-u", talk_path]},
+            )
+            self._set_capacity("7\n")
+            refusal_state = {}
+            shed_state = {}
+
+            real_kill = os.kill
+
+            def selective_kill(pid, sig):
+                if pid == daemon_proc.pid:
+                    return real_kill(pid, sig)
+                return None
+
+            t0 = _time.monotonic()
+            with mock.patch.object(deck_supervisor, "BATTERY_SHED_DRAIN_TIMEOUT", 0.25), \
+                 mock.patch.object(deck_supervisor.os, "kill", side_effect=selective_kill), \
+                 mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen, \
+                 mock.patch.object(deck_supervisor.subprocess, "call", return_value=0):
+                self._run_once(refusal_state, shed_state)
+            elapsed = _time.monotonic() - t0
+
+            self.assertTrue(shed_state["shed_daemons"])
+            self.assertEqual(m_popen.call_count, 0)
+            self.assertLess(elapsed, 3.0, "drain timeout must remain bounded")
+
+            # Both the hung daemon and its child process must be terminated by SIGKILL
+            rc = daemon_proc.wait(timeout=3)
+            self.assertEqual(rc, -signal.SIGKILL)
+
+            child_deadline = _time.monotonic() + 3.0
+            child_alive = True
+            while _time.monotonic() < child_deadline:
+                try:
+                    os.kill(child_pid, 0)
+                except ProcessLookupError:
+                    child_alive = False
+                    break
+                _time.sleep(0.02)
+            self.assertFalse(child_alive, f"grandchild pid={child_pid} survived pgroup SIGKILL")
+            child_pid = None
+
+            with open(self.log_path, "r", encoding="utf-8") as fh:
+                log_text = fh.read()
+            self.assertIn(
+                "escalated SIGKILL pgrp=%d (talk_ptt.py)" % daemon_proc.pid,
+                log_text,
+            )
+        finally:
+            if daemon_proc.poll() is None:
+                try:
+                    os.killpg(daemon_proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                daemon_proc.wait(timeout=2)
+            if child_pid is not None:
+                try:
+                    os.kill(child_pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+    def test_battery_shedding_drains_clean_exit_without_sigkill(self):
+        import time as _time
+
+        self._populate_procs(exclude_rels=("talk_ptt.py",), include_kiosk=True)
+        ready_file = os.path.join(self.tmpdir.name, "clean_daemon.ready")
+        clean_code = (
+            "import signal, sys, time\n"
+            "running = True\n"
+            "def on_term(s, f):\n"
+            "    global running\n"
+            "    running = False\n"
+            "signal.signal(signal.SIGTERM, on_term)\n"
+            f"with open({ready_file!r}, 'w', encoding='utf-8') as fh:\n"
+            "    fh.write('ready')\n"
+            "while running:\n"
+            "    time.sleep(0.02)\n"
+            "sys.exit(0)\n"
+        )
+        daemon_proc = subprocess.Popen(
+            [sys.executable, "-c", clean_code],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        try:
+            deadline = _time.monotonic() + 3.0
+            while not os.path.exists(ready_file) and _time.monotonic() < deadline:
+                _time.sleep(0.02)
+            self.assertTrue(os.path.exists(ready_file), "clean daemon did not become ready")
+
+            talk_path = os.path.join(self.deck, "talk_ptt.py")
+            _make_fake_proc(
+                self.proc_root,
+                {str(daemon_proc.pid): ["/usr/bin/python3", "-u", talk_path]},
+            )
+            self._set_capacity("7\n")
+            refusal_state = {}
+            shed_state = {}
+            real_kill = os.kill
+            real_killpg = os.killpg
+            sigkill_pgroups = []
+
+            def selective_kill(pid, sig):
+                if pid == daemon_proc.pid:
+                    return real_kill(pid, sig)
+                return None
+
+            def tracking_killpg(pgid, sig):
+                if sig == signal.SIGKILL:
+                    sigkill_pgroups.append(pgid)
+                return real_killpg(pgid, sig)
+
+            t0 = _time.monotonic()
+            with mock.patch.object(deck_supervisor, "BATTERY_SHED_DRAIN_TIMEOUT", 3.0), \
+                 mock.patch.object(deck_supervisor.os, "kill", side_effect=selective_kill), \
+                 mock.patch.object(deck_supervisor.os, "killpg", side_effect=tracking_killpg), \
+                 mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen, \
+                 mock.patch.object(deck_supervisor.subprocess, "call", return_value=0):
+                self._run_once(refusal_state, shed_state)
+            elapsed = _time.monotonic() - t0
+
+            self.assertTrue(shed_state["shed_daemons"])
+            self.assertEqual(m_popen.call_count, 0)
+            self.assertEqual(sigkill_pgroups, [], "cleanly exiting daemon must not be SIGKILLed")
+            self.assertLess(elapsed, 1.5, "drain must exit early once process group exits")
+            self.assertEqual(daemon_proc.wait(timeout=3), 0)
+        finally:
+            if daemon_proc.poll() is None:
+                try:
+                    os.killpg(daemon_proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                daemon_proc.wait(timeout=2)
+
 
 class TestDeckSupervisorSensorDaemon(unittest.TestCase):
     def setUp(self):
