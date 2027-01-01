@@ -202,6 +202,7 @@ def decode_once():
             pass
         cells = {}
         n_parsed = 0
+        fallback_hits = collections.Counter()
         phy_samples = collections.deque(maxlen=6000)
         mibs = []
         pages = 0
@@ -282,6 +283,8 @@ def decode_once():
                             page_recs += dispatched["page_recs"]
                             if dispatched["sib1_row"] is not None:
                                 sib1_rows.append(dispatched["sib1_row"])
+                            if dispatched.get("fallback"):
+                                fallback_hits[(dispatched["ev"], dispatched["chtype"])] += 1
                             cells[(dispatched["phy"], dispatched["freq"])] = dispatched["rec"]
                             n_parsed += 1
             if hasher is not None:
@@ -369,6 +372,14 @@ def decode_once():
                 st.setdefault("sha", {}).update(manifest_shas)
         except Exception as e:
             print("db_err", e, file=sys.stderr)
+        if fallback_hits:
+            pairs = ",".join(
+                f"v{ev}:{ct}={cnt}" for (ev, ct), cnt in sorted(fallback_hits.items())
+            )
+            print(
+                f"rrc_fallback_hits total={sum(fallback_hits.values())} {pairs}",
+                file=sys.stderr,
+            )
         save_state(st)
     except Exception as e:
         st = None

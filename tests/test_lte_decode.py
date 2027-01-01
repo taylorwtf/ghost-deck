@@ -663,13 +663,13 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
     def test_rrc_strict_dispatch_skips_unmapped_reserved_and_non_decoded_without_mib_probe(self):
         dlf_path = os.path.join(self.ring_dir, "strict_skip.dlf")
         records = [
-            # ev == 0 unmapped chtype (0, 0x99): must be skipped, never probed
+            # ev == 0 unmapped chtype (0, 0x99): guarded fallback only (never BCCH_BCH)
             _pack_rrc_ota_ext(201, 2200, 1, 0, b"MIB_V0_UNMAPPED", ev=0),
             _pack_rrc_ota_ext(202, 2200, 2, 0x99, b"MIB_V0_UNK", ev=0),
-            # ev > 0 with unknown chtype (0x99) and reserved 254/255: must be skipped
+            # ev > 0 with unknown chtype (0x99): guarded fallback only; reserved 254/255: ignored
             _pack_rrc_ota_ext(203, 2200, 3, 0x99, b"MIB_UNK", ev=14),
-            _pack_rrc_ota_ext(204, 2200, 4, 254, b"MIB_RES254", ev=14),
-            _pack_rrc_ota_ext(205, 2200, 5, 255, b"MIB_RES255", ev=19),
+            _pack_rrc_ota_ext(204, 2200, 4, 254, b"SIB1_RES254", ev=14),
+            _pack_rrc_ota_ext(205, 2200, 5, 255, b"PCCH_RES255", ev=19),
             # Recognized non-decoded channels (DL_CCCH, DL_DCCH): record cell metadata, never probe
             _pack_rrc_ota_ext(206, 2200, 6, 6, b"MIB_LOOKALIKE_CCCH", ev=14),
             _pack_rrc_ota_ext(207, 2200, 7, 7, b"MIB_LOOKALIKE_DCCH", ev=14),
@@ -682,7 +682,18 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
         with mock.patch("lte_decode._adec", wraps=lte_decode._adec) as spy_adec:
             lte_decode.decode_once()
 
-        self.assertEqual(spy_adec.call_count, 0)
+        called_classes = [c.args[0] for c in spy_adec.call_args_list]
+        called_payloads = [c.args[1] for c in spy_adec.call_args_list]
+        self.assertNotIn("BCCH_BCH_Message", called_classes)
+        # Only the 3 unmapped frames (201, 202, 203) should enter the non-MIB fallback
+        self.assertEqual(
+            called_classes,
+            ["BCCH_DL_SCH_Message", "PCCH_Message"] * 3,
+        )
+        self.assertNotIn(b"SIB1_RES254", called_payloads)
+        self.assertNotIn(b"PCCH_RES255", called_payloads)
+        self.assertNotIn(b"MIB_LOOKALIKE_CCCH", called_payloads)
+        self.assertNotIn(b"MIB_LOOKALIKE_DCCH", called_payloads)
         self.assertFalse(os.path.exists(self.mib_f))
 
         with open(self.cells_f) as fh:
@@ -697,6 +708,135 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
         self.assertEqual(state["rrc_logs_total"], 2)
         self.assertEqual(state["mib_obs"], 0)
         self.assertEqual(state["paging_win"], 0)
+
+    def test_unmapped_chtype_non_mib_fallback_recovers_sib1_si_pcch_without_fake_mibs(self):
+        import io
+        dlf_path = os.path.join(self.ring_dir, "fallback_recover.dlf")
+        records = [
+            # Legacy ev == 0 with unmapped chtype=0 carrying SIB1
+            _pack_rrc_ota_ext(501, 5110, 1, 0, b"SIB1_EV0_UNK", ev=0),
+            # Uncataloged chtype=0x99 on ev=14 carrying PCCH
+            _pack_rrc_ota_ext(502, 5110, 2, 0x99, b"PCCH_EV14_UNK", ev=14),
+            # Uncataloged chtype=0x44 on ev=26 carrying SI
+            _pack_rrc_ota_ext(503, 5110, 3, 0x44, b"SI_EV26_UNK", ev=26),
+            # Unmapped chtype carrying MIB-like bytes: MUST NEVER probe BCCH_BCH_Message
+            _pack_rrc_ota_ext(504, 5110, 4, 0x99, b"MIB_UNMAPPED", ev=19),
+            # Reserved 254/255 carrying valid SIB1/PCCH: MUST be ignored before fallback
+            _pack_rrc_ota_ext(505, 5110, 5, 254, b"SIB1_RES254", ev=14),
+            _pack_rrc_ota_ext(506, 5110, 6, 255, b"PCCH_RES255", ev=19),
+        ]
+        with open(dlf_path, "wb") as fh:
+            for payload in records:
+                fh.write(_pack_dlf_record(lte_decode.LOG_RRC_OTA, payload))
+
+        def greedy_bch(obj, raw):
+            obj._val = {
+                "message": {
+                    "dl-Bandwidth": "n50",
+                    "phich-Config": {"phich-Resource": "one"},
+                    "schedulingInfoSIB1-BR-r13": 0,
+                    "systemInfoUnchanged-BR-r15": False,
+                    "partEARFCN-r17": ("n0", 0),
+                }
+            }
+
+        def dec_pcch(obj, raw):
+            if raw.startswith(b"PCCH"):
+                obj._val = {
+                    "message": (
+                        "c1",
+                        ("paging", {"pagingRecordList": [{"ue": 1}, {"ue": 2}]}),
+                    )
+                }
+            else:
+                raise ValueError("not pcch")
+
+        def dec_dlsch(obj, raw):
+            if raw.startswith(b"SIB1"):
+                obj._val = {
+                    "message": (
+                        "c1",
+                        (
+                            "systemInformationBlockType1",
+                            {
+                                "cellAccessRelatedInfo": {
+                                    "cellIdentity": (7777, 28),
+                                    "trackingAreaCode": (33, 16),
+                                    "plmn-IdentityList": [
+                                        {
+                                            "plmn-Identity": {"mcc": [3, 1, 0], "mnc": [4, 1, 0]},
+                                            "cellReservedForOperatorUse": "notReserved",
+                                        }
+                                    ],
+                                }
+                            },
+                        ),
+                    )
+                }
+            elif raw.startswith(b"SI_"):
+                obj._val = {
+                    "message": (
+                        "c1",
+                        (
+                            "systemInformation",
+                            {
+                                "criticalExtensions": (
+                                    "systemInformation-r8",
+                                    {"sib-TypeAndInfo": [("sib2", {}), ("sib3", {})]},
+                                )
+                            },
+                        ),
+                    )
+                }
+            else:
+                raise ValueError("not dlsch")
+
+        lte_decode._rspec = _FakeRRCSpec({
+            "BCCH_BCH_Message": _FakeASN1Obj("BCCH_BCH_Message", greedy_bch),
+            "PCCH_Message": _FakeASN1Obj("PCCH_Message", dec_pcch),
+            "BCCH_DL_SCH_Message": _FakeASN1Obj("BCCH_DL_SCH_Message", dec_dlsch),
+        })
+
+        stderr_buf = io.StringIO()
+        with mock.patch("lte_decode._adec", wraps=lte_decode._adec) as spy_adec, \
+             mock.patch("sys.stderr", stderr_buf):
+            res = lte_decode.decode_once()
+
+        called_classes = [c.args[0] for c in spy_adec.call_args_list]
+        self.assertNotIn("BCCH_BCH_Message", called_classes)
+        self.assertFalse(os.path.exists(self.mib_f))
+        self.assertEqual(res["fallback_hits"], 3)
+        stderr_out = stderr_buf.getvalue()
+        self.assertIn("rrc_fallback_hits total=3", stderr_out)
+        self.assertIn("v0:0=1", stderr_out)
+        self.assertIn("v14:153=1", stderr_out)
+        self.assertIn("v26:68=1", stderr_out)
+
+        with open(self.cells_f) as fh:
+            by_pci = {c["pci"]: c for c in json.load(fh)}
+        self.assertEqual(set(by_pci.keys()), {501, 502, 503})
+        self.assertEqual(by_pci[501]["ch"], "BCCH_DL_SCH")
+        self.assertEqual(by_pci[501]["cell_id"], 7777)
+        self.assertEqual(by_pci[502]["ch"], "PCCH")
+        self.assertEqual(by_pci[502]["paging_recs"], 2)
+        self.assertEqual(by_pci[503]["ch"], "BCCH_DL_SCH")
+        self.assertEqual(by_pci[503]["si_types"], ["sib2", "sib3"])
+
+        with open(self.page_f) as fh:
+            pg = json.load(fh)
+        self.assertEqual(pg["pages"], 1)
+        self.assertEqual(pg["recs"], 2)
+
+        with open(self.lte_state) as fh:
+            state = json.load(fh)
+        self.assertEqual(state["rrc_logs_total"], 3)
+        self.assertEqual(state["mib_obs"], 0)
+        self.assertEqual(state["paging_win"], 1)
+
+        conn = sqlite3.connect(self.rfdb)
+        sib1_pcis = [r[0] for r in conn.execute("SELECT pci FROM sib1 ORDER BY pci").fetchall()]
+        conn.close()
+        self.assertEqual(sib1_pcis, [501])
 
     def test_standard_lte_versions_decode_sib1_si_pcch_without_fake_mibs(self):
         dlf_path = os.path.join(self.ring_dir, "std_lte_versions.dlf")
@@ -1625,8 +1765,13 @@ class TestLteChannelMappingAndLdTestParity(unittest.TestCase):
             (19, range(12, 16)),
             (26, range(12, 16)),
         ]
-        adec_mock = mock.Mock(side_effect=AssertionError("adec_fn should not be called"))
-        dl_sch_mock = mock.Mock(side_effect=AssertionError("dl_sch_fn should not be called"))
+        adec_calls = []
+
+        def fake_adec(cls_name, raw, maxoff=3):
+            adec_calls.append(cls_name)
+            return None
+
+        dl_sch_mock = mock.Mock(return_value=None)
 
         for ev, pdu_ids in bled_cases:
             for pdu_id in pdu_ids:
@@ -1637,13 +1782,15 @@ class TestLteChannelMappingAndLdTestParity(unittest.TestCase):
                         body,
                         qc_ts_raw=1000,
                         now=1700000000.0,
-                        adec_fn=adec_mock,
+                        adec_fn=fake_adec,
                         dl_sch_fn=dl_sch_mock,
                     )
                     self.assertIsNone(res)
 
-        adec_mock.assert_not_called()
-        dl_sch_mock.assert_not_called()
+        # Unmapped bled IDs enter guarded non-MIB fallback only (never BCCH_BCH_Message)
+        self.assertNotIn("BCCH_BCH_Message", adec_calls)
+        self.assertEqual(set(adec_calls), {"PCCH_Message"})
+        self.assertEqual(dl_sch_mock.call_count, sum(len(ids) for _, ids in bled_cases))
 
     def test_parse_ext_preserves_ev_and_filters_reserved_chtypes(self):
         payload = _pack_rrc_ota_ext(412, 1850, 99, 3, b"HELLO", ev=19)
@@ -1857,6 +2004,123 @@ class TestLteChannelMappingAndLdTestParity(unittest.TestCase):
             "cells": {10: "BCCH_DL_SCH", 11: "PCCH", 12: "BCCH_BCH", 15: "DL_CCCH"},
             "sib1_pcis": [10],
             "bch_call_count": 1,
+        }
+        self.assertEqual(results["lte_decode"], expected)
+        self.assertEqual(results["ld_test"], expected)
+
+    def test_ld_test_non_mib_fallback_parity_and_logging(self):
+        import io
+
+        def fake_adec(cls_name, raw, maxoff=3):
+            if cls_name == "BCCH_BCH_Message":
+                return {
+                    "message": {
+                        "dl-Bandwidth": "n50",
+                        "phich-Config": {"phich-Resource": "one"},
+                        "schedulingInfoSIB1-BR-r13": 0,
+                        "systemInfoUnchanged-BR-r15": False,
+                        "partEARFCN-r17": ("n0", 0),
+                    }
+                }
+            if cls_name == "PCCH_Message" and raw.startswith(b"PCCH"):
+                return {
+                    "message": (
+                        "c1",
+                        ("paging", {"pagingRecordList": [{"ue": 1}, {"ue": 2}]}),
+                    )
+                }
+            if cls_name == "BCCH_DL_SCH_Message" and raw.startswith(b"SIB1"):
+                return {
+                    "message": (
+                        "c1",
+                        (
+                            "systemInformationBlockType1",
+                            {
+                                "cellAccessRelatedInfo": {
+                                    "cellIdentity": (6666, 28),
+                                    "trackingAreaCode": (55, 16),
+                                    "plmn-IdentityList": [
+                                        {
+                                            "plmn-Identity": {"mcc": [3, 1, 0], "mnc": [4, 1, 0]},
+                                            "cellReservedForOperatorUse": "notReserved",
+                                        }
+                                    ],
+                                }
+                            },
+                        ),
+                    )
+                }
+            return None
+
+        frames = b"".join([
+            # Unmapped ev=0 chtype=0 SIB1 -> recovered via guarded fallback
+            _pack_dlf_record(lte_decode.LOG_RRC_OTA, _pack_rrc_ota_ext(20, 5110, 1, 0, b"SIB1_FB_V0", ev=0)),
+            # Unmapped ev=14 chtype=0x99 PCCH -> recovered via guarded fallback
+            _pack_dlf_record(lte_decode.LOG_RRC_OTA, _pack_rrc_ota_ext(21, 5110, 2, 0x99, b"PCCH_FB_V14", ev=14)),
+            # Unmapped ev=19 chtype=0x99 MIB-like -> must NOT invoke BCCH_BCH_Message
+            _pack_dlf_record(lte_decode.LOG_RRC_OTA, _pack_rrc_ota_ext(22, 5110, 3, 0x99, b"MIB_FB_SKIP", ev=19)),
+            # Reserved 254/255 carrying valid SIB1/PCCH -> ignored before fallback
+            _pack_dlf_record(lte_decode.LOG_RRC_OTA, _pack_rrc_ota_ext(23, 5110, 4, 254, b"SIB1_RES254", ev=14)),
+            _pack_dlf_record(lte_decode.LOG_RRC_OTA, _pack_rrc_ota_ext(24, 5110, 5, 255, b"PCCH_RES255", ev=19)),
+        ])
+
+        results = {}
+        for mod in (lte_decode, ld_test):
+            with tempfile.TemporaryDirectory() as td:
+                ring_dir = os.path.join(td, "ring")
+                os.makedirs(ring_dir, exist_ok=True)
+                with open(os.path.join(ring_dir, "fallback_parity.dlf"), "wb") as fh:
+                    fh.write(frames)
+                paths = {
+                    "RING": ring_dir,
+                    "RFDB": os.path.join(td, "rf.db"),
+                    "LTE_STATE": os.path.join(td, "lte_state.json"),
+                    "STATE_F": os.path.join(td, "decode_state.json"),
+                    "CELLS_F": os.path.join(td, "decoded_cells.json"),
+                    "MIB_F": os.path.join(td, "mib_obs.json"),
+                    "PAGE_F": os.path.join(td, "paging_obs.json"),
+                    "PHY_F": os.path.join(td, "phy_rssi.json"),
+                }
+                if hasattr(mod, "RINGS"):
+                    paths["RINGS"] = [ring_dir]
+                stderr_buf = io.StringIO()
+                with mock.patch.multiple(mod, **paths), \
+                     mock.patch.object(mod, "_adec", side_effect=fake_adec) as spy_adec, \
+                     mock.patch("sys.stderr", stderr_buf):
+                    mod.decode_once()
+                    bch_calls = [c for c in spy_adec.call_args_list if c.args[0] == "BCCH_BCH_Message"]
+
+                with open(paths["LTE_STATE"]) as fh:
+                    st = json.load(fh)
+                with open(paths["CELLS_F"]) as fh:
+                    cells = {c["pci"]: c["ch"] for c in json.load(fh)}
+                with open(paths["PAGE_F"]) as fh:
+                    pg = json.load(fh)
+                conn = sqlite3.connect(paths["RFDB"])
+                sib1_pcis = [r[0] for r in conn.execute("SELECT pci FROM sib1 ORDER BY pci").fetchall()]
+                conn.close()
+                results[mod.__name__] = {
+                    "rrc_logs_total": st["rrc_logs_total"],
+                    "mib_obs": st["mib_obs"],
+                    "mib_file_exists": os.path.exists(paths["MIB_F"]),
+                    "paging_win": st["paging_win"],
+                    "paging_recs": pg["recs"],
+                    "cells": cells,
+                    "sib1_pcis": sib1_pcis,
+                    "bch_call_count": len(bch_calls),
+                    "stderr": stderr_buf.getvalue().strip(),
+                }
+
+        expected = {
+            "rrc_logs_total": 2,
+            "mib_obs": 0,
+            "mib_file_exists": False,
+            "paging_win": 1,
+            "paging_recs": 2,
+            "cells": {20: "BCCH_DL_SCH", 21: "PCCH"},
+            "sib1_pcis": [20],
+            "bch_call_count": 0,
+            "stderr": "rrc_fallback_hits total=2 v0:0=1,v14:153=1",
         }
         self.assertEqual(results["lte_decode"], expected)
         self.assertEqual(results["ld_test"], expected)

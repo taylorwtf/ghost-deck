@@ -453,43 +453,68 @@ def parse_ext(payload):
 
 
 def dispatch_rrc_ota(body, qc_ts_raw, now=None, adec_fn=None, dl_sch_fn=None):
-    """Parse and strictly dispatch a 0xB0C0 LTE RRC OTA frame by resolved logical channel."""
+    """Parse and dispatch a 0xB0C0 LTE RRC OTA frame by resolved logical channel.
+
+    Known channels dispatch directly to their matching ASN.1 message class (or record
+    cell metadata without probing for recognized non-decoded channels). Unmapped
+    non-reserved channels enter a guarded non-MIB fallback that probes only
+    dl_sch_facts (BCCH_DL_SCH_Message) and PCCH_Message, never BCCH_BCH_Message.
+    """
     pr = parse_ext(body)
     if not pr:
         return None
     phy, freq, sfn, chtype, msg, ev = pr
     ch_name = resolve_lte_channel(ev, chtype)
-    if ch_name is None:
-        return None
     if now is None:
         now = time.time()
     if adec_fn is None:
         adec_fn = _adec
     if dl_sch_fn is None:
         dl_sch_fn = dl_sch_facts
-    rec = {"pci": phy, "earfcn": freq, "src": "diag", "ch": ch_name, "t": now}
     mib_obs = None
     pages = 0
     page_recs = 0
     sib1_row = None
-    if msg:
-        if ch_name == "BCCH_BCH":
-            v = adec_fn("BCCH_BCH_Message", msg, 2)
-            if v:
-                mfp = mib_facts(v)
-                if mfp:
-                    mib_obs = (qc_ts(qc_ts_raw), mfp)
-        elif ch_name == "PCCH":
+    fallback = False
+    if ch_name is not None:
+        rec = {"pci": phy, "earfcn": freq, "src": "diag", "ch": ch_name, "t": now}
+        if msg:
+            if ch_name == "BCCH_BCH":
+                v = adec_fn("BCCH_BCH_Message", msg, 2)
+                if v:
+                    mfp = mib_facts(v)
+                    if mfp:
+                        mib_obs = (qc_ts(qc_ts_raw), mfp)
+            elif ch_name == "PCCH":
+                v = adec_fn("PCCH_Message", msg, 2)
+                if v:
+                    pages = 1
+                    page_recs = page_count(v)
+            elif ch_name == "BCCH_DL_SCH":
+                f2 = dl_sch_fn(msg)
+                if f2:
+                    rec.update(f2)
+                    if f2.get("cell_id") is not None:
+                        sib1_row = (now, phy, freq, json.dumps(f2))
+    else:
+        if not msg:
+            return None
+        fallback = True
+        f2 = dl_sch_fn(msg)
+        if f2:
+            ch_name = "BCCH_DL_SCH"
+            rec = {"pci": phy, "earfcn": freq, "src": "diag", "ch": ch_name, "t": now}
+            rec.update(f2)
+            if f2.get("cell_id") is not None:
+                sib1_row = (now, phy, freq, json.dumps(f2))
+        else:
             v = adec_fn("PCCH_Message", msg, 2)
-            if v:
-                pages = 1
-                page_recs = page_count(v)
-        elif ch_name == "BCCH_DL_SCH":
-            f2 = dl_sch_fn(msg)
-            if f2:
-                rec.update(f2)
-                if f2.get("cell_id") is not None:
-                    sib1_row = (now, phy, freq, json.dumps(f2))
+            if not v:
+                return None
+            ch_name = "PCCH"
+            rec = {"pci": phy, "earfcn": freq, "src": "diag", "ch": ch_name, "t": now}
+            pages = 1
+            page_recs = page_count(v)
     return {
         "phy": phy,
         "freq": freq,
@@ -497,6 +522,7 @@ def dispatch_rrc_ota(body, qc_ts_raw, now=None, adec_fn=None, dl_sch_fn=None):
         "ev": ev,
         "chtype": chtype,
         "ch": ch_name,
+        "fallback": fallback,
         "rec": rec,
         "mib": mib_obs,
         "pages": pages,
@@ -809,6 +835,7 @@ def _decode_once_locked():
         cells = {}
         fresh_cells_by_node = collections.defaultdict(dict)
         n_parsed = 0
+        fallback_hits = collections.Counter()
         phy_samples_by_node = collections.defaultdict(lambda: collections.deque(maxlen=6000))
         mibs_by_node = collections.defaultdict(list)
         mib_total = 0
@@ -902,6 +929,8 @@ def _decode_once_locked():
                                 pages_by_node[ring_node][1] += dispatched["page_recs"]
                             if dispatched["sib1_row"] is not None:
                                 sib1_rows.append(dispatched["sib1_row"] + (ring_node,))
+                            if dispatched.get("fallback"):
+                                fallback_hits[(dispatched["ev"], dispatched["chtype"])] += 1
                             cells[(dispatched["phy"], dispatched["freq"])] = dispatched["rec"]
                             fresh_cells_by_node[ring_node][(dispatched["phy"], dispatched["freq"])] = dispatched["rec"]
                             n_parsed += 1
@@ -1006,6 +1035,14 @@ def _decode_once_locked():
         except Exception as e:
             db_err = str(e)
             print("db_err", e, file=sys.stderr)
+        if fallback_hits:
+            pairs = ",".join(
+                f"v{ev}:{ct}={cnt}" for (ev, ct), cnt in sorted(fallback_hits.items())
+            )
+            print(
+                f"rrc_fallback_hits total={sum(fallback_hits.values())} {pairs}",
+                file=sys.stderr,
+            )
         save_state(st)
     except Exception as e:
         decode_err = str(e)
@@ -1013,6 +1050,7 @@ def _decode_once_locked():
         cells = {}
         latest = []
         n_parsed = -1
+        fallback_hits = collections.Counter()
         mib_total = 0
         pages = 0
         print("decode_err", e, file=sys.stderr)
@@ -1050,6 +1088,7 @@ def _decode_once_locked():
         "decode_err": decode_err,
         "err": err_msg,
         "rrc_parsed": n_parsed,
+        "fallback_hits": sum(fallback_hits.values()),
         "cells": len(cells),
         "mibs": mib_total,
         "pages": pages,
