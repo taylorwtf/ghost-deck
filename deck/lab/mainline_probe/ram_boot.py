@@ -257,7 +257,7 @@ def verify_image_sha256(
     target = Path(image_path)
     try:
         with open_regular_file_stream(target, max_bytes=max_image_bytes) as (fh, st):
-            resolved_expected: Optional[str] = None
+            explicit_expected: Optional[str] = None
             if expected_sha256 is not None and expected_sha256.strip():
                 candidate = expected_sha256.strip()
                 if not _SHA256_RE.match(candidate):
@@ -270,10 +270,12 @@ def verify_image_sha256(
                         "actual_sha256": None,
                         "detail": "Expected SHA-256 must be exactly 64 hexadecimal characters",
                     }
-                resolved_expected = candidate.lower()
-            elif manifest_path is not None:
+                explicit_expected = candidate.lower()
+
+            manifest_expected: Optional[str] = None
+            if manifest_path is not None:
                 try:
-                    resolved_expected = load_expected_sha256_from_manifest(
+                    manifest_expected = load_expected_sha256_from_manifest(
                         manifest_path, target.name
                     )
                 except UnsafeManifestPathError as exc:
@@ -282,7 +284,7 @@ def verify_image_sha256(
                         "reason": FAIL_UNSAFE_IMAGE_PATH,
                         "verified": False,
                         "image_path": str(target),
-                        "expected_sha256": None,
+                        "expected_sha256": explicit_expected,
                         "actual_sha256": None,
                         "detail": str(exc),
                     }
@@ -292,10 +294,44 @@ def verify_image_sha256(
                         "reason": FAIL_CHECKSUM_MISMATCH,
                         "verified": False,
                         "image_path": str(target),
-                        "expected_sha256": None,
+                        "expected_sha256": explicit_expected,
                         "actual_sha256": None,
                         "detail": f"Unable to load SHA-256 manifest {manifest_path}: {exc}",
                     }
+
+            resolved_expected: Optional[str] = None
+            if explicit_expected is not None and manifest_path is not None:
+                if manifest_expected is None:
+                    return {
+                        "status": STATUS_FAIL,
+                        "reason": FAIL_CHECKSUM_MISMATCH,
+                        "verified": False,
+                        "image_path": str(target),
+                        "expected_sha256": explicit_expected,
+                        "actual_sha256": None,
+                        "detail": (
+                            f"SHA-256 manifest {manifest_path} has no entry for "
+                            f"{target.name} to confirm expected SHA-256"
+                        ),
+                    }
+                if manifest_expected != explicit_expected:
+                    return {
+                        "status": STATUS_FAIL,
+                        "reason": FAIL_CHECKSUM_MISMATCH,
+                        "verified": False,
+                        "image_path": str(target),
+                        "expected_sha256": explicit_expected,
+                        "actual_sha256": None,
+                        "detail": (
+                            f"SHA-256 conflict between expected digest ({explicit_expected}) "
+                            f"and manifest {manifest_path} ({manifest_expected})"
+                        ),
+                    }
+                resolved_expected = explicit_expected
+            elif explicit_expected is not None:
+                resolved_expected = explicit_expected
+            else:
+                resolved_expected = manifest_expected
 
             if resolved_expected is None:
                 return {
@@ -499,11 +535,14 @@ def run_ram_boot(
             "detail": checksum_res["detail"],
         }
 
+    raw_image_path = Path(image_path)
+    canonical_image_path = raw_image_path.parent.resolve() / raw_image_path.name
+
     # Build strictly non-destructive RAM-boot command
     argv: List[str] = [fastboot_bin]
     if serial:
         argv.extend(["-s", serial.strip()])
-    argv.extend(["boot", str(Path(image_path).resolve())])
+    argv.extend(["boot", str(canonical_image_path)])
 
     allowed, reason = validate_fastboot_argv(argv)
     if not allowed:
@@ -551,6 +590,25 @@ def run_ram_boot(
     allowed_exec, reason_exec = validate_fastboot_argv(exec_argv)
     if not allowed_exec:  # pragma: no cover - defensive guard
         raise ForbiddenFastbootCommandError(reason_exec)
+
+    # Re-verify canonical image path immediately before invoking fastboot boot
+    reverify_res = verify_image_sha256(
+        canonical_image_path,
+        expected_sha256=checksum_res["expected_sha256"],
+    )
+    if not reverify_res["verified"]:
+        fail_reason = reverify_res["reason"]
+        if fail_reason not in (FAIL_CHECKSUM_MISMATCH, FAIL_UNSAFE_IMAGE_PATH):
+            fail_reason = FAIL_UNSAFE_IMAGE_PATH
+        return {
+            "status": STATUS_FAIL,
+            "reason": fail_reason,
+            "executed": False,
+            "command": exec_argv,
+            "sha256": reverify_res,
+            "detail": f"Pre-exec image re-verification failed: {reverify_res['detail']}",
+        }
+    checksum_res = reverify_res
 
     exec_fn = subprocess.run if runner is None else runner
     try:
