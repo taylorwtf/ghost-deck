@@ -253,35 +253,133 @@ def db_latest(last_sib1_rowid=None, last_sib1_ts=0, last_sib1_db_id=None):
                 pass
     return out
 
-def evts_insert(kind, data):
+_ENSURED_EVENTS_DB = None
+
+
+def _open_rfdb():
+    c = sqlite3.connect(RFDB, timeout=15, isolation_level=None)
+    try:
+        c.execute("PRAGMA busy_timeout=15000")
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("PRAGMA synchronous=NORMAL")
+    except Exception:
+        c.close()
+        raise
+    return c
+
+
+def _rfdb_cache_key():
+    db_id = _rfdb_id()
+    if db_id is None:
+        return None
+    return (os.path.abspath(RFDB), db_id[0], db_id[1])
+
+
+def _import_rfdb_fleet():
+    try:
+        from rfdb_fleet import get_local_node_id, migrate_rfdb_node_provenance, table_has_column
+    except ImportError:  # pragma: no cover - package import path
+        from deck.rfdb_fleet import get_local_node_id, migrate_rfdb_node_provenance, table_has_column
+    return get_local_node_id, migrate_rfdb_node_provenance, table_has_column
+
+
+def ensure_events_table():
+    global _ENSURED_EVENTS_DB
+    get_local_node_id, migrate_rfdb_node_provenance, table_has_column = _import_rfdb_fleet()
+    node_id = get_local_node_id()
     c = None
     try:
-        try:
-            from rfdb_fleet import get_local_node_id, migrate_rfdb_node_provenance, table_has_column
-        except ImportError:  # pragma: no cover - package import path
-            from deck.rfdb_fleet import get_local_node_id, migrate_rfdb_node_provenance, table_has_column
-        node_id = get_local_node_id()
-        c = sqlite3.connect(RFDB, timeout=15)
-        c.execute("PRAGMA busy_timeout=15000")
+        c = _open_rfdb()
+        c.execute("BEGIN IMMEDIATE")
         c.execute(
             f"CREATE TABLE IF NOT EXISTS events(ts REAL,src TEXT,kind TEXT,data TEXT,"
             f"node_id TEXT NOT NULL DEFAULT '{node_id}')"
         )
         if not table_has_column(c, "events", "node_id"):
             migrate_rfdb_node_provenance(c, default_node_id=node_id)
-        c.execute(
-            "INSERT INTO events(ts,src,kind,data,node_id) VALUES(?,?,?,?,?)",
-            (time.time(), "modem_log", kind, json.dumps(data), node_id),
-        )
-        c.commit()
-    except Exception:
-        pass
+        c.execute("COMMIT")
+        _ENSURED_EVENTS_DB = _rfdb_cache_key()
+        return True
+    except Exception as e:
+        if c is not None and c.in_transaction:
+            try:
+                c.execute("ROLLBACK")
+            except Exception:
+                pass
+        print("[modem_log] ensure_events_table error: %r" % e, file=sys.stderr, flush=True)
+        return False
     finally:
         if c is not None:
             try:
                 c.close()
             except Exception:
                 pass
+
+
+def evts_insert_batch(rows):
+    global _ENSURED_EVENTS_DB
+    if not rows:
+        return True
+    get_local_node_id, _, _ = _import_rfdb_fleet()
+    node_id = get_local_node_id()
+    now_ts = time.time()
+    payload = []
+    for item in rows:
+        if len(item) == 3:
+            ts, kind, data = item
+        else:
+            kind, data = item
+            ts = now_ts
+        payload.append((ts, "modem_log", kind, json.dumps(data), node_id))
+
+    cache_key = _rfdb_cache_key()
+    if cache_key is None or _ENSURED_EVENTS_DB != cache_key:
+        if not ensure_events_table():
+            return False
+
+    for attempt in range(2):
+        c = None
+        try:
+            c = _open_rfdb()
+            c.execute("BEGIN IMMEDIATE")
+            c.executemany(
+                "INSERT INTO events(ts,src,kind,data,node_id) VALUES(?,?,?,?,?)",
+                payload,
+            )
+            c.execute("COMMIT")
+            return True
+        except sqlite3.OperationalError as e:
+            if c is not None and c.in_transaction:
+                try:
+                    c.execute("ROLLBACK")
+                except Exception:
+                    pass
+            msg = str(e).lower()
+            if attempt == 0 and ("no such table" in msg or "has no column named" in msg):
+                _ENSURED_EVENTS_DB = None
+                if ensure_events_table():
+                    continue
+            print("[modem_log] evts_insert_batch error: %r" % e, file=sys.stderr, flush=True)
+            return False
+        except Exception as e:
+            if c is not None and c.in_transaction:
+                try:
+                    c.execute("ROLLBACK")
+                except Exception:
+                    pass
+            print("[modem_log] evts_insert_batch error: %r" % e, file=sys.stderr, flush=True)
+            return False
+        finally:
+            if c is not None:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+    return False
+
+
+def evts_insert(kind, data):
+    return evts_insert_batch([(kind, data)])
 
 def open_log_writer(path=None, max_bytes=None, backup_count=None):
     return RotatingJsonlWriter(
@@ -328,6 +426,7 @@ def run_cycle(state, fh, t0=None):
     state.setdefault("off", {})
     state.setdefault("cells_seen", {})
     changes = 0
+    pending_events = []
 
     cells_new, phy = scan_ring_dirs(state)
     lt = jload(EDGE + "/lte_state.json", {}) or {}
@@ -349,7 +448,7 @@ def run_cycle(state, fh, t0=None):
                    "ch": e["ch"], "recs": e["recs"],
                    "first_seen_t": t0}
             emit(fh, rec)
-            evts_insert("modem_cell_new", rec)
+            pending_events.append(("modem_cell_new", rec))
             changes += 1
             state["cells_seen"][key] = {"last": t0, "recs": e["recs"],
                                         "first": t0}
@@ -370,7 +469,7 @@ def run_cycle(state, fh, t0=None):
                    "band": band_of(int(earfcn)),
                    "note": "not re-observed for >%ds" % GONE_AFTER_S}
             emit(fh, rec)
-            evts_insert("modem_cell_gone", rec)
+            pending_events.append(("modem_cell_gone", rec))
             del state["cells_seen"][key]
             changes += 1
 
@@ -398,7 +497,7 @@ def run_cycle(state, fh, t0=None):
                    "mcc": facts.get("mcc"), "mnc": facts.get("mnc"),
                    "band": band_of(sib["earfcn"]), "dl_mhz": mhz_of(sib["earfcn"])}
             emit(fh, rec)
-            evts_insert("modem_sib1", rec)
+            pending_events.append(("modem_sib1", rec))
             state["last_sib1_rowid"] = max(state.get("last_sib1_rowid") or 0, sib["rowid"])
             if sib["ts"] is not None:
                 state["last_sib1_ts"] = max(state.get("last_sib1_ts") or 0, sib["ts"])
@@ -407,6 +506,9 @@ def run_cycle(state, fh, t0=None):
             state["last_sib1_rowid"] = dbl["sib1_max_rowid"]
         if dbl.get("sib1_db_id") is not None:
             state["sib1_db_id"] = dbl["sib1_db_id"]
+
+    if pending_events:
+        evts_insert_batch(pending_events)
 
     # phy change line (only when new samples arrived)
     if phy and phy.get("n"):
@@ -461,6 +563,7 @@ def main():
         sys.exit(0)
 
     print("[modem_log] start pid=%d cadence=%ds out=%s" % (os.getpid(), CADENCE_S, OUT), flush=True)
+    ensure_events_table()
     state = jload(STATE_F, {"off": {}, "cells_seen": {}})
     state.setdefault("cells_seen", {})
     fh = open_log_writer()

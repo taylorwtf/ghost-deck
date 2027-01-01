@@ -158,8 +158,9 @@ class TestMainDeduplicationAndNofix(unittest.TestCase):
             cycle_idx[0] += 1
             return dumpsys_outputs[idx]
 
-        def fake_db_insert(ts, f):
-            db_inserts.append((ts, dict(f)))
+        def fake_db_insert_fixes(fixes):
+            for ts, f in fixes:
+                db_inserts.append((ts, dict(f)))
             return True
 
         def fake_sleep(dur):
@@ -170,9 +171,10 @@ class TestMainDeduplicationAndNofix(unittest.TestCase):
 
         with (
             mock.patch.object(gnss_log, "acquire_lock", return_value=object()),
+            mock.patch.object(gnss_log, "ensure_gnss_table", return_value=True),
             mock.patch.object(gnss_log, "open_log_writer", return_value=writer),
             mock.patch.object(gnss_log, "dumpsys_location", side_effect=fake_dumpsys),
-            mock.patch.object(gnss_log, "db_insert_fix", side_effect=fake_db_insert),
+            mock.patch.object(gnss_log, "db_insert_fixes", side_effect=fake_db_insert_fixes),
             mock.patch.object(gnss_log.time, "time", side_effect=fake_time),
             mock.patch.object(gnss_log.time, "sleep", side_effect=fake_sleep),
             self.assertRaises(_StopLoop),

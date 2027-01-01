@@ -154,25 +154,52 @@ def parse_fixes(text):
         })
     return fixes
 
-def db_insert_fix(ts, f):
+_ENSURED_GNSS_DB = None
+
+
+def _open_rfdb():
+    c = sqlite3.connect(RFDB, timeout=15, isolation_level=None)
+    try:
+        c.execute("PRAGMA busy_timeout=15000")
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("PRAGMA synchronous=NORMAL")
+    except Exception:
+        c.close()
+        raise
+    return c
+
+
+def _rfdb_cache_key():
+    try:
+        st = os.stat(RFDB)
+        return (os.path.abspath(RFDB), st.st_dev, st.st_ino)
+    except OSError:
+        return None
+
+
+def ensure_gnss_table():
+    global _ENSURED_GNSS_DB
+    node_id = get_local_node_id()
     c = None
     try:
-        node_id = get_local_node_id()
-        c = sqlite3.connect(RFDB, timeout=15)
-        c.execute("PRAGMA busy_timeout=15000")
+        c = _open_rfdb()
+        c.execute("BEGIN IMMEDIATE")
         c.execute(
             f"CREATE TABLE IF NOT EXISTS gnss(ts REAL,lat REAL,lon REAL,alt REAL,"
             f"sats INTEGER,cn0 REAL,node_id TEXT NOT NULL DEFAULT '{node_id}')"
         )
         if not table_has_column(c, "gnss", "node_id"):
             migrate_rfdb_node_provenance(c, default_node_id=node_id)
-        c.execute(
-            "INSERT INTO gnss(ts,lat,lon,alt,sats,cn0,node_id) VALUES(?,?,?,?,?,?,?)",
-            (ts, f.get("lat"), f.get("lon"), f.get("alt_m"), None, None, node_id),
-        )
-        c.commit()
+        c.execute("COMMIT")
+        _ENSURED_GNSS_DB = _rfdb_cache_key()
         return True
-    except Exception:
+    except Exception as e:
+        if c is not None and c.in_transaction:
+            try:
+                c.execute("ROLLBACK")
+            except Exception:
+                pass
+        print("[gnss_log] ensure_gnss_table error: %r" % e, file=sys.stderr, flush=True)
         return False
     finally:
         if c is not None:
@@ -180,6 +207,65 @@ def db_insert_fix(ts, f):
                 c.close()
             except Exception:
                 pass
+
+
+def db_insert_fixes(fixes):
+    global _ENSURED_GNSS_DB
+    if not fixes:
+        return True
+    node_id = get_local_node_id()
+    payload = [
+        (ts, f.get("lat"), f.get("lon"), f.get("alt_m"), None, None, node_id)
+        for ts, f in fixes
+    ]
+    cache_key = _rfdb_cache_key()
+    if cache_key is None or _ENSURED_GNSS_DB != cache_key:
+        if not ensure_gnss_table():
+            return False
+
+    for attempt in range(2):
+        c = None
+        try:
+            c = _open_rfdb()
+            c.execute("BEGIN IMMEDIATE")
+            c.executemany(
+                "INSERT INTO gnss(ts,lat,lon,alt,sats,cn0,node_id) VALUES(?,?,?,?,?,?,?)",
+                payload,
+            )
+            c.execute("COMMIT")
+            return True
+        except sqlite3.OperationalError as e:
+            if c is not None and c.in_transaction:
+                try:
+                    c.execute("ROLLBACK")
+                except Exception:
+                    pass
+            msg = str(e).lower()
+            if attempt == 0 and ("no such table" in msg or "has no column named" in msg):
+                _ENSURED_GNSS_DB = None
+                if ensure_gnss_table():
+                    continue
+            print("[gnss_log] db_insert_fixes error: %r" % e, file=sys.stderr, flush=True)
+            return False
+        except Exception as e:
+            if c is not None and c.in_transaction:
+                try:
+                    c.execute("ROLLBACK")
+                except Exception:
+                    pass
+            print("[gnss_log] db_insert_fixes error: %r" % e, file=sys.stderr, flush=True)
+            return False
+        finally:
+            if c is not None:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+    return False
+
+
+def db_insert_fix(ts, f):
+    return db_insert_fixes([(ts, f)])
 
 def open_log_writer(path=None, max_bytes=None, backup_count=None):
     return RotatingJsonlWriter(
@@ -231,6 +317,7 @@ def main():
         sys.exit(0)
 
     print("[gnss_log] start pid=%d cadence=%ds out=%s" % (os.getpid(), CADENCE_S, OUT), flush=True)
+    ensure_gnss_table()
     fh = open_log_writer()
     emit(fh, {"type": "init", "pid": os.getpid(), "cadence_s": CADENCE_S,
               "source": "dumpsys_location",
@@ -269,6 +356,7 @@ def main():
                 for f in fixes:
                     p = f.get("provider") or "?"
                     best[p] = f
+                pending_fixes = []
                 for p, f in best.items():
                     key = (p, f.get("lat"), f.get("lon"), f.get("alt_m"),
                            f.get("speed_mps"), f.get("reported_time"))
@@ -281,9 +369,10 @@ def main():
                                "accuracy_m": f.get("accuracy_m"),
                                "sats": None, "cn0": None}
                         emit(fh, rec)
-                        if db_insert_fix(t0, f):
-                            n_fix += 1
+                        pending_fixes.append((t0, f))
                         last_fix_by_provider[p] = (key, t0)
+                if pending_fixes and db_insert_fixes(pending_fixes):
+                    n_fix += len(pending_fixes)
             else:
                 if last_nofix_ts is None or t0 - last_nofix_ts >= NOFIX_KEEPALIVE_S:
                     emit(fh, {"type": "nofix", "fix": 0, "src": "dumpsys_location"})
