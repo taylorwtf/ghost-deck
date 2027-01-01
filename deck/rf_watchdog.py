@@ -42,6 +42,7 @@ SQLITE_BUSY_TIMEOUT_MS = 15000
 LOOP_BACKOFF_BASE = 5.0
 LOOP_BACKOFF_MAX = 60.0
 EVIL_TWIN_RECENCY_S = 300
+EVIL_TWIN_MAX_DELTA_MHZ = 5
 IGNORED_SSIDS = frozenset({"<hidden>", "<unknown ssid>"})
 _hb = 0
 
@@ -556,21 +557,41 @@ def run_cycle(base, alerts, dirty=False):
                     ssid_map = {}
                     next_base["ssid_bss"][ssid] = ssid_map
                     next_dirty = True
-                if last is not None and (ts - last) < EVIL_TWIN_RECENCY_S:
+                mhz_num = _finite_num(mhz)
+                if (
+                    last is not None
+                    and (ts - last) < EVIL_TWIN_RECENCY_S
+                    and mhz_num is not None
+                    and mhz_num > 0
+                ):
+                    evil_seen = next_base.get("evil_twin_seen")
+                    if not isinstance(evil_seen, dict):
+                        evil_seen = {}
                     for b2, m2 in ssid_map.items():
-                        if b2 == bssid or m2 is None or mhz is None or abs(m2 - mhz) > 25:
+                        m2_num = _finite_num(m2)
+                        if (
+                            b2 == bssid
+                            or m2_num is None
+                            or m2_num <= 0
+                            or abs(m2_num - mhz_num) > EVIL_TWIN_MAX_DELTA_MHZ
+                        ):
                             continue
                         b2_last = wifi_last.get(b2)
                         if b2_last is None or (ts - b2_last) >= EVIL_TWIN_RECENCY_S:
                             continue
                         b_lo, b_hi = (bssid, b2) if bssid < b2 else (b2, bssid)
                         key = f"EVIL_TWIN:{ssid}:{b_lo}:{b_hi}"
-                        if not any(a.get("key") == key for a in next_alerts):
+                        if key not in evil_seen and not any(a.get("key") == key for a in next_alerts):
                             _d = {"ts": now(), "sev": "HIGH", "rule": "EVIL_TWIN",
                                   "key": key, "data": f"{ssid}: {bssid}@{mhz} vs {b2}@{m2}"}
                             if fresh("EVIL_TWIN", key, alert_t=next_alert_t):
                                 next_alerts.append(_d)
                                 _insert_event(db, ts, "watchdog", "EVIL_TWIN", _d["data"], has_node_id=events_has_node_id)
+                                if not isinstance(next_base.get("evil_twin_seen"), dict):
+                                    next_base["evil_twin_seen"] = {}
+                                next_base["evil_twin_seen"][key] = ts
+                                evil_seen = next_base["evil_twin_seen"]
+                                next_dirty = True
                 if ssid_map.get(bssid) != mhz:
                     ssid_map[bssid] = mhz
                     next_dirty = True
