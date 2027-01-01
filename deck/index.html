@@ -3211,7 +3211,7 @@ function _schedulePollStep(){
  if(_pollTicks>=10){_pollTicks=0;_pollT=setTimeout(function(){_pollT=0;if(!_wsPaused&&!document.hidden)connect();},3000);return;}
  _pollT=setTimeout(poll,3000);
 }
-function poll(){if(_wsPaused||document.hidden){window.pollOn=0;return;}if(_pollT){clearTimeout(_pollT);_pollT=0;}window.pollOn=1;if(_kioskReportedHidden&&!document.hidden){_sendKioskState(false);}
+function poll(){if(_wsPaused||document.hidden){window.pollOn=0;return;}if(_pollT){clearTimeout(_pollT);_pollT=0;}window.pollOn=1;if(_kioskReportedHidden&&!document.hidden)_sendKioskState(false);
  fetch("/api/stage2").then(function(r){if(!r.ok)throw new Error(r.status);return typeof r.text==="function"?r.text():r.json().then(function(o){return JSON.stringify(o);});}).then(function(raw){
   if(_wsPaused||document.hidden||!window.pollOn){window.pollOn=0;return;}var d=JSON.parse(raw),sig=_pollPayloadSig(d,raw),nowMs=Date.now();
   var wasStale=!lastMsg||(nowMs-lastMsg)>=20000||(typeof _sleepWasStale!=="undefined"&&_sleepWasStale);
