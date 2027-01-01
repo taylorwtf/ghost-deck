@@ -15,6 +15,7 @@ Enforces:
 from __future__ import annotations
 
 import errno
+import math
 import os
 import select
 import signal
@@ -71,6 +72,11 @@ UBX_ID_NAV_SAT = 0x35
 UBX_NAV_PVT_LEN = 92
 UBX_MAX_PAYLOAD_LEN = 4096
 NMEA_MAX_LINE_LEN = 512
+
+# NMEA-0183 GGA fix quality indicators representing actual satellite fixes:
+# 1=GPS, 2=DGPS, 3=PPS, 4=RTK, 5=Float RTK.
+# Excludes 0 (invalid), 6 (dead reckoning), 7 (manual input), 8 (simulator).
+VALID_GGA_FIX_QUALITIES = frozenset({1, 2, 3, 4, 5})
 
 DISCONNECT_ERRNOS = frozenset(
     {
@@ -142,17 +148,20 @@ def _parse_nmea_coord(raw: str, hemi: str, is_lon: bool) -> Optional[float]:
     raw_s = raw.strip()
     if len(raw_s) < deg_digits + 2:
         return None
+    deg_part = raw_s[:deg_digits]
+    if not (deg_part.isascii() and deg_part.isdigit()):
+        return None
     try:
-        deg = int(raw_s[:deg_digits])
+        deg = int(deg_part)
         minutes = float(raw_s[deg_digits:])
     except ValueError:
         return None
-    if minutes < 0.0 or minutes >= 60.0:
+    if not math.isfinite(minutes) or minutes < 0.0 or minutes >= 60.0:
         return None
     val = deg + (minutes / 60.0)
     if hemi_u in ("S", "W"):
         val = -val
-    if abs(val) > max_abs:
+    if not math.isfinite(val) or abs(val) > max_abs:
         return None
     return round(val, 7)
 
@@ -172,9 +181,12 @@ def _safe_float(val: str) -> Optional[float]:
     if not s:
         return None
     try:
-        return float(s)
+        f = float(s)
     except ValueError:
         return None
+    if not math.isfinite(f):
+        return None
+    return f
 
 
 def _format_nmea_utc_time(raw_time: str) -> Optional[str]:
@@ -203,8 +215,9 @@ def _format_nmea_utc_date(raw_date: str) -> Optional[str]:
 def parse_gga(sentence: str) -> Optional[Dict[str, Any]]:
     """Parse a checksum-verified NMEA ``$xxGGA`` sentence.
 
-    Enforces ZERO-MOCK: when ``fix_quality == 0``, ``lat``, ``lon``, and ``alt``
-    are explicitly ``None``.
+    Enforces ZERO-MOCK: when ``fix_quality`` is not in ``VALID_GGA_FIX_QUALITIES``
+    (satellite fixes 1-5), ``lat``, ``lon``, and ``alt`` are explicitly ``None``
+    and ``fix_valid`` is ``False``.
     """
     ok, body = verify_nmea_checksum(sentence)
     if not ok or body is None:
@@ -224,7 +237,7 @@ def parse_gga(sentence: str) -> Optional[Dict[str, Any]]:
     sats = _safe_int(fields[7])
     hdop = _safe_float(fields[8])
 
-    if fix_quality >= 1:
+    if fix_quality in VALID_GGA_FIX_QUALITIES:
         lat = _parse_nmea_coord(fields[2], fields[3], is_lon=False)
         lon = _parse_nmea_coord(fields[4], fields[5], is_lon=True)
         alt = _safe_float(fields[9])

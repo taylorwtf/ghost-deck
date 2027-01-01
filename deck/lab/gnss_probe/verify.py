@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sqlite3
 import sys
 from pathlib import Path
@@ -56,24 +57,49 @@ def load_jsonl(path: Path) -> List[Dict[str, Any]]:
     return _runtime_load_jsonl(path, skip_invalid=True)
 
 
+def _is_finite_number(val: Any) -> bool:
+    """Return True iff ``val`` is a non-boolean finite int or float."""
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+
+
+def _parse_strict_int(val: Any) -> Optional[int]:
+    """Parse an integer strictly, rejecting booleans, None, and non-finite/fractional floats."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, float):
+        if not math.isfinite(val) or not val.is_integer():
+            return None
+        return int(val)
+    try:
+        return int(val)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 def is_valid_3d_fix(rec: Dict[str, Any]) -> bool:
     """Return True iff ``rec`` is a valid 3D fix meeting Gate 1 field constraints."""
-    if not rec.get("fix_valid"):
+    if not isinstance(rec, dict) or not rec.get("fix_valid"):
         return False
+    ts = rec.get("ts")
     lat = rec.get("lat")
     lon = rec.get("lon")
     alt = rec.get("alt")
     sats = rec.get("sats")
     cn0 = rec.get("cn0")
-    if lat is None or lon is None or alt is None or sats is None or cn0 is None:
+    if any(v is None or isinstance(v, bool) for v in (ts, lat, lon, alt, sats, cn0)):
+        return False
+    sats_i = _parse_strict_int(sats)
+    if sats_i is None:
         return False
     try:
+        ts_f = float(ts)
         lat_f = float(lat)
         lon_f = float(lon)
-        float(alt)
-        sats_i = int(sats)
+        alt_f = float(alt)
         cn0_f = float(cn0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if not all(math.isfinite(v) for v in (ts_f, lat_f, lon_f, alt_f, cn0_f)):
         return False
     if not (-90.0 <= lat_f <= 90.0 and -180.0 <= lon_f <= 180.0):
         return False
@@ -146,7 +172,11 @@ def verify_zero_mock_status(status: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     if status is None:
         return {"passed": False, "reason": "status.json missing or unreadable"}
 
-    if int(status.get("synthetic_rows", 0)) != 0:
+    raw_synthetic = status.get("synthetic_rows", 0)
+    synthetic_rows = _parse_strict_int(raw_synthetic)
+    if synthetic_rows is None:
+        return {"passed": False, "reason": f"synthetic_rows is malformed: {raw_synthetic!r}"}
+    if synthetic_rows != 0:
         return {"passed": False, "reason": "synthetic_rows is non-zero"}
 
     state = str(status.get("state", ""))
@@ -167,7 +197,14 @@ def verify_modem_audit_artifact(audit: Optional[Dict[str, Any]]) -> Dict[str, An
         return {"passed": False, "reason": "modem_audit.json missing or unreadable"}
     if audit.get("audit_mode") != "READ_ONLY" or audit.get("diag_opened") is not False:
         return {"passed": False, "reason": "modem audit was not strictly read-only"}
-    if int(audit.get("synthetic_rows", 0)) != 0:
+    raw_synthetic = audit.get("synthetic_rows", 0)
+    synthetic_rows = _parse_strict_int(raw_synthetic)
+    if synthetic_rows is None:
+        return {
+            "passed": False,
+            "reason": f"modem audit synthetic_rows is malformed: {raw_synthetic!r}",
+        }
+    if synthetic_rows != 0:
         return {"passed": False, "reason": "modem audit reported synthetic_rows != 0"}
 
     diag = audit.get("diag_gnss") or {}
@@ -247,7 +284,16 @@ def verify_geojson_projection(records: Sequence[Dict[str, Any]]) -> Dict[str, An
         f["type"] == "Feature"
         and f["geometry"]["type"] == "Point"
         and len(f["geometry"]["coordinates"]) == 2
+        and _is_finite_number(f["geometry"]["coordinates"][0])
+        and _is_finite_number(f["geometry"]["coordinates"][1])
+        and -180.0 <= f["geometry"]["coordinates"][0] <= 180.0
+        and -90.0 <= f["geometry"]["coordinates"][1] <= 90.0
+        and _is_finite_number(f["properties"]["ts"])
+        and _is_finite_number(f["properties"]["alt"])
+        and isinstance(f["properties"]["sats"], int)
+        and not isinstance(f["properties"]["sats"], bool)
         and f["properties"]["sats"] >= MIN_SATS_3D
+        and _is_finite_number(f["properties"]["cn0"])
         and f["properties"]["cn0"] > 0
         for f in fc["features"]
     )

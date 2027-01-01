@@ -53,6 +53,9 @@ from deck.lab.gnss_probe.nmea_capture import (
     UBX_ID_NAV_SAT,
     UBX_ID_NAV_SVINFO,
     UBX_NAV_PVT_LEN,
+    VALID_GGA_FIX_QUALITIES,
+    _parse_nmea_coord,
+    _safe_float,
     build_ubx_frame,
     compute_nmea_checksum,
     demux_gnss_stream,
@@ -67,9 +70,12 @@ from deck.lab.gnss_probe.nmea_capture import (
 )
 from deck.lab.gnss_probe.probe import run_hardware_preflight, run_probe
 from deck.lab.gnss_probe.verify import (
+    is_valid_3d_fix,
     verify_consecutive_fixes,
     verify_geojson_projection,
+    verify_modem_audit_artifact,
     verify_run,
+    verify_zero_mock_status,
 )
 
 
@@ -1875,6 +1881,174 @@ class TestSelfHealingRecoveryAndGates(unittest.TestCase):
                         cap.backoff_history,
                         [1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 1.0, 2.0],
                     )
+
+
+class TestFiniteFloatAndSatelliteFixValidation(unittest.TestCase):
+    def test_parse_nmea_coord_and_safe_float_reject_non_finite_and_bad_prefixes(self) -> None:
+        # Non-finite coordinates and non-digit degree prefixes must return None
+        bad_coords = [
+            ("37NaN", "N", False),
+            ("37nan", "S", False),
+            ("37inf", "N", False),
+            ("37-inf", "N", False),
+            ("122NaN", "W", True),
+            ("122inf", "E", True),
+            ("-3746.4940", "N", False),
+            ("+3746.4940", "N", False),
+            ("-12225.1640", "W", True),
+            ("3a46.4940", "N", False),
+        ]
+        for raw, hemi, is_lon in bad_coords:
+            with self.subTest(raw=raw, hemi=hemi, is_lon=is_lon):
+                self.assertIsNone(_parse_nmea_coord(raw, hemi, is_lon))
+
+        # Valid coordinates still parse accurately
+        self.assertAlmostEqual(_parse_nmea_coord("3746.4940", "N", False), 37.7749, places=4)
+        self.assertAlmostEqual(_parse_nmea_coord("12225.1640", "W", True), -122.4194, places=4)
+
+        # _safe_float rejects non-finite strings and preserves finite floats
+        for bad_val in ("inf", "-inf", "+inf", "Infinity", "nan", "NaN", "-NaN", "bad", ""):
+            with self.subTest(bad_val=bad_val):
+                self.assertIsNone(_safe_float(bad_val))
+        self.assertAlmostEqual(_safe_float("15.4"), 15.4, places=4)
+        self.assertAlmostEqual(_safe_float("-30.0"), -30.0, places=4)
+
+    def test_parse_gga_allows_only_satellite_fix_qualities(self) -> None:
+        self.assertEqual(VALID_GGA_FIX_QUALITIES, frozenset({1, 2, 3, 4, 5}))
+
+        for quality in (1, 2, 3, 4, 5):
+            with self.subTest(valid_quality=quality):
+                sentence = make_nmea(
+                    f"GNGGA,123519,3746.4940,N,12225.1640,W,{quality},08,0.9,15.4,M,-30.0,M,,"
+                )
+                parsed = parse_gga(sentence)
+                self.assertIsNotNone(parsed)
+                self.assertEqual(parsed["fix_quality"], quality)
+                self.assertTrue(parsed["fix_valid"])
+                self.assertAlmostEqual(parsed["lat"], 37.7749, places=4)
+                self.assertAlmostEqual(parsed["lon"], -122.4194, places=4)
+                self.assertAlmostEqual(parsed["alt"], 15.4, places=1)
+
+                agg = GnssFixAggregator(device="/dev/ttyACM0")
+                rec = agg.feed_nmea_line(sentence, now_ts=1700000000.0)
+                self.assertIsNotNone(rec)
+                self.assertEqual(rec["state"], STATE_LIVE_USB_NMEA)
+                self.assertTrue(rec["fix_valid"])
+
+        for quality in (0, 6, 7, 8, 9, -1):
+            with self.subTest(rejected_quality=quality):
+                sentence = make_nmea(
+                    f"GNGGA,123519,3746.4940,N,12225.1640,W,{quality},08,0.9,15.4,M,-30.0,M,,"
+                )
+                parsed = parse_gga(sentence)
+                self.assertIsNotNone(parsed)
+                self.assertEqual(parsed["fix_quality"], quality)
+                self.assertFalse(parsed["fix_valid"])
+                self.assertIsNone(parsed["lat"])
+                self.assertIsNone(parsed["lon"])
+                self.assertIsNone(parsed["alt"])
+
+                agg = GnssFixAggregator(device="/dev/ttyACM0")
+                rec = agg.feed_nmea_line(sentence, now_ts=1700000000.0)
+                self.assertIsNotNone(rec)
+                self.assertEqual(rec["state"], STATE_STANDBY_NO_FIX)
+                self.assertFalse(rec["fix_valid"])
+                self.assertIsNone(rec["lat"])
+                self.assertIsNone(rec["lon"])
+                self.assertIsNone(rec["alt"])
+
+        # GGA with NaN coordinate or Inf altitude/hdop is rejected cleanly
+        nan_coord_gga = make_nmea("GNGGA,123519,37NaN,N,12225.1640,W,1,08,inf,nan,M,-30.0,M,,")
+        parsed_nan = parse_gga(nan_coord_gga)
+        self.assertIsNotNone(parsed_nan)
+        self.assertFalse(parsed_nan["fix_valid"])
+        self.assertIsNone(parsed_nan["lat"])
+        self.assertIsNone(parsed_nan["alt"])
+        self.assertIsNone(parsed_nan["hdop"])
+
+    def test_is_valid_3d_fix_and_geojson_projection_reject_non_finite_and_missing_ts(self) -> None:
+        base_fix = {
+            "ts": 1700000000.0,
+            "fix_valid": True,
+            "lat": 37.7749,
+            "lon": -122.4194,
+            "alt": 15.4,
+            "sats": 8,
+            "cn0": 38.5,
+        }
+        self.assertTrue(is_valid_3d_fix(base_fix))
+
+        invalid_variants: List[Tuple[str, Dict[str, Any]]] = [
+            ("missing_ts", {k: v for k, v in base_fix.items() if k != "ts"}),
+            ("none_ts", {**base_fix, "ts": None}),
+            ("nan_ts", {**base_fix, "ts": float("nan")}),
+            ("inf_ts", {**base_fix, "ts": float("inf")}),
+            ("nan_lat", {**base_fix, "lat": float("nan")}),
+            ("inf_lon", {**base_fix, "lon": float("-inf")}),
+            ("nan_alt", {**base_fix, "alt": float("nan")}),
+            ("inf_alt", {**base_fix, "alt": float("inf")}),
+            ("nan_cn0", {**base_fix, "cn0": float("nan")}),
+            ("inf_cn0", {**base_fix, "cn0": float("inf")}),
+            ("bool_ts", {**base_fix, "ts": True}),
+            ("bool_sats", {**base_fix, "sats": True}),
+            ("inf_sats", {**base_fix, "sats": float("inf")}),
+        ]
+        for label, rec in invalid_variants:
+            with self.subTest(case=label):
+                self.assertFalse(is_valid_3d_fix(rec))
+                proj = verify_geojson_projection([rec])
+                self.assertFalse(proj["passed"])
+                self.assertEqual(proj["feature_count"], 0)
+
+        # Even if is_valid_3d_fix were bypassed and SQLite stored NaN as NULL,
+        # verify_geojson_projection must return passed=False without raising TypeError.
+        for field_name in ("alt", "cn0", "ts", "lat", "lon"):
+            with self.subTest(post_sqlite_nan=field_name):
+                bypass_rec = {**base_fix, field_name: float("nan")}
+                with mock.patch("deck.lab.gnss_probe.verify.is_valid_3d_fix", return_value=True):
+                    proj = verify_geojson_projection([bypass_rec])
+                self.assertFalse(proj["passed"])
+
+    def test_synthetic_rows_malformed_and_nonzero_return_clean_failures(self) -> None:
+        valid_status = {"state": STATE_LIVE_USB_NMEA, "synthetic_rows": 0}
+        self.assertTrue(verify_zero_mock_status(valid_status)["passed"])
+
+        valid_audit = {
+            "audit_mode": "READ_ONLY",
+            "diag_opened": False,
+            "synthetic_rows": 0,
+            "diag_gnss": {
+                "state": "DIAG_UNAVAILABLE",
+                "diag_busy": False,
+                "probe_allowed_now": False,
+                "log_codes": [{"code_int": c} for c in DIAG_GNSS_LOG_CODES.keys()],
+            },
+            "qmi_loc": {"readiness": "READY"},
+        }
+        self.assertTrue(verify_modem_audit_artifact(valid_audit)["passed"])
+
+        bad_values: List[Any] = [
+            "bad",
+            None,
+            True,
+            False,
+            float("inf"),
+            float("-inf"),
+            float("nan"),
+            0.5,
+            -1,
+            1,
+            ["0"],
+        ]
+        for bad_val in bad_values:
+            with self.subTest(synthetic_rows=bad_val):
+                st_res = verify_zero_mock_status({**valid_status, "synthetic_rows": bad_val})
+                self.assertFalse(st_res["passed"])
+                self.assertIn("reason", st_res)
+
+                au_res = verify_modem_audit_artifact({**valid_audit, "synthetic_rows": bad_val})
+                self.assertFalse(au_res["passed"])
+                self.assertIn("reason", au_res)
 
 
 if __name__ == "__main__":
