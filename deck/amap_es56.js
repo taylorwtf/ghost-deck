@@ -403,6 +403,22 @@ const STYLE = `
 .amap .rfmap-gate .gs-fail{color:${P.bad}}
 .amap .rfmap-note{font-size:0.625rem;color:${P.faint};line-height:1.35;margin:0}
 .amap .hide{display:none!important}
+.amap #offlineBanner{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;flex:0 0 auto;padding:6px 16px;background:rgba(48,17,22,.94);border-bottom:1px solid rgba(226,85,79,.48);color:${P.txt};font-size:0.71875rem;letter-spacing:.06em;z-index:7}
+.amap #offlineBanner .ob-main{display:flex;flex-wrap:wrap;align-items:center;min-width:0;flex:1 1 auto;margin:2px 10px 2px 0}
+.amap #offlineBanner .ob-main>*+*{margin-left:8px}
+.amap #offlineBanner .ob-dot{width:8px;height:8px;border-radius:50%;flex:0 0 auto;background:${P.bad};box-shadow:0 0 8px ${P.bad}}
+.amap #offlineBanner .ob-reason{font-weight:600;text-transform:uppercase;color:#FFB4AE;overflow-wrap:break-word;word-wrap:break-word}
+.amap #offlineBanner .ob-sync{color:${P.dim};font-size:0.65625rem;text-transform:uppercase;letter-spacing:.08em;font-variant-numeric:tabular-nums;white-space:nowrap}
+.amap #offlineBanner .ob-retry{min-height:36px;padding:4px 12px;font-size:0.6875rem;letter-spacing:.12em;border-color:#627394;border-color:var(--ui-border-default,#627394);background:rgba(12,18,28,.8);color:${P.txt};flex:0 0 auto}
+.amap #offlineBanner .ob-retry:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8);background:${P.panel2}}
+.amap #offlineBanner .ob-retry:disabled{opacity:.55;cursor:wait}
+.amap.degraded #stage{box-shadow:inset 0 0 0 2px rgba(226,85,79,.45)}
+.amap.degraded #gLamps{opacity:.45}
+.amap.degraded #gHalo{opacity:.25}
+.amap.degraded g.lamp{cursor:not-allowed}
+.amap.degraded g.lamp .ring{stroke-dasharray:4 3}
+.amap.degraded .roomstat{opacity:.6}
+.amap.degraded #tray .item{opacity:.55;cursor:not-allowed}
 .amap main{flex:1 1 auto;display:flex;min-height:0}
 .amap #stage{flex:1 1 auto;position:relative;overflow:hidden;background:${P.stage}}
 .amap #stage::after{content:"";position:absolute;top:0;right:0;bottom:0;left:0;pointer-events:none;
@@ -584,6 +600,7 @@ const STYLE = `
 @media (max-width:720px){
  .amap{overflow-y:auto;overflow-x:hidden;touch-action:pan-y}
  .amap header{padding:6px 10px}
+ .amap #offlineBanner{padding:6px 10px}
  .amap header>*{margin:3px 8px 3px 0}
  .amap header>.spacer{display:none}
  .amap header>#sceneBtns{margin:0}
@@ -626,6 +643,10 @@ const SKELETON = `
   <button id="bGear" class="icon hide" title="Connection">${ICON.gear}</button>
   <button id="bHome" class="icon" title="Reset view">${ICON.home}</button>
 </header>
+<div id="offlineBanner" class="offline-banner hide" role="status" aria-live="polite">
+  <div class="ob-main"><span class="ob-dot" aria-hidden="true"></span><span id="obReason" class="ob-reason"></span><span id="obSync" class="ob-sync"></span></div>
+  <button id="bRetryConn" type="button" class="ob-retry">Retry now</button>
+</div>
 <main>
   <div id="stage">
     <svg class="map" id="svg" viewBox="-25 -25 1400 850" preserveAspectRatio="xMidYMid meet">
@@ -1117,10 +1138,79 @@ class MapCore {
     this.el("#bGear").classList.toggle("hide", !(bridge && bridge.canSettings));
     this.setConn(bridge ? bridge.label : "no backend");
   }
-  setConn(t, warn) {
+  setConn(t, warn, meta) {
     this.connLabel = t;
     this.connWarn = !!warn;
+    this.connMeta = meta && typeof meta === "object" ? meta : null;
+    if (this.connMeta && typeof this.connMeta.lastSyncAt === "number" && isFinite(this.connMeta.lastSyncAt)) {
+      this.lastSyncAt = this.connMeta.lastSyncAt;
+    } else if (!this.connWarn && t === "live" && !this.lastSyncAt) {
+      this.lastSyncAt = Date.now();
+    }
+    var isDegraded = !!(this.connWarn && (!this.ha || !this.ha.connected));
+    if (this.wrap && this.wrap.classList) {
+      this.wrap.classList.toggle("degraded", isDegraded);
+      if (typeof this.wrap.setAttribute === "function") {
+        this.wrap.setAttribute("data-conn-state", isDegraded ? "degraded" : (this.ha && this.ha.connected ? "live" : "connecting"));
+      }
+    }
+    this.paintOfflineBanner();
     this.paintChips();
+  }
+  formatSyncTime(ts) {
+    if (typeof ts !== "number" || !isFinite(ts) || ts <= 0) return "never";
+    var d = new Date(ts);
+    if (isNaN(d.getTime())) return "never";
+    return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  }
+  paintOfflineBanner() {
+    if (typeof this.el !== "function") return;
+    var banner = this.el("#offlineBanner");
+    if (!banner) return;
+    var isDegraded = !!(this.connWarn && (!this.ha || !this.ha.connected));
+    if (banner.classList) banner.classList.toggle("hide", !isDegraded);
+    if (!isDegraded) {
+      if (typeof banner.removeAttribute === "function") banner.removeAttribute("data-reason");
+      return;
+    }
+    var meta = this.connMeta || {};
+    var reasonCode = typeof meta.reason === "string" ? meta.reason : "";
+    if (typeof banner.setAttribute === "function") banner.setAttribute("data-reason", reasonCode);
+    var obReason = this.el("#obReason");
+    if (obReason) {
+      var reasonTxt;
+      if (meta.title) {
+        reasonTxt = meta.status ? meta.title + " (HTTP " + meta.status + ")" : meta.title;
+      } else {
+        reasonTxt = this.connLabel || "Home Assistant offline";
+      }
+      obReason.textContent = reasonTxt;
+    }
+    var obSync = this.el("#obSync");
+    if (obSync) {
+      var syncTs = typeof meta.lastSyncAt === "number" && isFinite(meta.lastSyncAt)
+        ? meta.lastSyncAt
+        : (typeof this.lastSyncAt === "number" && isFinite(this.lastSyncAt) ? this.lastSyncAt : null);
+      obSync.textContent = syncTs ? "Last sync " + this.formatSyncTime(syncTs) : "Last sync: never";
+      if (typeof obSync.setAttribute === "function") {
+        obSync.setAttribute("data-last-sync", syncTs ? String(syncTs) : "");
+      }
+    }
+    var bRetry = this.el("#bRetryConn");
+    if (bRetry) {
+      var retrying = !!(meta.retrying || (this.ha && this.ha.retrying));
+      bRetry.disabled = retrying;
+      bRetry.textContent = retrying ? "Retrying\u2026" : "Retry now";
+    }
+  }
+  retryConnection() {
+    if (this.ha && typeof this.ha.retryNow === "function") {
+      return this.ha.retryNow();
+    }
+    if (this.ha && typeof this.ha.poll === "function") {
+      return this.ha.poll();
+    }
+    return Promise.resolve();
   }
   /* ---------- voice surface (hermes bridge, via the panel-local status relay) ---------- */
   voiceInit() {
@@ -4886,6 +4976,12 @@ class MapCore {
         self.toggleRfmap();
       };
     }
+    var bRetryConn = this.el("#bRetryConn");
+    if (bRetryConn) {
+      bRetryConn.onclick = function () {
+        self.retryConnection();
+      };
+    }
     this.el("#bGear").onclick = () => {
       if (!this.ha || !this.ha.settings) return;
       const s = this.ha.settings();
@@ -5298,7 +5394,10 @@ class RestBridge {
     this.connected = false;
     this.failCount = 0;
     this.lastErrorStatus = null;
+    this.lastErrorReason = null;
     this.lastError = null;
+    this.lastSyncAt = null;
+    this.retrying = false;
     this.label = "offline";
     this.ws = null;
     this.wsRetry = 0;
@@ -5499,30 +5598,63 @@ class RestBridge {
   classifyError(err) {
     const status = err && typeof err.status === "number" ? err.status : 0;
     const upstreamStatus = err && typeof err.upstreamStatus === "number" ? err.upstreamStatus : 0;
+    const rawReason = err && typeof err.reason === "string" ? err.reason : "";
+    const deckAuth = !!(err && err.deckAuth);
+    if (rawReason === "deck_auth_required" || deckAuth) {
+      const code = status || 401;
+      return { status: code, reason: "deck_auth_required", title: "Deck auth required", label: "auth failed (HTTP " + code + ")" };
+    }
+    if (rawReason === "ha_token_missing") {
+      const code = status || 503;
+      return { status: code, reason: "ha_token_missing", title: "HA token missing", label: "HA token unavailable (HTTP " + code + ")" };
+    }
+    if (rawReason === "ha_auth_rejected") {
+      const code = upstreamStatus || status || 401;
+      return { status: status || 502, upstreamStatus: code, reason: "ha_auth_rejected", title: "HA auth rejected", label: "Home Assistant auth failed (HTTP " + code + ")" };
+    }
+    if (rawReason === "ha_unreachable") {
+      return { status: status, reason: "ha_unreachable", title: "HA unreachable", label: status > 0 ? "Home Assistant offline (HTTP " + status + ")" : "Home Assistant offline" };
+    }
+    if (rawReason === "ha_http_error") {
+      const code = upstreamStatus || status || 502;
+      return { status: status || 502, upstreamStatus: code, reason: "ha_http_error", title: "HA proxy error", label: "Home Assistant offline (HTTP " + code + ")" };
+    }
     if (status === 401 || status === 403) {
-      return { status, label: "auth failed (HTTP " + status + ")" };
+      return { status, reason: "deck_auth_required", title: "Deck auth required", label: "auth failed (HTTP " + status + ")" };
     }
     if (status === 502 && (upstreamStatus === 401 || upstreamStatus === 403)) {
-      return { status, label: "Home Assistant auth failed (HTTP " + upstreamStatus + ")" };
+      return { status, upstreamStatus, reason: "ha_auth_rejected", title: "HA auth rejected", label: "Home Assistant auth failed (HTTP " + upstreamStatus + ")" };
     }
     if (status === 503) {
-      return { status, label: "HA token unavailable (HTTP 503)" };
+      return { status, reason: "ha_token_missing", title: "HA token missing", label: "HA token unavailable (HTTP 503)" };
     }
     if (status === 502) {
-      return { status, label: "Home Assistant offline (HTTP 502)" };
+      return { status, reason: "ha_unreachable", title: "HA unreachable", label: "Home Assistant offline (HTTP 502)" };
     }
     if (status > 0) {
-      return { status, label: "Home Assistant offline (HTTP " + status + ")" };
+      return { status, reason: "ha_http_error", title: "HA proxy error", label: "Home Assistant offline (HTTP " + status + ")" };
     }
-    return { status: 0, label: "Home Assistant offline" };
+    return { status: 0, reason: "ha_unreachable", title: "HA unreachable", label: "Home Assistant offline" };
   }
   _onStatesSuccess(st, recovered) {
     this.failCount = 0;
     this.lastErrorStatus = null;
+    this.lastErrorReason = null;
     this.lastError = null;
+    this.retrying = false;
     this.connected = true;
+    this.lastSyncAt = Date.now();
+    if (this.core) {
+      this.core.lastSyncAt = this.lastSyncAt;
+    }
     if (recovered) {
-      this.core.setConn("live", false);
+      this.core.setConn("live", false, {
+        reason: null,
+        title: null,
+        status: null,
+        lastSyncAt: this.lastSyncAt,
+        retrying: false
+      });
     }
     if (st !== null) {
       const map = {};
@@ -5537,12 +5669,42 @@ class RestBridge {
   _onPollFailure(err) {
     this.connected = false;
     this._etag = null;
+    this.retrying = false;
     this.failCount = (this.failCount || 0) + 1;
     const info = this.classifyError(err);
     this.lastErrorStatus = info.status;
+    this.lastErrorReason = info.reason;
     this.lastError = info.label;
-    this.core.setConn(info.label, true);
+    this.core.setConn(info.label, true, {
+      reason: info.reason,
+      title: info.title,
+      status: info.upstreamStatus || info.status,
+      lastSyncAt: this.lastSyncAt,
+      retrying: false
+    });
     this.schedulePoll(this.backoffDelay());
+  }
+  retryNow() {
+    if (this._destroyed) return Promise.resolve();
+    this.failCount = 0;
+    this.clearPollTimer();
+    this.clearPollWatchdog();
+    if (this._polling) {
+      this._pollReqGen = (this._pollReqGen || 0) + 1;
+      this._polling = false;
+    }
+    this.retrying = true;
+    if (!this.connected && this.core && typeof this.core.setConn === "function") {
+      var prevMeta = this.core.connMeta || {};
+      this.core.setConn(this.lastError || "reconnecting\u2026", true, {
+        reason: this.lastErrorReason,
+        title: prevMeta.title || null,
+        status: prevMeta.status || this.lastErrorStatus,
+        lastSyncAt: this.lastSyncAt,
+        retrying: true
+      });
+    }
+    return this.poll();
   }
   /* No token in this browser and no HA login: pull the shared dashboard credential from the
      same origin instead of asking a human to paste one. Relative path follows the server when
@@ -5573,9 +5735,24 @@ class RestBridge {
   async _makeHttpError(path, r) {
     const err = new Error(path.split("/").slice(-1)[0] + " HTTP " + r.status);
     err.status = r.status;
+    if (r && r.status === 401 && r.headers) {
+      var wwwAuth = "";
+      if (typeof r.headers.get === "function") {
+        wwwAuth = r.headers.get("WWW-Authenticate") || r.headers.get("www-authenticate") || "";
+      } else if (typeof r.headers === "object") {
+        wwwAuth = r.headers["WWW-Authenticate"] || r.headers["www-authenticate"] || "";
+      }
+      if (String(wwwAuth).toLowerCase().indexOf('realm="ghost-deck"') !== -1) {
+        err.deckAuth = true;
+        err.reason = "deck_auth_required";
+      }
+    }
     if (r && typeof r.json === "function") {
       try {
         const body = await r.json();
+        if (body && typeof body.reason === "string" && body.reason) {
+          err.reason = body.reason;
+        }
         if (body && typeof body.upstream_status === "number") {
           err.upstreamStatus = body.upstream_status;
         }
@@ -5799,6 +5976,8 @@ class RestBridge {
           const s = m.event && (m.event.data ? m.event.data.new_state : m.event.new_state);
           if (!s || typeof s.entity_id !== "string" || !s.entity_id) return;
           this.core.states[s.entity_id] = s;
+          this.lastSyncAt = Date.now();
+          if (this.core) this.core.lastSyncAt = this.lastSyncAt;
           this._invalidateEtag(s.entity_id);
           if (s.entity_id === "sun.sun" && typeof this.core.setDay === "function") {
             this.core.setDay(s.state === "above_horizon");
