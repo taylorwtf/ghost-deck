@@ -1862,7 +1862,9 @@ def atlas(n=24, node_id=None):
                 chunk = keys[i:i + chunk_size]
                 ph = ",".join("?" * len(chunk))
                 for k, t in c.execute(f"select key,txt from notes where key in ({ph})", chunk):
-                    labels[k] = t
+                    nk = _norm_wifi_key(k)
+                    if nk and (nk not in labels or k == nk or not labels[nk]):
+                        labels[nk] = t
                 if scope_hist_node:
                     hist_cur = c.execute(
                         f"select key,count(*) from rssi_hist where node_id=? and key in ({ph}) group by key",
@@ -1874,7 +1876,8 @@ def atlas(n=24, node_id=None):
                         chunk,
                     )
                 for k, cnt in hist_cur:
-                    hist[k] = cnt
+                    nk = _norm_wifi_key(k)
+                    hist[nk] = hist.get(nk, 0) + cnt
             sight = {}
             scope_events_node = (
                 node_id is not None and table_has_column(c, "events", "node_id")
@@ -1897,10 +1900,10 @@ def atlas(n=24, node_id=None):
                     sight[key] = sight.get(key, 0) + 1
             for r in rows:
                 b = r[0]
-                b_lo = b.lower()
+                b_lo = b.strip().lower()
                 first, last = r[5], r[6]
                 dwell_s = max(0, int(last - first)) if (first is not None and last is not None) else 0
-                out.append({"bssid": b, "oui": b[:8].upper(), "ssid": r[1], "chan": r[2],
+                out.append({"bssid": b_lo, "oui": b_lo[:8].upper(), "ssid": r[1], "chan": r[2],
                             "mhz": r[3], "rssi": r[4], "first": first, "last": last,
                             "dwell_s": dwell_s, "hist_n": hist.get("w:" + b_lo, 0),
                             "sight_n": sight.get(b_lo, 0), "label": labels.get("w:" + b_lo, ""),
@@ -3066,11 +3069,20 @@ def _parse_lte_contact_key(key):
     return (None, None)
 
 
+def _norm_wifi_key(key):
+    if not isinstance(key, str):
+        return key
+    k = key.strip()
+    if len(k) >= 2 and k[:2].lower() == "w:":
+        return "w:" + k[2:].strip().lower()
+    return k
+
+
 def _norm_contact_key(key):
     if not isinstance(key, str):
         return key
     k = key.strip()
-    if k.startswith("w:"):
+    if len(k) >= 2 and k[:2].lower() == "w:":
         return "w:" + k[2:].strip().lower()
     if k.startswith("L:"):
         parts = k.split(":")
@@ -3090,7 +3102,7 @@ def _norm_watch_key(key):
 
 
 _WIFI_KEY_NORM_SQL_PREDICATE = (
-    "(SUBSTR(TRIM(key), 1, 2) = 'w:' AND ('w:' || LOWER(TRIM(SUBSTR(TRIM(key), 3)))) = ?)"
+    "(LOWER(SUBSTR(TRIM(key), 1, 2)) = 'w:' AND ('w:' || LOWER(TRIM(SUBSTR(TRIM(key), 3)))) = ?)"
 )
 
 
@@ -3829,12 +3841,19 @@ def query_hists(conn, mins=40, now=None, node_id=None):
         else:
             raise
     out = {}
+    need_sort = set()
     for k, ts, v in cur:
-        pts = out.get(k)
+        nk = _norm_wifi_key(k)
+        ts_r = round(ts)
+        pts = out.get(nk)
         if pts is None:
-            out[k] = [[round(ts), v]]
+            out[nk] = [[ts_r, v]]
         else:
-            pts.append([round(ts), v])
+            if ts_r < pts[-1][0]:
+                need_sort.add(nk)
+            pts.append([ts_r, v])
+    for nk in need_sort:
+        out[nk].sort(key=lambda p: p[0])
     return out
 
 
@@ -4217,7 +4236,7 @@ FLEET_MAX_MIB_JSON_LEN = 4096
 
 _FLEET_ENSURE_DDL = {
     "wifi": (
-        f"CREATE TABLE IF NOT EXISTS wifi(bssid TEXT,ssid TEXT,chan INTEGER,mhz INTEGER,rssi INTEGER,"
+        f"CREATE TABLE IF NOT EXISTS wifi(bssid TEXT COLLATE NOCASE,ssid TEXT,chan INTEGER,mhz INTEGER,rssi INTEGER,"
         f"cipher TEXT,vendor TEXT,first REAL,last REAL,node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}',"
         f"PRIMARY KEY(node_id,bssid))"
     ),
@@ -4230,7 +4249,7 @@ _FLEET_ENSURE_DDL = {
         f"node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')"
     ),
     "rssi_hist": (
-        f"CREATE TABLE IF NOT EXISTS rssi_hist(key TEXT,ts REAL,v REAL,"
+        f"CREATE TABLE IF NOT EXISTS rssi_hist(key TEXT COLLATE NOCASE,ts REAL,v REAL,"
         f"node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')"
     ),
     "gnss": (
@@ -5465,11 +5484,12 @@ def insights_bundle():
                     row_sy = fsy
                     row_sxx = fsxx
                     row_sxy = fsxy
-            st = agg.get(key)
+            norm_key = _norm_wifi_key(key)
+            st = agg.get(norm_key)
             if st is None:
                 hours = [0] * 24
                 hours[h_i] = cnt
-                agg[key] = [
+                agg[norm_key] = [
                     cnt, min_ts_f, max_ts_f, last_pack, peak_pack,
                     hours, row_m60, row_first60, row_last60,
                     row_sx, row_sy, row_sxx, row_sxy,
@@ -5498,7 +5518,9 @@ def insights_bundle():
         names = {}
         try:
             for b, nm, m in c.execute("SELECT bssid,ssid,mhz FROM wifi"):
-                names["w:" + b] = nm or "<hidden>"
+                if not isinstance(b, str) or not b.strip():
+                    continue
+                names["w:" + b.strip().lower()] = nm or "<hidden>"
         except Exception:
             pass
         notes = {}
@@ -5553,7 +5575,7 @@ def insights_bundle():
                     raw_slope = (m60 * sxy - sx * sy) / denom
                     if math.isfinite(raw_slope) and abs(round(raw_slope, 2)) <= INSIGHTS_MAX_SLOPE:
                         slope = raw_slope
-            note = notes.get(key, "")
+            note = notes.get(key) or notes.get(_norm_contact_key(key), "")
             out["contacts"][key] = {
                 "n": n, "last_ago": int(now - last),
                 "last_rssi": last_rssi,
@@ -7704,7 +7726,10 @@ class H(BaseHTTPRequestHandler):
                         (key[2:].lower(),),
                     ).fetchone()
                     if r:
-                        out["facts"] = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
+                        facts = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
+                        if isinstance(facts.get("bssid"), str):
+                            facts["bssid"] = facts["bssid"].strip().lower()
+                        out["facts"] = facts
                 elif lte_pci is not None:
                     out["facts"] = _lookup_lte_contact_facts(c, lte_pci, earfcn=lte_earfcn)
                 for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (key,)):

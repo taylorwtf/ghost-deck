@@ -222,14 +222,18 @@ class TestWatchNotesUniqueness(unittest.TestCase):
                 tie_remaining_rowid = [rid for rid, k, _ in watch_rows if k == "w:tie"][0]
                 self.assertEqual(tie_remaining_rowid, tie_max_rowid)
 
-                indexes = {
-                    r[0]
-                    for r in migrated.execute(
-                        "SELECT name FROM sqlite_master WHERE type='index'"
-                    ).fetchall()
-                }
-                self.assertIn("idx_watch_key_unique", indexes)
-                self.assertIn("idx_notes_key_unique", indexes)
+                watch_pk = [r[1] for r in migrated.execute("PRAGMA table_info(watch)").fetchall() if r[5] > 0]
+                notes_pk = [r[1] for r in migrated.execute("PRAGMA table_info(notes)").fetchall() if r[5] > 0]
+                self.assertEqual(watch_pk, ["key"])
+                self.assertEqual(notes_pk, ["key"])
+                watch_ddl = migrated.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='watch'"
+                ).fetchone()[0]
+                notes_ddl = migrated.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='notes'"
+                ).fetchone()[0]
+                self.assertIn("COLLATE NOCASE", watch_ddl.upper())
+                self.assertIn("COLLATE NOCASE", notes_ddl.upper())
             finally:
                 migrated.close()
 
@@ -279,7 +283,7 @@ class TestWatchNotesUniqueness(unittest.TestCase):
         self.assertEqual(field_data["watch"].count("w:aa"), 1)
 
     def test_contact_api_matches_legacy_wifi_keys_and_prefers_canonical(self):
-        conn = rf_collector.db_init()
+        conn = self._seed_legacy_keyless_db()
         try:
             conn.execute("INSERT INTO notes VALUES(?, ?)", ("w:AA:BB:CC:DD:EE:FF", "legacy uppercase note"))
             conn.execute("INSERT INTO watch VALUES(?, ?)", ("w:AA:BB:CC:DD:EE:FF", 100.0))

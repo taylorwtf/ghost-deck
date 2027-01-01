@@ -738,7 +738,7 @@ def _flush_rfdb(sib1_rows=(), manifest_rows=(), phy_rows=(),
         if rssi_hist_rows:
             c.execute(
                 f"CREATE TABLE IF NOT EXISTS rssi_hist("
-                f"key TEXT,ts REAL,v REAL,node_id TEXT NOT NULL DEFAULT '{default_node_id}')"
+                f"key TEXT COLLATE NOCASE,ts REAL,v REAL,node_id TEXT NOT NULL DEFAULT '{default_node_id}')"
             )
         migrate_rfdb_node_provenance(c, default_node_id=default_node_id)
         for sql, rows in batches:

@@ -1556,7 +1556,16 @@ class TestFleetHttpEndpointsAndFiltering(unittest.TestCase):
             conn.execute("DELETE FROM events")
             conn.executemany(
                 "INSERT INTO wifi (bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last, node_id) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(node_id, bssid) DO UPDATE SET "
+                "ssid=CASE WHEN wifi.last IS NULL OR excluded.last >= wifi.last THEN excluded.ssid ELSE wifi.ssid END,"
+                "chan=CASE WHEN wifi.last IS NULL OR excluded.last >= wifi.last THEN excluded.chan ELSE wifi.chan END,"
+                "mhz=CASE WHEN wifi.last IS NULL OR excluded.last >= wifi.last THEN excluded.mhz ELSE wifi.mhz END,"
+                "rssi=CASE WHEN wifi.last IS NULL OR excluded.last >= wifi.last THEN excluded.rssi ELSE wifi.rssi END,"
+                "cipher=CASE WHEN wifi.last IS NULL OR excluded.last >= wifi.last THEN excluded.cipher ELSE wifi.cipher END,"
+                "vendor=CASE WHEN wifi.last IS NULL OR excluded.last >= wifi.last THEN excluded.vendor ELSE wifi.vendor END,"
+                "first=MIN(wifi.first, excluded.first),"
+                "last=MAX(wifi.last, excluded.last)",
                 [
                     # Multi-node AP: tb-x704v saw it hours earlier; scout saw it more recently.
                     ("aa:bb:cc:dd:ee:01", "OldSSID", 1, 2412, -78, "WPA2", "OldVendor", 1000.0, 15400.0, "tb-x704v"),
@@ -1878,7 +1887,7 @@ class TestFleetHttpEndpointsAndFiltering(unittest.TestCase):
         try:
             rows = deck_server.atlas(24)
             self.assertEqual(len(rows), 1)
-            self.assertEqual(rows[0]["bssid"], "AA:BB:CC:DD:EE:77")
+            self.assertEqual(rows[0]["bssid"], "aa:bb:cc:dd:ee:77")
             self.assertEqual(rows[0]["hist_n"], 2)
             self.assertEqual(rows[0]["label"], "KnownAP")
         finally:

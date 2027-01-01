@@ -63,7 +63,7 @@ CREATE TABLE IF NOT EXISTS fleet_nodes(
 RSSI_HIST_KEYS_DDL = """
 CREATE TABLE IF NOT EXISTS rssi_hist_keys(
     node_id TEXT NOT NULL,
-    key TEXT NOT NULL,
+    key TEXT NOT NULL COLLATE NOCASE,
     last_ts REAL NOT NULL,
     PRIMARY KEY(node_id, key)
 )
@@ -186,7 +186,7 @@ def _rebuild_wifi_composite_pk(conn, default_node_id, has_node_id):
     conn.execute("DROP TABLE IF EXISTS wifi__fleet_new")
     conn.execute(
         f"CREATE TABLE wifi__fleet_new("
-        f"bssid TEXT,ssid TEXT,chan INTEGER,mhz INTEGER,rssi INTEGER,"
+        f"bssid TEXT COLLATE NOCASE,ssid TEXT,chan INTEGER,mhz INTEGER,rssi INTEGER,"
         f"cipher TEXT,vendor TEXT,first REAL,last REAL,"
         f"node_id TEXT NOT NULL DEFAULT '{default_node_id}',"
         f"PRIMARY KEY(node_id,bssid))"
@@ -195,15 +195,63 @@ def _rebuild_wifi_composite_pk(conn, default_node_id, has_node_id):
         conn.execute(
             "INSERT INTO wifi__fleet_new("
             "bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last,node_id) "
-            "SELECT bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last,"
-            "COALESCE(NULLIF(node_id,''),?) FROM wifi",
-            (default_node_id,),
+            "SELECT bssid_norm,ssid,chan,mhz,rssi,cipher,vendor,"
+            "COALESCE(min_pos_first,min_first),max_last,nid "
+            "FROM ("
+            "  SELECT "
+            "    CASE WHEN bssid IS NULL THEN NULL ELSE LOWER(TRIM(bssid)) END AS bssid_norm,"
+            "    ssid,chan,mhz,rssi,cipher,vendor,"
+            "    COALESCE(NULLIF(node_id,''),?) AS nid,"
+            "    MIN(CASE WHEN first > 0 THEN first END) OVER ("
+            "      PARTITION BY COALESCE(NULLIF(node_id,''),?), "
+            "                   CASE WHEN bssid IS NULL THEN NULL ELSE LOWER(TRIM(bssid)) END"
+            "    ) AS min_pos_first,"
+            "    MIN(first) OVER ("
+            "      PARTITION BY COALESCE(NULLIF(node_id,''),?), "
+            "                   CASE WHEN bssid IS NULL THEN NULL ELSE LOWER(TRIM(bssid)) END"
+            "    ) AS min_first,"
+            "    MAX(last) OVER ("
+            "      PARTITION BY COALESCE(NULLIF(node_id,''),?), "
+            "                   CASE WHEN bssid IS NULL THEN NULL ELSE LOWER(TRIM(bssid)) END"
+            "    ) AS max_last,"
+            "    ROW_NUMBER() OVER ("
+            "      PARTITION BY COALESCE(NULLIF(node_id,''),?), "
+            "                   CASE WHEN bssid IS NULL THEN NULL ELSE LOWER(TRIM(bssid)) END "
+            "      ORDER BY COALESCE(last,0) DESC, "
+            "               CASE WHEN bssid = LOWER(TRIM(bssid)) THEN 1 ELSE 0 END DESC, "
+            "               rowid DESC"
+            "    ) AS rn "
+            "  FROM wifi"
+            ") WHERE rn = 1",
+            (default_node_id,) * 5,
         )
     else:
         conn.execute(
             "INSERT INTO wifi__fleet_new("
             "bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last,node_id) "
-            "SELECT bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last,? FROM wifi",
+            "SELECT bssid_norm,ssid,chan,mhz,rssi,cipher,vendor,"
+            "COALESCE(min_pos_first,min_first),max_last,? "
+            "FROM ("
+            "  SELECT "
+            "    CASE WHEN bssid IS NULL THEN NULL ELSE LOWER(TRIM(bssid)) END AS bssid_norm,"
+            "    ssid,chan,mhz,rssi,cipher,vendor,"
+            "    MIN(CASE WHEN first > 0 THEN first END) OVER ("
+            "      PARTITION BY CASE WHEN bssid IS NULL THEN NULL ELSE LOWER(TRIM(bssid)) END"
+            "    ) AS min_pos_first,"
+            "    MIN(first) OVER ("
+            "      PARTITION BY CASE WHEN bssid IS NULL THEN NULL ELSE LOWER(TRIM(bssid)) END"
+            "    ) AS min_first,"
+            "    MAX(last) OVER ("
+            "      PARTITION BY CASE WHEN bssid IS NULL THEN NULL ELSE LOWER(TRIM(bssid)) END"
+            "    ) AS max_last,"
+            "    ROW_NUMBER() OVER ("
+            "      PARTITION BY CASE WHEN bssid IS NULL THEN NULL ELSE LOWER(TRIM(bssid)) END "
+            "      ORDER BY COALESCE(last,0) DESC, "
+            "               CASE WHEN bssid = LOWER(TRIM(bssid)) THEN 1 ELSE 0 END DESC, "
+            "               rowid DESC"
+            "    ) AS rn "
+            "  FROM wifi"
+            ") WHERE rn = 1",
             (default_node_id,),
         )
     conn.execute("DROP TABLE wifi")

@@ -1013,7 +1013,7 @@ def db_insert_cells(ts, sim, cells, db_path=None):
             if hist_entries:
                 conn.execute(
                     f"CREATE TABLE IF NOT EXISTS rssi_hist("
-                    f"key TEXT,ts REAL,v REAL,node_id TEXT NOT NULL DEFAULT '{node_id}')"
+                    f"key TEXT COLLATE NOCASE,ts REAL,v REAL,node_id TEXT NOT NULL DEFAULT '{node_id}')"
                 )
                 if table_has_column(conn, "rssi_hist", "node_id"):
                     conn.executemany(
