@@ -2789,6 +2789,93 @@ class TestTeardownAndDeadmanWatchdog(unittest.TestCase):
             observed_plan_before_htb_replace.get("ephemeral_files", []),
         )
 
+    def test_probe_persists_pre_arm_htb_restore_kind_in_initial_watchdog_plan(self) -> None:
+        env_with_opt = {
+            runtime.ENV_RUNTIME_ROOT: self.tmpdir,
+            net_mesh_probe.ENV_OPT_IN: "1",
+        }
+        runtime_dir = os.path.join(self.tmpdir, "net_mesh_probe")
+        observed_initial_plan_at_stage2a: Dict[str, Any] = {}
+
+        def _read_active_plan() -> Optional[Dict[str, Any]]:
+            if not os.path.isdir(runtime_dir):
+                return None
+            for name in os.listdir(runtime_dir):
+                if name.startswith(".teardown_plan_") and name.endswith(".json"):
+                    with open(os.path.join(runtime_dir, name), "r", encoding="utf-8") as fh:
+                        return json.load(fh)
+            return None
+
+        def fake_wg(**_kwargs: Any) -> Dict[str, Any]:
+            # Read the initial plan written by teardown_mgr.arm() BEFORE Stage 2A or 2B syncs.
+            plan_on_disk = _read_active_plan()
+            if plan_on_disk is not None:
+                observed_initial_plan_at_stage2a.update(plan_on_disk)
+            return {"status": "VERIFIED", "reason": "OK"}
+
+        def fake_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            if cmd[1:3] == ["addr", "show"]:
+                return (
+                    0,
+                    "4: rndis0: <UP>\n    inet 10.77.77.2/24 brd 10.77.77.255 scope global rndis0\n",
+                    "",
+                )
+            if cmd[1:3] == ["route", "get"]:
+                return 0, "10.77.77.1 dev rndis0 src 10.77.77.2\n", ""
+            if cmd[1:3] == ["qdisc", "show"]:
+                return 0, "qdisc pfifo_fast 0: dev rndis0 root refcnt 2\n", ""
+            if cmd[1:4] == ["-s", "class", "show"]:
+                return (
+                    0,
+                    "class htb 1:10 parent 1:1 dev rndis0\n"
+                    " Sent 1024 bytes 10 pkt (dropped 0, overlimits 0 requeues 0)\n"
+                    "class htb 1:20 parent 1:1 dev rndis0\n"
+                    " Sent 8192 bytes 20 pkt (dropped 0, overlimits 0 requeues 0)\n",
+                    "",
+                )
+            if cmd[1:3] == ["link", "show"]:
+                return 1, "", "does not exist"
+            return 0, "", ""
+
+        fake_diag = os.path.join(self.tmpdir, "diag")
+        with open(fake_diag, "w", encoding="utf-8") as fh:
+            fh.write("diag")
+
+        cfg = probe.ProbeConfig(
+            stage2_active=True,
+            duration_s=15,
+            htb_iface="rndis0",
+            allow_rndis_qdisc=True,
+            control_url="http://10.77.77.1:8400/api/meta",
+            bulk_url="http://10.77.77.1:8401/bulk",
+            diag_path=fake_diag,
+            install_signals=False,
+            enable_watchdog=True,
+        )
+        report = probe.run_probe(
+            cfg,
+            env=env_with_opt,
+            which_fn=lambda name: f"/sbin/{name}" if name in ("ip", "tc", "wg", "bridge") else None,
+            run_cmd=fake_run,
+            netlink_probe_fn=lambda: {
+                "available": True,
+                "status": "OK",
+                "reason": "OK",
+                "family_id": 29,
+                "family_name": "wireguard",
+                "detail": "ok",
+            },
+            deck_probe_fn=lambda **_kw: {"healthy": True, "http_status": 200},
+            htb_phase_runner=lambda **_kw: {"status": "OK", "reason": "OK"},
+            wg_runner=fake_wg,
+        )
+        self.assertEqual(report["status"], "VERIFIED")
+        self.assertEqual(
+            observed_initial_plan_at_stage2a.get("htb_restore_kind"),
+            "pfifo_fast",
+            "Initial watchdog plan file must already persist htb_restore_kind at arm() time",
+        )
+
     def test_teardown_terminates_peer_server_before_netns_del_normal_and_watchdog(self) -> None:
         script_path = str(REPO_ROOT / "deck" / "lab" / "net_mesh_probe" / "peer_server.py")
 
