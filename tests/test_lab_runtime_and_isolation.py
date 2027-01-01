@@ -830,6 +830,282 @@ class TestRuntimeHelper(unittest.TestCase):
         self.assertEqual(writer.total_bytes(), 0)
         self.assertFalse(log_path.exists())
 
+    def test_rotating_jsonl_writer_fail_closed_on_0o555_parent_dir(self) -> None:
+        if not hasattr(os, "geteuid") or os.geteuid() == 0:
+            self.skipTest("0o555 directory permission enforcement requires non-root")
+
+        # 1. backup_count=0 with 256-byte cap in 0o555 parent directory
+        ro_dir0 = Path(self.tmpdir) / "ro_backup0"
+        ro_dir0.mkdir(mode=0o755)
+        log0 = ro_dir0 / "events.jsonl"
+        writer0 = runtime.RotatingJsonlWriter(
+            log0, max_file_bytes=256, backup_count=0
+        )
+        rec_a = {"seq": 1, "pad": "a" * 160}
+        rec_b = {"seq": 2, "pad": "b" * 160}
+        rec_c = {"seq": 3, "pad": "c" * 160}
+
+        first_res = writer0.try_append(rec_a)
+        self.assertTrue(first_res.ok)
+        self.assertEqual(first_res.reason, runtime.EVENT_LOG_OK)
+        size_after_first = log0.stat().st_size
+        self.assertLessEqual(size_after_first, 256)
+
+        os.chmod(ro_dir0, 0o555)
+        try:
+            blocked = writer0.try_append(rec_b)
+            self.assertFalse(blocked.ok)
+            self.assertEqual(blocked.bytes_written, 0)
+            self.assertEqual(blocked.errno, errno.EACCES)
+            self.assertEqual(
+                blocked.reason,
+                f"{runtime.EVENT_LOG_IO_ERROR_PREFIX}{errno.EACCES}",
+            )
+            self.assertEqual(blocked.path, str(log0))
+            self.assertEqual(log0.stat().st_size, size_after_first)
+            self.assertLessEqual(log0.stat().st_size, 256)
+            self.assertLessEqual(writer0.total_bytes(), 256)
+        finally:
+            os.chmod(ro_dir0, 0o755)
+
+        recovered0 = writer0.try_append(rec_c)
+        self.assertTrue(recovered0.ok)
+        self.assertEqual(recovered0.reason, runtime.EVENT_LOG_OK)
+        self.assertLessEqual(log0.stat().st_size, 256)
+        self.assertEqual(
+            json.loads(log0.read_text(encoding="utf-8").strip()),
+            rec_c,
+        )
+
+        # 2. backup_count=1 with 512-byte total cap in 0o555 parent directory
+        # Explicitly exercise _enforce_total_cap os.unlink (active + new <= segment_cap,
+        # total + new > max_total_bytes).
+        ro_dir1 = Path(self.tmpdir) / "ro_backup1"
+        ro_dir1.mkdir(mode=0o755)
+        log1 = ro_dir1 / "events.jsonl"
+        writer1 = runtime.RotatingJsonlWriter(
+            log1, max_file_bytes=300, max_total_bytes=512, backup_count=1
+        )
+        r1 = writer1.try_append({"seq": 1, "pad": "a" * 260})
+        self.assertTrue(r1.ok)
+        r2 = writer1.try_append({"seq": 2, "pad": "b" * 130})
+        self.assertTrue(r2.ok)
+        total_before_ro = writer1.total_bytes()
+        self.assertLessEqual(total_before_ro, 512)
+        self.assertTrue(Path(f"{log1}.1").is_file())
+
+        os.chmod(ro_dir1, 0o555)
+        try:
+            blocked1 = writer1.try_append({"seq": 3, "pad": "c" * 100})
+            self.assertFalse(blocked1.ok)
+            self.assertEqual(blocked1.bytes_written, 0)
+            self.assertEqual(blocked1.errno, errno.EACCES)
+            self.assertEqual(
+                blocked1.reason,
+                f"{runtime.EVENT_LOG_IO_ERROR_PREFIX}{errno.EACCES}",
+            )
+            self.assertEqual(blocked1.path, str(log1))
+            self.assertEqual(writer1.total_bytes(), total_before_ro)
+            self.assertLessEqual(writer1.total_bytes(), 512)
+        finally:
+            os.chmod(ro_dir1, 0o755)
+
+        recovered1 = writer1.try_append({"seq": 4, "pad": "d" * 100})
+        self.assertTrue(recovered1.ok)
+        self.assertEqual(recovered1.reason, runtime.EVENT_LOG_OK)
+        self.assertLessEqual(writer1.total_bytes(), 512)
+
+    def test_rotating_jsonl_writer_mocked_unlink_failures_and_prewrite_guard(
+        self,
+    ) -> None:
+        # 1. backup_count=0: EACCES and EROFS propagate; ENOENT is benign no-op
+        for err_no, msg in (
+            (errno.EACCES, "Permission denied"),
+            (errno.EROFS, "Read-only file system"),
+        ):
+            log_path = Path(self.tmpdir) / f"mock_b0_{err_no}.jsonl"
+            writer = runtime.RotatingJsonlWriter(
+                log_path, max_file_bytes=256, backup_count=0
+            )
+            self.assertTrue(writer.try_append({"seq": 1, "pad": "x" * 160}).ok)
+            size_before = log_path.stat().st_size
+            self.assertLessEqual(size_before, 256)
+
+            with mock.patch.object(
+                runtime.os, "unlink", side_effect=OSError(err_no, msg)
+            ):
+                with self.assertRaises(OSError) as ctx:
+                    writer.append({"seq": 2, "pad": "y" * 160})
+                self.assertEqual(ctx.exception.errno, err_no)
+
+                res = writer.try_append({"seq": 2, "pad": "y" * 160})
+                self.assertFalse(res.ok)
+                self.assertEqual(res.bytes_written, 0)
+                self.assertEqual(res.errno, err_no)
+                self.assertEqual(
+                    res.reason, f"{runtime.EVENT_LOG_IO_ERROR_PREFIX}{err_no}"
+                )
+                self.assertEqual(log_path.stat().st_size, size_before)
+                self.assertLessEqual(writer.total_bytes(), 256)
+
+        # backup_count=0 with ENOENT (file vanished right before unlink) succeeds
+        enoent_path = Path(self.tmpdir) / "mock_b0_enoent.jsonl"
+        enoent_writer = runtime.RotatingJsonlWriter(
+            enoent_path, max_file_bytes=256, backup_count=0
+        )
+        self.assertTrue(enoent_writer.try_append({"seq": 1, "pad": "x" * 160}).ok)
+        real_unlink = os.unlink
+
+        def _vanish_then_enoent(p: str) -> None:
+            real_unlink(p)
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory", p)
+
+        with mock.patch.object(runtime.os, "unlink", side_effect=_vanish_then_enoent):
+            res_enoent = enoent_writer.try_append({"seq": 2, "pad": "y" * 160})
+        self.assertTrue(res_enoent.ok)
+        self.assertEqual(res_enoent.reason, runtime.EVENT_LOG_OK)
+        self.assertLessEqual(enoent_writer.total_bytes(), 256)
+
+        # 2. backup_count >= 1: _enforce_total_cap tries all backups, raises first
+        # non-ENOENT error if budget still exceeded, and succeeds if later backup frees space
+        for err_no, msg in (
+            (errno.EACCES, "Permission denied"),
+            (errno.EROFS, "Read-only file system"),
+        ):
+            log_path = Path(self.tmpdir) / f"mock_b2_{err_no}.jsonl"
+            writer = runtime.RotatingJsonlWriter(
+                log_path, max_file_bytes=256, max_total_bytes=512, backup_count=2
+            )
+            # Populate .2 (~200B), .1 (~200B), active (~80B) => total ~480B <= 512B
+            Path(f"{log_path}.2").write_bytes(b"a" * 200)
+            Path(f"{log_path}.1").write_bytes(b"b" * 200)
+            log_path.write_bytes(b"c" * 80)
+            total_before = writer.total_bytes()
+            self.assertEqual(total_before, 480)
+
+            # Record (~120B): active + 120 = 200 <= 256 (no rotate),
+            # total + 120 = 600 > 512 (triggers _enforce_total_cap).
+            # Fail all backup unlinks -> raises first error, no bytes written.
+            unlinked_attempts: list[str] = []
+
+            def _fail_all(p: str, _err=err_no, _msg=msg) -> None:
+                unlinked_attempts.append(p)
+                raise OSError(_err, _msg, p)
+
+            with mock.patch.object(runtime.os, "unlink", side_effect=_fail_all):
+                res = writer.try_append({"seq": 10, "pad": "z" * 95})
+                self.assertFalse(res.ok)
+                self.assertEqual(res.bytes_written, 0)
+                self.assertEqual(res.errno, err_no)
+                self.assertEqual(
+                    res.reason, f"{runtime.EVENT_LOG_IO_ERROR_PREFIX}{err_no}"
+                )
+                self.assertEqual(writer.total_bytes(), total_before)
+                self.assertLessEqual(writer.total_bytes(), 512)
+                self.assertEqual(
+                    unlinked_attempts, [f"{log_path}.2", f"{log_path}.1"]
+                )
+
+            # If .2 fails with err_no but .1 succeeds and frees enough space,
+            # _enforce_total_cap continues and append succeeds within cap.
+            def _fail_only_b2(p: str, _err=err_no, _msg=msg) -> None:
+                if p.endswith(".2"):
+                    raise OSError(_err, _msg, p)
+                real_unlink(p)
+
+            with mock.patch.object(runtime.os, "unlink", side_effect=_fail_only_b2):
+                res_partial = writer.try_append({"seq": 11, "pad": "z" * 95})
+                self.assertTrue(res_partial.ok)
+                self.assertEqual(res_partial.reason, runtime.EVENT_LOG_OK)
+                self.assertLessEqual(writer.total_bytes(), 512)
+                self.assertFalse(Path(f"{log_path}.1").exists())
+                self.assertTrue(Path(f"{log_path}.2").exists())
+
+        # 3. Pre-write fail-closed guard catches silent cap bypass even if _rotate is a no-op
+        guard_path = Path(self.tmpdir) / "prewrite_guard.jsonl"
+        guard_writer = runtime.RotatingJsonlWriter(
+            guard_path, max_file_bytes=256, backup_count=0
+        )
+        self.assertTrue(guard_writer.try_append({"seq": 1, "pad": "x" * 160}).ok)
+        size_before_guard = guard_path.stat().st_size
+
+        with mock.patch.object(guard_writer, "_rotate", return_value=None):
+            with self.assertRaises(OSError) as ctx_guard:
+                guard_writer.append({"seq": 2, "pad": "y" * 160})
+            self.assertEqual(ctx_guard.exception.errno, errno.ENOSPC)
+
+            res_guard = guard_writer.try_append({"seq": 2, "pad": "y" * 160})
+            self.assertFalse(res_guard.ok)
+            self.assertEqual(res_guard.bytes_written, 0)
+            self.assertEqual(res_guard.errno, errno.ENOSPC)
+            self.assertEqual(
+                res_guard.reason,
+                f"{runtime.EVENT_LOG_IO_ERROR_PREFIX}{errno.ENOSPC}",
+            )
+            self.assertEqual(guard_path.stat().st_size, size_before_guard)
+
+    def test_rotating_jsonl_writer_unlink_failure_triggers_daemon_event_log_degraded(
+        self,
+    ) -> None:
+        from deck.lab.rfmap import worker as rfmap_worker
+
+        out_dir = Path(self.tmpdir) / "rfmap_degraded"
+        out_dir.mkdir(parents=True)
+        events_path = out_dir / "occupancy_events.jsonl"
+        worker = rfmap_worker.RfmapInferenceWorker(
+            out_dir=out_dir,
+            events_path=events_path,
+            events_max_bytes=512,
+            events_backups=0,
+        )
+        # Seed active log near the 512-byte cap so the next worker event must rotate/unlink
+        seed = worker._events_writer.try_append({"seq": 0, "pad": "s" * 400})
+        self.assertTrue(seed.ok)
+        size_before = events_path.stat().st_size
+        self.assertLessEqual(size_before, 512)
+
+        now = 1776000000.0
+        with mock.patch.object(
+            runtime.os,
+            "unlink",
+            side_effect=PermissionError(errno.EACCES, "Permission denied"),
+        ):
+            res = worker.run_once({}, sample_ts=now, now=now)
+
+        self.assertEqual(res["event_log"]["status"], runtime.EVENT_LOG_DEGRADED)
+        self.assertEqual(
+            res["event_log"]["reason"],
+            f"{runtime.EVENT_LOG_IO_ERROR_PREFIX}{errno.EACCES}",
+        )
+        self.assertEqual(res["event_log"]["errno"], errno.EACCES)
+        self.assertEqual(res["event_log"]["dropped_count"], 1)
+        self.assertEqual(events_path.stat().st_size, size_before)
+        self.assertLessEqual(worker._events_writer.total_bytes(), 512)
+
+        # Also verify wifi_phy_probe health mapper on the same EACCES try_append result
+        with mock.patch.object(
+            runtime.os,
+            "unlink",
+            side_effect=PermissionError(errno.EACCES, "Permission denied"),
+        ):
+            phy_res = worker._events_writer.try_append({"seq": 2, "pad": "p" * 200})
+        phy_health = wifi_phy_probe._event_log_health_from_result(phy_res)
+        self.assertEqual(phy_health["status"], runtime.EVENT_LOG_DEGRADED)
+        self.assertEqual(
+            phy_health["reason"],
+            f"{runtime.EVENT_LOG_IO_ERROR_PREFIX}{errno.EACCES}",
+        )
+        self.assertEqual(phy_health["errno"], errno.EACCES)
+        self.assertEqual(phy_health["dropped_count"], 1)
+
+        # Once unlink succeeds again, worker recovers cleanly to EVENT_LOG_OK
+        res_ok = worker.run_once({}, sample_ts=now + 1.0, now=now + 1.0)
+        self.assertEqual(res_ok["event_log"]["status"], runtime.EVENT_LOG_OK)
+        self.assertEqual(res_ok["event_log"]["reason"], runtime.EVENT_LOG_OK)
+        self.assertIsNone(res_ok["event_log"]["errno"])
+        self.assertEqual(res_ok["event_log"]["dropped_count"], 1)
+        self.assertLessEqual(worker._events_writer.total_bytes(), 512)
+
     def test_sqlite_pruner_clock_guard_batches_and_size_cap(self) -> None:
         db_path = os.path.join(self.tmpdir, "test.db")
         conn = sqlite3.connect(db_path)
