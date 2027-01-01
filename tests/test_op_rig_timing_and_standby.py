@@ -985,6 +985,24 @@ class TestOpRigBrowser(unittest.TestCase):
             (function() {
                 window.__opCanvasTexts = [];
                 window.__opDrawImages = 0;
+                window.__opDrawImageSrcs = [];
+                window.__opImgLoads = [];
+                var OrigImage = window.Image;
+                window.Image = function() {
+                    var im = new OrigImage();
+                    var origDesc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, "src");
+                    if (origDesc && origDesc.set) {
+                        Object.defineProperty(im, "src", {
+                            configurable: true,
+                            get: function() { return origDesc.get.call(this); },
+                            set: function(v) {
+                                window.__opImgLoads.push(String(v));
+                                return origDesc.set.call(this, v);
+                            }
+                        });
+                    }
+                    return im;
+                };
                 var origFillText = CanvasRenderingContext2D.prototype.fillText;
                 CanvasRenderingContext2D.prototype.fillText = function(txt) {
                     if (this.canvas && this.canvas.id === "opCanvas") {
@@ -993,9 +1011,10 @@ class TestOpRigBrowser(unittest.TestCase):
                     return origFillText.apply(this, arguments);
                 };
                 var origDrawImage = CanvasRenderingContext2D.prototype.drawImage;
-                CanvasRenderingContext2D.prototype.drawImage = function() {
+                CanvasRenderingContext2D.prototype.drawImage = function(img) {
                     if (this.canvas && this.canvas.id === "opCanvas") {
                         window.__opDrawImages++;
+                        if (img && img.src) window.__opDrawImageSrcs.push(String(img.src));
                     }
                     return origDrawImage.apply(this, arguments);
                 };
@@ -1052,18 +1071,25 @@ class TestOpRigBrowser(unittest.TestCase):
             page.wait_for_function("() => window.__opDrawImages > 0", timeout=5000)
             page.wait_for_timeout(150)
 
-            # Confirm initial portrait load completed.
-            initial_cache_busted = [u for u in portrait_reqs if "operator_hud.webp" in u and "t=" in u]
+            # Confirm initial portrait load completed without cache-busting query params.
+            init_loads = page.evaluate("() => window.__opImgLoads.slice()")
             self.assertEqual(
-                len(initial_cache_busted),
-                1,
-                f"Expected 1 initial cache-busted portrait fetch, got: {initial_cache_busted}",
+                init_loads,
+                ["/assets/operator_hud.webp"],
+                f"Expected 1 unbusted initial portrait load, got: {init_loads}",
+            )
+            cache_busted = [u for u in portrait_reqs if "t=" in u]
+            self.assertEqual(
+                cache_busted,
+                [],
+                f"Unexpected cache-busted portrait request(s): {cache_busted}",
             )
 
             # Reset counters, open Operator Studio (#opBtn), and confirm zero extra portrait
-            # requests and zero LOADING OPERATOR... frames when portrait URL is unchanged.
+            # loads and zero LOADING OPERATOR... frames when portrait URL is unchanged.
             page.evaluate("() => { window.__opCanvasTexts = []; }")
             before_open_reqs = len(portrait_reqs)
+            before_open_loads = len(init_loads)
             page.click("#opBtn")
             page.wait_for_function(
                 "() => document.getElementById('opDrawer').style.display === 'block'",
@@ -1072,13 +1098,19 @@ class TestOpRigBrowser(unittest.TestCase):
             page.wait_for_timeout(350)
 
             canvas_texts = page.evaluate("() => window.__opCanvasTexts.slice()")
-            cache_busted_after = [
-                u for u in portrait_reqs[before_open_reqs:] if "t=" in u
+            loads_after_open = page.evaluate("() => window.__opImgLoads.slice()")
+            self.assertEqual(
+                loads_after_open[before_open_loads:],
+                [],
+                f"Opening #opBtn triggered unexpected portrait reload(s): {loads_after_open[before_open_loads:]}",
+            )
+            hud_reqs_after_open = [
+                u for u in portrait_reqs[before_open_reqs:] if "operator_hud.webp" in u
             ]
             self.assertEqual(
-                cache_busted_after,
+                hud_reqs_after_open,
                 [],
-                f"Opening #opBtn triggered unexpected cache-busted portrait reload(s): {cache_busted_after}",
+                f"Opening #opBtn re-fetched unchanged portrait: {hud_reqs_after_open}",
             )
             loading_frames = [t for t in canvas_texts if "LOADING OPERATOR" in t]
             self.assertEqual(
@@ -1088,21 +1120,26 @@ class TestOpRigBrowser(unittest.TestCase):
             )
 
             # Switching to a different operator in #opRoster must still load the new portrait.
-            before_switch_reqs = len(portrait_reqs)
+            before_switch_loads = len(loads_after_open)
             page.click('#opRoster .op-card[data-idx="1"]')
             page.wait_for_function(
                 "() => document.getElementById('opTitle').textContent === 'OP · VANGUARD'",
                 timeout=3000,
             )
-            page.wait_for_timeout(250)
-            rig_reqs = [
-                u for u in portrait_reqs[before_switch_reqs:]
-                if "operator_rig.webp" in u and "t=" in u
-            ]
+            page.wait_for_function(
+                "() => window.__opDrawImageSrcs.some(function(s){ return s.indexOf('operator_rig.webp') >= 0; })",
+                timeout=3000,
+            )
+            loads_after_switch = page.evaluate("() => window.__opImgLoads.slice()")
             self.assertEqual(
-                len(rig_reqs),
-                1,
-                f"Expected 1 cache-busted fetch when switching operator, got: {rig_reqs}",
+                loads_after_switch[before_switch_loads:],
+                ["/assets/operator_rig.webp"],
+                f"Expected 1 unbusted portrait load when switching operator, got: {loads_after_switch[before_switch_loads:]}",
+            )
+            self.assertEqual(
+                [u for u in portrait_reqs if "t=" in u],
+                [],
+                f"Unexpected cache-busted portrait request(s): {portrait_reqs}",
             )
             self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
         finally:
@@ -1118,7 +1155,7 @@ class TestOpRigBrowser(unittest.TestCase):
         page.on(
             "request",
             lambda req: portrait_reqs.append(req.url)
-            if "/assets/operator_hud.webp" in req.url and "t=" in req.url
+            if "/assets/operator_hud.webp" in req.url
             else None,
         )
         page.add_init_script(
@@ -1126,6 +1163,23 @@ class TestOpRigBrowser(unittest.TestCase):
             (function() {
                 window.__opCanvasTexts = [];
                 window.__opDrawImages = 0;
+                window.__opImgLoads = [];
+                var OrigImage = window.Image;
+                window.Image = function() {
+                    var im = new OrigImage();
+                    var origDesc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, "src");
+                    if (origDesc && origDesc.set) {
+                        Object.defineProperty(im, "src", {
+                            configurable: true,
+                            get: function() { return origDesc.get.call(this); },
+                            set: function(v) {
+                                window.__opImgLoads.push(String(v));
+                                return origDesc.set.call(this, v);
+                            }
+                        });
+                    }
+                    return im;
+                };
                 var origFillText = CanvasRenderingContext2D.prototype.fillText;
                 CanvasRenderingContext2D.prototype.fillText = function(txt) {
                     if (this.canvas && this.canvas.id === "opCanvas") {
@@ -1160,7 +1214,7 @@ class TestOpRigBrowser(unittest.TestCase):
         )
 
         def handle_portrait(route):
-            if fail_portrait["fail"] and "t=" in route.request.url:
+            if fail_portrait["fail"]:
                 route.abort()
             else:
                 route.continue_()
@@ -1174,7 +1228,10 @@ class TestOpRigBrowser(unittest.TestCase):
                 "() => window.__opCanvasTexts.some(function(t){ return t.indexOf('PORTRAIT UNAVAILABLE') >= 0; })",
                 timeout=5000,
             )
-            self.assertEqual(len(portrait_reqs), 1)
+            self.assertEqual(
+                page.evaluate("() => window.__opImgLoads.slice()"),
+                ["/assets/operator_hud.webp"],
+            )
             self.assertEqual(page.evaluate("() => window.__opDrawImages"), 0)
 
             # Recover portrait asset and reopen Operator Studio -> must retry and render portrait.
@@ -1182,9 +1239,13 @@ class TestOpRigBrowser(unittest.TestCase):
             page.click("#opBtn")
             page.wait_for_function("() => window.__opDrawImages > 0", timeout=5000)
             self.assertEqual(
-                len(portrait_reqs),
-                2,
-                f"Expected retry portrait fetch after imgError, got: {portrait_reqs}",
+                page.evaluate("() => window.__opImgLoads.slice()"),
+                ["/assets/operator_hud.webp", "/assets/operator_hud.webp"],
+            )
+            self.assertEqual(
+                [u for u in portrait_reqs if "t=" in u],
+                [],
+                f"Unexpected cache-busted portrait request(s): {portrait_reqs}",
             )
             self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
         finally:

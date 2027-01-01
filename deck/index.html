@@ -8100,7 +8100,11 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
    }
    if(bi){
     if(op.portrait){
-     bi.src=op.portrait+(op.portrait.indexOf("?")>=0?"&":"?")+"t="+Date.now();
+     var curBiSrc=(typeof bi.getAttribute==="function")?bi.getAttribute("src"):bi.src;
+     if(curBiSrc!==op.portrait){
+      if(typeof bi.setAttribute==="function")bi.setAttribute("src",op.portrait);
+      else bi.src=op.portrait;
+     }
      bi.style.display="block";
     }else{
      bi.style.display="none";
@@ -8132,7 +8136,7 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
     OP_STATE.imgError=true;
     scheduleOpRig();
    };
-   im.src=op.portrait+(op.portrait.indexOf("?")>=0?"&":"?")+"t="+Date.now();
+   im.src=op.portrait;
   }else{
    OP_STATE.imgSrc="";
    OP_STATE.img=null;
@@ -8197,7 +8201,7 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
   if(!OP_STATE.imgReady&&!OP_STATE.active){OP_STATE.imgError=true;scheduleOpRig();}
  }
 
- function loadOperators(preserveStatus){
+ function loadOperators(preserveStatus,skipApplyActive){
   var reqSeq=(OP_STATE.opReqSeq||0)+1;
   OP_STATE.opReqSeq=reqSeq;
   fetch("/api/operator/list").then(function(r){
@@ -8213,7 +8217,9 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
    if(!d||!Array.isArray(d.items)){markPortraitUnavailableIfIdle();return;}
    OP_STATE.items=d.items;
    OP_STATE.grok_ready=!!d.grok_ready;
-   if(d.active)applyOperator(d.active);
+   if(d.active){
+    if(!skipApplyActive||!OP_STATE.active||OP_STATE.active.portrait!==d.active.portrait)applyOperator(d.active);
+   }
    else markPortraitUnavailableIfIdle();
    renderRoster();
    var gs=$("opGenStat");
@@ -8285,7 +8291,7 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
     clearFieldError(pr,errEl);
     if(st)st.textContent="SYNTH LOCKED · "+d.active.name;
     OP_STATE.opReqSeq=(OP_STATE.opReqSeq||0)+1;
-    applyOperator(d.active);loadOperators(true);sfx("lock");toast("operator "+d.active.name+" live");
+    applyOperator(d.active);loadOperators(true,true);sfx("lock");toast("operator "+d.active.name+" live");
    }else{
     var msg=(d&&d.err)?String(d.err):("Generation failed"+(res.status?" (HTTP "+res.status+")":""));
     setFieldError(pr,errEl,msg);
