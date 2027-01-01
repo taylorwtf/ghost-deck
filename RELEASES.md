@@ -1,3 +1,6 @@
+## 2026.12.31.5 (2026-12-31 21:27 MST)
+- #1412 Sort HERE NOW (#presNow) chips by descending peak RSSI 
+
 ## 2026.12.31.4 (2026-12-31 19:54 MST)
 - #1409 Interpolate boot morph occlusion and unify local-maxima peak caps 
 - #1408 Wire Time Machine replay and hover highlights into Relationship Graph 
