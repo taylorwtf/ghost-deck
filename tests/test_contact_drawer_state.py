@@ -706,6 +706,131 @@ console.log(JSON.stringify({
         self.assertTrue(res["afterSwitchWatchResolve"]["watch"])
         self.assertEqual(res["afterSwitchWatchResolve"]["btn"], "UNWATCH")
 
+    def test_note_save_trims_whitespace_calls_fetchins_and_toasts_errors(self):
+        res = _run_node_harness(
+            r"""
+let fetchInsCalls = 0;
+global.fetchINS = function() { fetchInsCalls++; };
+
+openDrawer("w:nn:01");
+popFetch("/api/contact?key=w%3Ann%3A01").resolve(
+  makeResp(true, 200, { key: "w:nn:01", facts: { ssid: "NOTE-AP" }, note: "old label", watch: false, hist: [] })
+);
+await flush();
+
+// 1. Saving whitespace-only note trims to "" before posting, clears dirty, toasts, and calls fetchINS()
+els.dwN.value = "   \t  ";
+els.dwN.dispatch("input");
+toasts.length = 0;
+fetchInsCalls = 0;
+els.dwNB.onclick();
+const reqTrimEmpty = popFetch("/api/action");
+const bodyTrimEmpty = JSON.parse(reqTrimEmpty.opts.body);
+reqTrimEmpty.resolve(makeResp(true, 200, { ok: true }));
+await flush();
+const afterWhitespaceSave = {
+  body: bodyTrimEmpty,
+  inputVal: els.dwN.value,
+  dirty: DW_NOTE_DIRTY,
+  toasts: toasts.slice(),
+  fetchInsCalls: fetchInsCalls
+};
+
+// 2. Saving padded label trims surrounding whitespace
+els.dwN.value = "  Front Gate  ";
+els.dwN.dispatch("input");
+toasts.length = 0;
+fetchInsCalls = 0;
+els.dwNB.onclick();
+const reqTrimLabel = popFetch("/api/action");
+const bodyTrimLabel = JSON.parse(reqTrimLabel.opts.body);
+reqTrimLabel.resolve(makeResp(true, 200, { ok: true }));
+await flush();
+const afterLabelSave = {
+  body: bodyTrimLabel,
+  inputVal: els.dwN.value,
+  dirty: DW_NOTE_DIRTY,
+  toasts: toasts.slice(),
+  fetchInsCalls: fetchInsCalls
+};
+
+// 3. HTTP 500 error shows failure toast (not "note saved") and skips fetchINS()
+els.dwN.value = "new label";
+els.dwN.dispatch("input");
+toasts.length = 0;
+fetchInsCalls = 0;
+els.dwNB.onclick();
+popFetch("/api/action").resolve(makeResp(false, 500, { ok: false, err: "db locked" }));
+await flush();
+const afterHttpErr = {
+  err: els.dwNErr.textContent,
+  toasts: toasts.slice(),
+  fetchInsCalls: fetchInsCalls
+};
+
+// 4. HTTP 200 with {ok: false} shows failure toast (not "note saved") and skips fetchINS()
+toasts.length = 0;
+fetchInsCalls = 0;
+els.dwNB.onclick();
+popFetch("/api/action").resolve(makeResp(true, 200, { ok: false, err: "unauthorized" }));
+await flush();
+const afterApiFalse = {
+  err: els.dwNErr.textContent,
+  toasts: toasts.slice(),
+  fetchInsCalls: fetchInsCalls
+};
+
+// 5. Network rejection shows failure toast (not "note saved") and skips fetchINS()
+toasts.length = 0;
+fetchInsCalls = 0;
+els.dwNB.onclick();
+popFetch("/api/action").reject(new Error("offline"));
+await flush();
+const afterNetErr = {
+  err: els.dwNErr.textContent,
+  toasts: toasts.slice(),
+  fetchInsCalls: fetchInsCalls
+};
+
+console.log(JSON.stringify({
+  afterWhitespaceSave: afterWhitespaceSave,
+  afterLabelSave: afterLabelSave,
+  afterHttpErr: afterHttpErr,
+  afterApiFalse: afterApiFalse,
+  afterNetErr: afterNetErr
+}));
+"""
+        )
+        self.assertEqual(res["afterWhitespaceSave"]["body"], {"action": "note_set", "key": "w:nn:01", "txt": ""})
+        self.assertEqual(res["afterWhitespaceSave"]["inputVal"], "")
+        self.assertFalse(res["afterWhitespaceSave"]["dirty"])
+        self.assertEqual(res["afterWhitespaceSave"]["toasts"], ["note saved"])
+        self.assertEqual(res["afterWhitespaceSave"]["fetchInsCalls"], 1)
+
+        self.assertEqual(res["afterLabelSave"]["body"], {"action": "note_set", "key": "w:nn:01", "txt": "Front Gate"})
+        self.assertEqual(res["afterLabelSave"]["inputVal"], "Front Gate")
+        self.assertFalse(res["afterLabelSave"]["dirty"])
+        self.assertEqual(res["afterLabelSave"]["toasts"], ["note saved"])
+        self.assertEqual(res["afterLabelSave"]["fetchInsCalls"], 1)
+
+        self.assertIn("db locked", res["afterHttpErr"]["err"])
+        self.assertEqual(len(res["afterHttpErr"]["toasts"]), 1)
+        self.assertIn("db locked", res["afterHttpErr"]["toasts"][0])
+        self.assertNotIn("note saved", res["afterHttpErr"]["toasts"])
+        self.assertEqual(res["afterHttpErr"]["fetchInsCalls"], 0)
+
+        self.assertIn("unauthorized", res["afterApiFalse"]["err"])
+        self.assertEqual(len(res["afterApiFalse"]["toasts"]), 1)
+        self.assertIn("unauthorized", res["afterApiFalse"]["toasts"][0])
+        self.assertNotIn("note saved", res["afterApiFalse"]["toasts"])
+        self.assertEqual(res["afterApiFalse"]["fetchInsCalls"], 0)
+
+        self.assertIn("Network error", res["afterNetErr"]["err"])
+        self.assertEqual(len(res["afterNetErr"]["toasts"]), 1)
+        self.assertIn("Network error", res["afterNetErr"]["toasts"][0])
+        self.assertNotIn("note saved", res["afterNetErr"]["toasts"])
+        self.assertEqual(res["afterNetErr"]["fetchInsCalls"], 0)
+
     def test_closed_drawer_fetch_errors_leave_state_clean_and_toast(self):
         res = _run_node_harness(
             r"""
