@@ -5172,6 +5172,295 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
         finally:
             page.close()
 
+    def test_replay_watch_labels_collision_placement_backing_pills_and_width_cache(self):
+        field_payload = _make_mock_field()
+        # Add 6 co-channel watched emitters at 5180 MHz active across the full 24h window
+        # (so their live y is near NOW, above the replay scanline ty at -360m).
+        full_row = "W" * field_payload["mins"]
+        co_watch_keys = []
+        for idx in range(6):
+            k = f"w:cc:dd:ee:00:00:0{idx + 1}"
+            field_payload["keys"].append(
+                {
+                    "k": k,
+                    "kind": "wifi",
+                    "mhz": 5180.0,
+                    "label": f"REPLAY-W5G-{idx + 1}",
+                    "row": full_row,
+                }
+            )
+            co_watch_keys.append(k)
+        field_payload["watch"] = co_watch_keys
+        prov_payload = _make_mock_field_prov()
+
+        page = self.browser.new_page(viewport={"width": 1920, "height": 1200})
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+
+        def _route_api(route):
+            url = route.request.url
+            if "/api/field_prov" in url:
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(prov_payload),
+                )
+            elif "/api/field" in url:
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(field_payload),
+                )
+            elif "/api/meta" in url:
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps({"watch": co_watch_keys, "occ": {}, "presence_1h": 0}),
+                )
+            else:
+                route.fulfill(status=200, content_type="application/json", body="{}")
+
+        page.route("**/api/**", _route_api)
+        try:
+            page.goto(
+                f"http://127.0.0.1:{self.port}/index.html", wait_until="domcontentloaded"
+            )
+            page.wait_for_function("typeof setView === 'function'")
+            page.evaluate("setView('field');")
+            page.wait_for_function("F && FIMG && F_WATCH_PTS.length === 6")
+
+            res = page.evaluate(
+                """() => {
+                    var c = $('field');
+                    var ctx = c.getContext('2d');
+                    var origArc = ctx.arc;
+                    var origFillRect = ctx.fillRect;
+                    var origStrokeRect = ctx.strokeRect;
+                    var origFillText = ctx.fillText;
+                    var origMeasureText = ctx.measureText;
+                    var origRaf = window.requestAnimationFrame;
+                    var origCaf = window.cancelAnimationFrame;
+
+                    var ops = [];
+                    var measureCalls = 0;
+                    ctx.arc = function(x, y, r, sa, ea) {
+                        ops.push({op: 'arc', x: x, y: y, r: r});
+                        return origArc.apply(this, arguments);
+                    };
+                    ctx.fillRect = function(x, y, w, h) {
+                        ops.push({op: 'fillRect', x: x, y: y, w: w, h: h, fillStyle: String(this.fillStyle)});
+                        return origFillRect.apply(this, arguments);
+                    };
+                    ctx.strokeRect = function(x, y, w, h) {
+                        ops.push({op: 'strokeRect', x: x, y: y, w: w, h: h, strokeStyle: String(this.strokeStyle)});
+                        return origStrokeRect.apply(this, arguments);
+                    };
+                    ctx.fillText = function(txt, x, y) {
+                        var tw = origMeasureText.call(this, String(txt)).width;
+                        ops.push({
+                            op: 'fillText',
+                            text: String(txt),
+                            x: x,
+                            y: y,
+                            w: tw,
+                            fillStyle: String(this.fillStyle),
+                            textAlign: this.textAlign,
+                            textBaseline: this.textBaseline
+                        });
+                        return origFillText.apply(this, arguments);
+                    };
+                    ctx.measureText = function(txt) {
+                        measureCalls++;
+                        return origMeasureText.apply(this, arguments);
+                    };
+                    window.requestAnimationFrame = function() { return 0; };
+                    window.cancelAnimationFrame = function() {};
+
+                    var out = {};
+                    try {
+                        stopFieldLoop();
+                        FL.evt = 0;
+                        FL.watch = 1;
+                        TM.on = true;
+                        TM.play = false;
+                        TM.t = F.t1 - 360 * 60;
+                        var ty = fY(Math.max(0, Math.min(F.mins, F.mins - (F.t1 - TM.t) / 60)));
+                        out.ty = ty;
+                        out.fw = FW;
+                        out.fh = FH;
+
+                        // Set non-default align/baseline to verify restore
+                        ctx.textAlign = 'right';
+                        ctx.textBaseline = 'top';
+
+                        // Frame 1: measureText populates wp.tw cache
+                        ops = [];
+                        measureCalls = 0;
+                        F_DIRTY = true; F_LAST_TS = 0;
+                        fieldLoop(1000);
+                        out.frame1Ops = ops.slice();
+                        out.frame1MeasureCalls = measureCalls;
+                        out.afterAlign = ctx.textAlign;
+                        out.afterBaseline = ctx.textBaseline;
+                        out.cachedWidths = F_WATCH_PTS.map(function(w) { return w.tw; });
+
+                        // Frame 2: cached wp.tw avoids measureText calls
+                        ops = [];
+                        measureCalls = 0;
+                        F_DIRTY = true; F_LAST_TS = 0;
+                        fieldLoop(1200);
+                        out.frame2MeasureCalls = measureCalls;
+                        out.frame2TextCount = ops.filter(function(o) { return o.op === 'fillText'; }).length;
+
+                        // Dense co-channel test in short canvas (FH=140) for opposite-side flip + skip
+                        var origF = F, origFW = FW, origFH = FH;
+                        var denseKeys = [], denseWatch = [];
+                        var dRow = new Array(1441).join('W');
+                        for (var di = 0; di < 16; di++) {
+                            var dk = 'w:dense:rp:' + di;
+                            denseKeys.push({k: dk, kind: 'wifi', mhz: 5180.0, label: 'DENSE-RP-' + di, row: dRow});
+                            denseWatch.push(dk);
+                        }
+                        F = {t0: origF.t0, t1: origF.t1, mins: 1440, keys: denseKeys, evts: [], watch: denseWatch};
+                        FW = 1178; FH = 140;
+                        var origWatch = WATCH;
+                        WATCH = {};
+                        for (var wi = 0; wi < denseWatch.length; wi++) WATCH[denseWatch[wi]] = 1;
+                        buildField();
+                        var denseTy = fY(Math.max(0, Math.min(F.mins, F.mins - (F.t1 - TM.t) / 60)));
+                        ops = [];
+                        F_DIRTY = true; F_LAST_TS = 0;
+                        fieldLoop(1400);
+                        out.denseTy = denseTy;
+                        out.denseFx = fX(5180);
+                        out.denseArcs = ops.filter(function(o) { return o.op === 'arc'; }).length;
+                        out.denseTexts = ops.filter(function(o) { return o.op === 'fillText'; });
+
+                        // Near-bottom scanline (minY > maxY): skip all replay labels cleanly, keep rings
+                        TM.t = F.t0 + 60;
+                        var bottomTy = fY(Math.max(0, Math.min(F.mins, F.mins - (F.t1 - TM.t) / 60)));
+                        ops = [];
+                        F_DIRTY = true; F_LAST_TS = 0;
+                        fieldLoop(1600);
+                        out.bottomTy = bottomTy;
+                        out.bottomArcs = ops.filter(function(o) { return o.op === 'arc'; }).length;
+                        out.bottomTexts = ops.filter(function(o) { return o.op === 'fillText'; }).length;
+                        out.bottomPillRects = ops.filter(function(o) {
+                            return o.op === 'fillRect' && o.fillStyle.indexOf('8, 14, 28') >= 0;
+                        }).length;
+
+                        // Restore state
+                        WATCH = origWatch;
+                        F = origF; FW = origFW; FH = origFH;
+                        buildField();
+                    } finally {
+                        ctx.arc = origArc;
+                        ctx.fillRect = origFillRect;
+                        ctx.strokeRect = origStrokeRect;
+                        ctx.fillText = origFillText;
+                        ctx.measureText = origMeasureText;
+                        window.requestAnimationFrame = origRaf;
+                        window.cancelAnimationFrame = origCaf;
+                        ctx.textAlign = 'start';
+                        ctx.textBaseline = 'alphabetic';
+                        TM.on = false;
+                        FL.evt = 1; FL.watch = 1;
+                    }
+                    return out;
+                }"""
+            )
+
+            ops = res["frame1Ops"]
+            ty = res["ty"]
+            fw = res["fw"]
+            fh = res["fh"]
+
+            # 1. All 6 pulsing watch rings are drawn before any replay label fillText
+            arc_indices = [i for i, o in enumerate(ops) if o["op"] == "arc"]
+            text_indices = [i for i, o in enumerate(ops) if o["op"] == "fillText"]
+            self.assertEqual(len(arc_indices), 6)
+            self.assertEqual(len(text_indices), 6)
+            self.assertLess(max(arc_indices), min(text_indices))
+
+            # 2. Canvas textAlign and textBaseline are restored after the label pass
+            self.assertEqual(res["afterAlign"], "right")
+            self.assertEqual(res["afterBaseline"], "top")
+
+            # 3. Every replay label has a dark backing fillRect + magenta strokeRect immediately before fillText,
+            #    stays below ty, inside [4, FW - 66], and has non-overlapping pill boxes
+            pill_boxes = []
+            for ti in text_indices:
+                txt_op = ops[ti]
+                stroke_op = ops[ti - 1]
+                fill_op = ops[ti - 2]
+                self.assertEqual(fill_op["op"], "fillRect", f"Missing backing fillRect before {txt_op['text']}")
+                self.assertIn("8, 14, 28", fill_op["fillStyle"])
+                self.assertEqual(stroke_op["op"], "strokeRect", f"Missing border strokeRect before {txt_op['text']}")
+                self.assertIn("200, 52, 134", stroke_op["strokeStyle"])
+
+                # Pill contains text and stays within bounds
+                self.assertGreater(fill_op["y"], ty, f"Pill crossed above ty: {fill_op} vs ty={ty}")
+                self.assertLessEqual(fill_op["y"] + fill_op["h"], fh)
+                self.assertGreaterEqual(fill_op["x"], 4)
+                self.assertLessEqual(fill_op["x"] + fill_op["w"], fw - 66 + 0.01)
+                self.assertGreater(txt_op["y"], ty)
+                self.assertGreaterEqual(txt_op["x"], fill_op["x"])
+                self.assertLessEqual(txt_op["x"] + txt_op["w"], fill_op["x"] + fill_op["w"] + 0.01)
+
+                pill_boxes.append(
+                    (
+                        txt_op["text"],
+                        fill_op["x"],
+                        fill_op["y"],
+                        fill_op["x"] + fill_op["w"],
+                        fill_op["y"] + fill_op["h"],
+                    )
+                )
+
+            for i_a in range(len(pill_boxes)):
+                na, ax0, ay0, ax1, ay1 = pill_boxes[i_a]
+                for i_b in range(i_a + 1, len(pill_boxes)):
+                    nb, bx0, by0, bx1, by1 = pill_boxes[i_b]
+                    overlaps = ax0 < bx1 and ax1 > bx0 and ay0 < by1 and ay1 > by0
+                    self.assertFalse(
+                        overlaps,
+                        f"Replay watch label pills overlap: {na} {(ax0, ay0, ax1, ay1)} vs {nb} {(bx0, by0, bx1, by1)}",
+                    )
+
+            # 4. Cached text widths avoid repeated measureText calls on subsequent frames
+            self.assertEqual(res["frame1MeasureCalls"], 6)
+            self.assertTrue(all(w > 0 for w in res["cachedWidths"]))
+            self.assertEqual(res["frame2MeasureCalls"], 0)
+            self.assertEqual(res["frame2TextCount"], 6)
+
+            # 5. Dense co-channel emitters flip sides, skip unplaceable labels, and keep all watch rings
+            dense_texts = res["denseTexts"]
+            self.assertEqual(res["denseArcs"], 16)
+            self.assertGreater(len(dense_texts), 0)
+            self.assertLess(len(dense_texts), 16, "Expected unplaceable dense replay labels to be skipped")
+            has_right = any(t["x"] > res["denseFx"] for t in dense_texts)
+            has_left = any(t["x"] + t["w"] < res["denseFx"] for t in dense_texts)
+            self.assertTrue(has_right and has_left, "Expected dense replay labels on both sides of 5180 MHz")
+            for i_a in range(len(dense_texts)):
+                a = dense_texts[i_a]
+                ax0, ay0, ax1, ay1 = a["x"] - 4, a["y"] - 12, a["x"] + a["w"] + 4, a["y"] + 4
+                for i_b in range(i_a + 1, len(dense_texts)):
+                    b = dense_texts[i_b]
+                    bx0, by0, bx1, by1 = b["x"] - 4, b["y"] - 12, b["x"] + b["w"] + 4, b["y"] + 4
+                    self.assertFalse(
+                        ax0 < bx1 and ax1 > bx0 and ay0 < by1 and ay1 > by0,
+                        f"Dense replay labels overlap: {a} vs {b}",
+                    )
+
+            # 6. Scanline near bottom skips replay labels cleanly while preserving watch rings
+            self.assertEqual(res["bottomArcs"], 16)
+            self.assertEqual(res["bottomTexts"], 0)
+            self.assertEqual(res["bottomPillRects"], 0)
+
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+        finally:
+            page.close()
+
 
 if __name__ == "__main__":
     unittest.main()
