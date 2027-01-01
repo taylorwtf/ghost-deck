@@ -2,6 +2,7 @@ import importlib.util
 import os
 import select
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -302,6 +303,120 @@ class TestLteWatchUnixSocket(unittest.TestCase):
         elapsed = time.time() - t0
         self.assertTrue(rotated)
         self.assertLess(elapsed, 3.0)
+
+    def test_terminate_proc_sends_sigint_first(self):
+        ready = os.path.join(self.tmpdir, "ready")
+        marker = os.path.join(self.tmpdir, "sig")
+        script = (
+            "import signal, sys, time\n"
+            "def h(signum, _):\n"
+            "    open(sys.argv[2], 'w').write(str(signum))\n"
+            "    sys.exit(0)\n"
+            "signal.signal(signal.SIGINT, h)\n"
+            "signal.signal(signal.SIGTERM, h)\n"
+            "open(sys.argv[1], 'w').write('ok')\n"
+            "time.sleep(30)\n"
+        )
+        proc = subprocess.Popen([sys.executable, "-c", script, ready, marker])
+        try:
+            deadline = time.monotonic() + 3.0
+            while not os.path.exists(ready) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(os.path.exists(ready))
+            lte_watch._terminate_proc(proc, sigint_timeout=2.0, sigterm_timeout=2.0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+        self.assertEqual(proc.returncode, 0)
+        with open(marker, "r", encoding="utf-8") as f:
+            self.assertEqual(int(f.read().strip()), int(signal.SIGINT))
+
+    def test_terminate_proc_falls_back_to_sigterm_when_sigint_ignored(self):
+        ready = os.path.join(self.tmpdir, "ready_term")
+        marker = os.path.join(self.tmpdir, "sig_term")
+        script = (
+            "import signal, sys, time\n"
+            "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+            "def h(signum, _):\n"
+            "    open(sys.argv[2], 'w').write(str(signum))\n"
+            "    sys.exit(0)\n"
+            "signal.signal(signal.SIGTERM, h)\n"
+            "open(sys.argv[1], 'w').write('ok')\n"
+            "time.sleep(30)\n"
+        )
+        proc = subprocess.Popen([sys.executable, "-c", script, ready, marker])
+        try:
+            deadline = time.monotonic() + 3.0
+            while not os.path.exists(ready) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(os.path.exists(ready))
+            t0 = time.monotonic()
+            lte_watch._terminate_proc(proc, sigint_timeout=0.2, sigterm_timeout=2.0)
+            elapsed = time.monotonic() - t0
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+        self.assertEqual(proc.returncode, 0)
+        self.assertLess(elapsed, 2.0)
+        with open(marker, "r", encoding="utf-8") as f:
+            self.assertEqual(int(f.read().strip()), int(signal.SIGTERM))
+
+    def test_terminate_proc_falls_back_to_sigkill_when_sigint_and_sigterm_ignored(self):
+        ready = os.path.join(self.tmpdir, "ready_kill")
+        script = (
+            "import signal, sys, time\n"
+            "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "open(sys.argv[1], 'w').write('ok')\n"
+            "time.sleep(30)\n"
+        )
+        proc = subprocess.Popen([sys.executable, "-c", script, ready])
+        try:
+            deadline = time.monotonic() + 3.0
+            while not os.path.exists(ready) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(os.path.exists(ready))
+            t0 = time.monotonic()
+            lte_watch._terminate_proc(proc, sigint_timeout=0.2, sigterm_timeout=0.2)
+            elapsed = time.monotonic() - t0
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+        self.assertEqual(proc.returncode, -int(signal.SIGKILL))
+        self.assertLess(elapsed, 2.0)
+
+    def test_run_capture_window_delivers_sigint_when_parent_ignores_sigint(self):
+        marker = os.path.join(self.tmpdir, "sigint_seen")
+        script = (
+            "import sys, time\n"
+            "try:\n"
+            "    time.sleep(30)\n"
+            "except KeyboardInterrupt:\n"
+            "    open(sys.argv[1], 'w').write('SIGINT')\n"
+            "    sys.exit(0)\n"
+        )
+        prev = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        try:
+            t0 = time.monotonic()
+            rotated = lte_watch._run_capture_window(
+                [sys.executable, "-c", script, marker],
+                timeout_s=0.3,
+                cwd=self.tmpdir,
+            )
+            elapsed = time.monotonic() - t0
+        finally:
+            signal.signal(signal.SIGINT, prev)
+
+        self.assertTrue(rotated)
+        self.assertLess(elapsed, 3.0)
+        with open(marker, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "SIGINT")
 
     def test_stage2_service_uses_pgrep_instead_of_port_9999(self):
         script_path = os.path.join(REPO_ROOT, "boot", "stage2-service.sh")

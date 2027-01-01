@@ -626,20 +626,53 @@ def trim_ring(st, state_lock=None):
         with _lock_ctx(state_lock):
             st["ring_trimmed"] = st.get("ring_trimmed", 0) + 1
 
-def _terminate_proc(proc):
+def _restore_sigint_dfl():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+def _terminate_proc(proc, sigint_timeout=5, sigterm_timeout=5):
+    if proc.poll() is not None:
+        return
+    try:
+        proc.send_signal(signal.SIGINT)
+    except ProcessLookupError:
+        proc.wait()
+        return
+    try:
+        proc.wait(timeout=sigint_timeout)
+        return
+    except subprocess.TimeoutExpired:
+        pass
     if proc.poll() is None:
-        proc.terminate()
         try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+            proc.terminate()
+        except ProcessLookupError:
             proc.wait()
+            return
+        try:
+            proc.wait(timeout=sigterm_timeout)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        proc.wait()
 
 def _run_capture_window(cmd, timeout_s, cwd=None, stop_event=None):
-    proc = subprocess.Popen(
-        cmd, cwd=QCS if cwd is None else cwd,
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
+    popen_kwargs = {
+        "cwd": QCS if cwd is None else cwd,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if (
+        os.name == "posix"
+        and hasattr(signal, "SIGINT")
+        and signal.getsignal(signal.SIGINT) == signal.SIG_IGN
+    ):
+        popen_kwargs["preexec_fn"] = _restore_sigint_dfl
+    proc = subprocess.Popen(cmd, **popen_kwargs)
     try:
         if stop_event is None:
             proc.wait(timeout=timeout_s)
@@ -705,6 +738,12 @@ def capture_loop(fd, st, stop_event=None, state_lock=None):
         trim_ring(st, state_lock=state_lock)
 
 def main():
+    if (
+        os.name == "posix"
+        and hasattr(signal, "SIGINT")
+        and signal.getsignal(signal.SIGINT) == signal.SIG_IGN
+    ):
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
     os.makedirs(RING, exist_ok=True)
     state_lock = threading.Lock()
     st = {"started": time.strftime("%FT%T%z"), "status": "INIT", "bytes": 0,

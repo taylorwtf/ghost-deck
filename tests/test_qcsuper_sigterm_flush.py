@@ -2,6 +2,7 @@
 
 import gzip
 import importlib
+import io
 import json
 import os
 import shutil
@@ -643,6 +644,136 @@ class TestQCSuperSigtermAndFlush(unittest.TestCase):
             self.assertEqual(len(_parse_pcap(f.read())), count)
         with open(dlf_path, "rb") as f:
             self.assertEqual(len(_parse_dlf(f.read())), count)
+
+    def test_lte_watch_terminate_proc_sends_sigint_and_clears_diag_masks(self):
+        lte_dir = os.path.join(REPO_ROOT, "deck", "lte")
+        if lte_dir not in sys.path:
+            sys.path.insert(0, lte_dir)
+        lte_watch = importlib.import_module("lte_watch")
+
+        sock_path = os.path.join(self.tmpdir, "diag_sigint.sock")
+        pcap_path = os.path.join(self.tmpdir, "sigint.pcap")
+        dlf_path = os.path.join(self.tmpdir, "sigint.dlf")
+
+        server = _MockDiagUnixServer(sock_path, num_frames=10, stall_after_frames=False)
+        server.start()
+        self.addCleanup(server.stop)
+
+        proc = self._spawn_qcsuper(sock_path, pcap_path, dlf_path)
+        try:
+            self.assertTrue(
+                server.frames_sent.wait(timeout=3.0),
+                "Mock DIAG server did not finish sending initial frames",
+            )
+            time.sleep(0.2)
+
+            t0 = time.monotonic()
+            lte_watch._terminate_proc(proc)
+            elapsed = time.monotonic() - t0
+            rc = proc.returncode
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+        self.assertEqual(rc, 0, f"stderr: {proc.stderr.read().decode(errors='replace')}")
+        self.assertLess(elapsed, 5.0)
+        for equip_id, num_bits in server.equip_ranges.items():
+            self.assertEqual(
+                server.active_masks.get(equip_id),
+                bytes((num_bits + 7) // 8),
+                f"DIAG log mask for equip_id {hex(equip_id)} was not cleared on SIGINT",
+            )
+
+        with open(pcap_path, "rb") as f:
+            self.assertEqual(len(_parse_pcap(f.read())), 10)
+        with open(dlf_path, "rb") as f:
+            self.assertEqual(len(_parse_dlf(f.read())), 10)
+
+    def test_filetype_unbuffered_only_for_regular_binary_outputs(self):
+        FileType = self.utils_mod.FileType
+
+        pcap_path = os.path.join(self.tmpdir, "raw.pcap")
+        dlf_path = os.path.join(self.tmpdir, "raw.dlf")
+        gz_path = os.path.join(self.tmpdir, "comp.pcap.gz")
+        txt_path = os.path.join(self.tmpdir, "geo.jsonl")
+
+        with FileType("ab")(pcap_path) as fh:
+            self.assertIsInstance(fh, io.FileIO)
+        with FileType("ab")(dlf_path) as fh:
+            self.assertIsInstance(fh, io.FileIO)
+        with FileType("rb")(dlf_path) as fh:
+            self.assertIsInstance(fh, io.BufferedReader)
+        with FileType("a")(txt_path) as fh:
+            self.assertIsInstance(fh, io.TextIOWrapper)
+        with FileType("ab")(gz_path) as fh:
+            self.assertIsInstance(fh, gzip.GzipFile)
+
+    def test_unbuffered_writes_persist_ten_small_dlf_and_pcap_records_immediately(self):
+        BaseInput = self.base_input_mod.BaseInput
+        pcap_path = os.path.join(self.tmpdir, "unbuf.pcap")
+        dlf_path = os.path.join(self.tmpdir, "unbuf.dlf")
+
+        inp = BaseInput()
+        pcap_file = self.utils_mod.FileType("ab")(pcap_path)
+        dlf_file = self.utils_mod.FileType("ab")(dlf_path)
+        self.assertIsInstance(pcap_file, io.FileIO)
+        self.assertIsInstance(dlf_file, io.FileIO)
+
+        # Wrap write() to count syscalls per record while still writing unbuffered.
+        class _CountingFile:
+            def __init__(self, inner):
+                self._inner = inner
+                self.appending_to_file = inner.appending_to_file
+                self.write_sizes = []
+
+            @property
+            def closed(self):
+                return self._inner.closed
+
+            def write(self, data):
+                self.write_sizes.append(len(data))
+                return self._inner.write(data)
+
+            def flush(self):
+                return self._inner.flush()
+
+            def close(self):
+                return self._inner.close()
+
+        pcap_wrapped = _CountingFile(pcap_file)
+        dlf_wrapped = _CountingFile(dlf_file)
+        pcap_mod = self.pcap_mod.PcapDumper(inp, pcap_wrapped, False, False, False)
+        dlf_mod = self.dlf_mod.DlfDumper(inp, dlf_wrapped)
+        self.addCleanup(pcap_mod.close)
+        self.addCleanup(dlf_mod.close)
+
+        # 10 small DLF records of 32 bytes each (12-byte header + 20-byte payload) = 320 bytes.
+        # Plus 10 LTE RRC PCAP packets written without calling flush() or close().
+        for i in range(10):
+            dlf_payload = bytes([i]) * 20
+            dlf_header = struct.pack("<HHQ", 32, 0xB0C0, i * 1000)
+            dlf_mod.on_log(0xB0C0, dlf_payload, dlf_header, float(1000 + i))
+
+            frame = _make_lte_rrc_diag_frame(i)
+            inner = frame[4:]
+            pcap_mod.on_log(0xB0C0, inner[12:], inner[:12], float(1000 + i))
+
+        # 100% of bytes must be on disk immediately without waiting for process exit or close().
+        with open(dlf_path, "rb") as f:
+            dlf_raw = f.read()
+        self.assertEqual(len(dlf_raw), 320)
+        self.assertEqual(len(_parse_dlf(dlf_raw)), 10)
+        self.assertEqual(dlf_wrapped.write_sizes, [32] * 10)
+
+        with open(pcap_path, "rb") as f:
+            pcap_raw = f.read()
+        pcap_records = _parse_pcap(pcap_raw)
+        self.assertEqual(len(pcap_records), 10)
+        # 1 write for 24-byte global header + 1 write per packet record.
+        self.assertEqual(len(pcap_wrapped.write_sizes), 11)
+        self.assertEqual(pcap_wrapped.write_sizes[0], 24)
+        self.assertEqual(sum(pcap_wrapped.write_sizes), len(pcap_raw))
 
 
 if __name__ == "__main__":

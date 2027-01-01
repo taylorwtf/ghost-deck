@@ -61,7 +61,10 @@ class FileType:
             return file_obj
 
         elif path[-3:] != '.gz':
-            file_obj = open(path, mode)
+            if 'b' in mode and 'r' not in mode and path != '/dev/stdout':
+                file_obj = open(path, mode, buffering=0)
+            else:
+                file_obj = open(path, mode)
 
         else:
             file_obj = gzip.open(path, {'r': 'rt', 'a': 'at'}.get(mode, mode))
