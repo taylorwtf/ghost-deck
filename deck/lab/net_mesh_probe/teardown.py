@@ -20,6 +20,7 @@ import atexit
 import dataclasses
 import json
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -66,6 +67,7 @@ class TeardownPlan:
     tc_path: str = "tc"
     disarm_sentinel: Optional[str] = None
     trigger_log_path: Optional[str] = None
+    run_token: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -79,6 +81,7 @@ class TeardownPlan:
             "tc_path": self.tc_path,
             "disarm_sentinel": self.disarm_sentinel,
             "trigger_log_path": self.trigger_log_path,
+            "run_token": self.run_token,
         }
 
     @classmethod
@@ -94,6 +97,7 @@ class TeardownPlan:
             tc_path=str(data.get("tc_path") or "tc"),
             disarm_sentinel=data.get("disarm_sentinel"),
             trigger_log_path=data.get("trigger_log_path"),
+            run_token=data.get("run_token"),
         )
 
 
@@ -167,14 +171,51 @@ def _pid_alive(pid: int) -> bool:
     return not _is_zombie(pid)
 
 
-def _terminate_pid(pid: int, *, grace_s: float = 1.0) -> Tuple[bool, Optional[str]]:
-    """Terminate an ephemeral process (SIGTERM then SIGKILL fallback)."""
+def _pid_matches_run_token(pid: int, run_token: Optional[str]) -> bool:
+    """Return True if ``/proc/<pid>/cmdline`` contains ``run_token`` (or no token is required)."""
+    if not run_token:
+        return True
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            raw = fh.read()
+    except OSError:
+        return False
+    if not raw:
+        return False
+    args = [part.decode("utf-8", errors="ignore") for part in raw.split(b"\x00") if part]
+    return run_token in args or f"--run-token={run_token}" in args
+
+
+def _signal_pid_or_pg(pid: int, sig: int) -> None:
+    """Signal the target's process group if distinct from our own; otherwise signal ``pid``."""
+    try:
+        pgid = os.getpgid(pid)
+    except ProcessLookupError:
+        raise
+    except OSError:
+        os.kill(pid, sig)
+        return
+    if pgid > 0 and pgid != os.getpgrp():
+        os.killpg(pgid, sig)
+    else:
+        os.kill(pid, sig)
+
+
+def _terminate_pid(
+    pid: int,
+    *,
+    grace_s: float = 1.0,
+    run_token: Optional[str] = None,
+) -> Tuple[bool, Optional[str]]:
+    """Terminate an ephemeral process group (SIGTERM then SIGKILL fallback) after token check."""
     if pid <= 0 or pid == os.getpid():
         return False, None
     if not _pid_alive(pid):
         return False, None
+    if not _pid_matches_run_token(pid, run_token):
+        return False, None
     try:
-        os.kill(pid, signal.SIGTERM)
+        _signal_pid_or_pg(pid, signal.SIGTERM)
     except ProcessLookupError:
         return False, None
     except OSError as exc:
@@ -186,8 +227,11 @@ def _terminate_pid(pid: int, *, grace_s: float = 1.0) -> Tuple[bool, Optional[st
             return True, None
         time.sleep(0.02)
 
+    if not _pid_matches_run_token(pid, run_token):
+        return True, None
+
     try:
-        os.kill(pid, signal.SIGKILL)
+        _signal_pid_or_pg(pid, signal.SIGKILL)
     except ProcessLookupError:
         return True, None
     except OSError as exc:
@@ -199,7 +243,8 @@ def _terminate_pid(pid: int, *, grace_s: float = 1.0) -> Tuple[bool, Optional[st
             return True, None
         time.sleep(0.02)
 
-    return (not _pid_alive(pid)), (None if not _pid_alive(pid) else f"pid {pid}: still alive after SIGKILL")
+    still_alive = _pid_alive(pid) and _pid_matches_run_token(pid, run_token)
+    return (not still_alive), (None if not still_alive else f"pid {pid}: still alive after SIGKILL")
 
 
 def execute_teardown(
@@ -216,7 +261,7 @@ def execute_teardown(
         if pid <= 0 or pid in seen_pids:
             continue
         seen_pids.add(pid)
-        terminated, err = _terminate_pid(pid)
+        terminated, err = _terminate_pid(pid, run_token=plan.run_token)
         if terminated:
             terminated_pids.append(pid)
         if err:
@@ -270,7 +315,7 @@ def verify_clean_teardown(
         if pid <= 0 or pid in seen_pids:
             continue
         seen_pids.add(pid)
-        if _pid_alive(pid):
+        if _pid_alive(pid) and _pid_matches_run_token(pid, plan.run_token):
             stale_pids.append(pid)
 
     stale_interfaces: List[str] = []
@@ -323,6 +368,7 @@ def run_deadman_watchdog_loop(
     duration_s: float,
     plan_path: str,
     poll_interval_s: float = 0.25,
+    parent_pipe_fd: Optional[int] = None,
     run_cmd: CommandRunner = _default_run,
 ) -> Dict[str, Any]:
     """Watchdog loop: triggers teardown if parent dies or deadline expires before disarm."""
@@ -331,18 +377,50 @@ def run_deadman_watchdog_loop(
 
     deadline = time.monotonic() + max(0.05, float(duration_s))
     trigger_reason: Optional[str] = None
+    use_pipe = parent_pipe_fd is not None and int(parent_pipe_fd) >= 0
 
-    while True:
-        if plan.disarm_sentinel and os.path.exists(plan.disarm_sentinel):
-            return {"triggered": False, "reason": "disarmed"}
-        if not _pid_alive(parent_pid):
-            trigger_reason = "parent_exited"
-            break
-        if time.monotonic() >= deadline:
-            trigger_reason = "deadman_timeout"
-            break
-        remaining = deadline - time.monotonic()
-        time.sleep(min(poll_interval_s, max(0.01, remaining)))
+    try:
+        while True:
+            if plan.disarm_sentinel and os.path.exists(plan.disarm_sentinel):
+                return {"triggered": False, "reason": "disarmed"}
+            if not use_pipe and not _pid_alive(parent_pid):
+                trigger_reason = "parent_exited"
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                trigger_reason = "deadman_timeout"
+                break
+            wait_s = min(poll_interval_s, max(0.01, remaining))
+            if use_pipe:
+                assert parent_pipe_fd is not None
+                pipe_fd = int(parent_pipe_fd)
+                try:
+                    readable, _, _ = select.select([pipe_fd], [], [], wait_s)
+                except (OSError, ValueError):
+                    if plan.disarm_sentinel and os.path.exists(plan.disarm_sentinel):
+                        return {"triggered": False, "reason": "disarmed"}
+                    trigger_reason = "parent_exited"
+                    break
+                if readable:
+                    if plan.disarm_sentinel and os.path.exists(plan.disarm_sentinel):
+                        return {"triggered": False, "reason": "disarmed"}
+                    try:
+                        chunk = os.read(pipe_fd, 64)
+                    except OSError:
+                        chunk = b""
+                    if chunk == b"":
+                        if plan.disarm_sentinel and os.path.exists(plan.disarm_sentinel):
+                            return {"triggered": False, "reason": "disarmed"}
+                        trigger_reason = "parent_exited"
+                        break
+            else:
+                time.sleep(wait_s)
+    finally:
+        if use_pipe and parent_pipe_fd is not None:
+            try:
+                os.close(int(parent_pipe_fd))
+            except OSError:
+                pass
 
     # Re-read plan_path to pick up any atomic sync_plan() updates made after arm().
     try:
@@ -386,6 +464,7 @@ class DeadmanWatchdog:
         self.poll_interval_s = float(poll_interval_s)
         self._proc: Optional[subprocess.Popen[str]] = None
         self._plan_path: Optional[str] = None
+        self._pipe_write_fd: Optional[int] = None
 
     @property
     def pid(self) -> Optional[int]:
@@ -439,6 +518,7 @@ class DeadmanWatchdog:
         self._plan_path = os.path.join(self.runtime_dir, f".teardown_plan_{tag}.json")
         self._write_plan_atomic()
 
+        read_fd, write_fd = os.pipe()
         script_path = os.path.abspath(__file__)
         cmd = [
             sys.executable,
@@ -446,6 +526,8 @@ class DeadmanWatchdog:
             "--watchdog",
             "--parent-pid",
             str(os.getpid()),
+            "--parent-pipe-fd",
+            str(read_fd),
             "--duration",
             str(self.duration_s),
             "--poll-interval",
@@ -453,14 +535,28 @@ class DeadmanWatchdog:
             "--plan-file",
             self._plan_path,
         ]
-        self._proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            stdin=subprocess.DEVNULL,
-            text=True,
-            start_new_session=True,
-        )
+        try:
+            self._proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL,
+                text=True,
+                start_new_session=True,
+                pass_fds=(read_fd,),
+            )
+        except BaseException:
+            for fd in (read_fd, write_fd):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            raise
+        try:
+            os.close(read_fd)
+        except OSError:
+            pass
+        self._pipe_write_fd = write_fd
         return self._proc.pid
 
     def disarm(self) -> None:
@@ -475,6 +571,13 @@ class DeadmanWatchdog:
                     fh.write("disarmed\n")
             except OSError:
                 pass
+
+        if self._pipe_write_fd is not None:
+            try:
+                os.close(self._pipe_write_fd)
+            except OSError:
+                pass
+            self._pipe_write_fd = None
 
         if self._proc is not None:
             try:
@@ -597,6 +700,7 @@ def _watchdog_cli(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="net_mesh_probe deadman teardown watchdog")
     parser.add_argument("--watchdog", action="store_true", required=True)
     parser.add_argument("--parent-pid", type=int, required=True)
+    parser.add_argument("--parent-pipe-fd", type=int, default=None)
     parser.add_argument("--duration", type=float, required=True)
     parser.add_argument("--poll-interval", type=float, default=0.25)
     parser.add_argument("--plan-file", required=True)
@@ -607,6 +711,7 @@ def _watchdog_cli(argv: Optional[Sequence[str]] = None) -> int:
         duration_s=args.duration,
         plan_path=args.plan_file,
         poll_interval_s=args.poll_interval,
+        parent_pipe_fd=args.parent_pipe_fd,
     )
     return 0
 

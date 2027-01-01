@@ -34,6 +34,7 @@ import dataclasses
 import inspect
 import json
 import os
+import secrets
 import shutil
 import sys
 import time
@@ -71,6 +72,7 @@ if __package__ in (None, ""):  # pragma: no cover - direct chroot script executi
         MIN_DURATION_S,
         MODULE_NAME,
         RotatingJsonlWriter,
+        STANDBY_BENCHMARK_TARGET_UNREACHABLE,
         STANDBY_INVALID_DURATION,
         STANDBY_INVALID_PEER_CONFIG,
         STANDBY_OPT_IN_REQUIRED,
@@ -132,6 +134,7 @@ else:
         MIN_DURATION_S,
         MODULE_NAME,
         RotatingJsonlWriter,
+        STANDBY_BENCHMARK_TARGET_UNREACHABLE,
         STANDBY_INVALID_DURATION,
         STANDBY_INVALID_PEER_CONFIG,
         STANDBY_OPT_IN_REQUIRED,
@@ -477,6 +480,7 @@ def run_probe(
             htb_target,
             allow_rndis_qdisc=config.allow_rndis_qdisc,
         )
+        run_token = f"netmesh-{os.getpid()}-{secrets.token_hex(8)}"
         teardown_plan = TeardownPlan(
             wg_interfaces=planned_ifaces,
             wg_netns=planned_netns,
@@ -485,6 +489,7 @@ def run_probe(
             ephemeral_files=planned_files,
             ip_path=ip_path or "ip",
             tc_path=tc_path or "tc",
+            run_token=run_token,
         )
         teardown_mgr = TeardownManager(
             teardown_plan,
@@ -537,19 +542,29 @@ def run_probe(
                 and wg_result.get("peer_netns")
             ):
                 peer_ip = config.wg_peer_cidr.split("/", 1)[0].strip()
-                peer_server_result = peer_server_starter(
-                    ip_path=ip_path or "ip",
-                    peer_netns=str(wg_result["peer_netns"]),
-                    bind_host=peer_ip,
-                    port=config.deck_port,
-                    runtime_dir=paths["runtime_dir"],
-                    registered_pids=teardown_plan.ephemeral_pids,
-                    registered_files=teardown_plan.ephemeral_files,
-                )
+                peer_server_kwargs: Dict[str, Any] = {
+                    "ip_path": ip_path or "ip",
+                    "peer_netns": str(wg_result["peer_netns"]),
+                    "bind_host": peer_ip,
+                    "port": config.deck_port,
+                    "runtime_dir": paths["runtime_dir"],
+                    "registered_pids": teardown_plan.ephemeral_pids,
+                    "registered_files": teardown_plan.ephemeral_files,
+                }
+                if _runner_accepts_kwarg(peer_server_starter, "run_token"):
+                    peer_server_kwargs["run_token"] = teardown_plan.run_token
+                if _runner_accepts_kwarg(peer_server_starter, "sync_plan"):
+                    peer_server_kwargs["sync_plan"] = teardown_mgr.sync_plan
+                peer_server_result = peer_server_starter(**peer_server_kwargs)
                 teardown_mgr.sync_plan()
 
-            # Stage 2B: HTB QoS verification (only when Stage 2A WireGuard succeeded).
-            if wg_verified:
+            peer_server_ok = (
+                peer_server_result is None
+                or (isinstance(peer_server_result, dict) and bool(peer_server_result.get("ok")))
+            )
+
+            # Stage 2B: HTB QoS verification (only when Stage 2A WireGuard and peer server succeeded).
+            if wg_verified and peer_server_ok:
                 if htb_allowed:
                     teardown_plan.htb_interface = htb_target
                     teardown_mgr.sync_plan()
@@ -590,6 +605,29 @@ def run_probe(
                     if root_kind != teardown_plan.htb_restore_kind:
                         teardown_plan.htb_restore_kind = root_kind
                         teardown_mgr.sync_plan()
+            elif wg_verified and not peer_server_ok:
+                peer_err = (
+                    str(peer_server_result.get("error") or "peer server failed to start")
+                    if isinstance(peer_server_result, dict)
+                    else "peer server failed to start"
+                )
+                htb_result = {
+                    "status": "STANDBY",
+                    "reason": STANDBY_BENCHMARK_TARGET_UNREACHABLE,
+                    "skipped": True,
+                    "detail": (
+                        "Stage 2B HTB skipped because loopback peer HTTP server failed to start "
+                        f"({peer_err})"
+                    ),
+                    "interface": htb_target,
+                    "qdisc_attached": False,
+                    "pre_qdisc": None,
+                    "route_validation": None,
+                    "unshaped": None,
+                    "shaped": None,
+                    "tc_class_stats": [],
+                    "class_counter_verification": None,
+                }
             else:
                 wg_reason = (
                     str(wg_result.get("reason") or "STANDBY")

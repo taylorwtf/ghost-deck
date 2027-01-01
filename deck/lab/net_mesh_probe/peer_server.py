@@ -18,9 +18,11 @@ Stdlib-only, offline-first, zero external network calls.
 from __future__ import annotations
 
 import argparse
+import errno
 import http.server
 import json
 import os
+import secrets
 import signal
 import socket
 import subprocess
@@ -28,7 +30,7 @@ import sys
 import threading
 import time
 import urllib.parse
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 if __package__ in (None, ""):  # pragma: no cover - direct netns script execution
     _pkg_dir = os.path.dirname(os.path.abspath(__file__))
@@ -72,6 +74,23 @@ class PeerHTTPServer(http.server.ThreadingHTTPServer):
         self.bulk_bytes = max(1, int(bulk_bytes))
         self.last_route_tos: Dict[str, int] = {}
         super().__init__(server_address, handler_cls)
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(
+            exc,
+            (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError),
+        ):
+            return
+        if isinstance(exc, OSError) and exc.errno in (
+            errno.EPIPE,
+            errno.ECONNRESET,
+            errno.ECONNABORTED,
+            errno.ENOTCONN,
+            errno.ESHUTDOWN,
+        ):
+            return
+        super().handle_error(request, client_address)
 
 
 class PeerHTTPHandler(http.server.BaseHTTPRequestHandler):
@@ -167,6 +186,7 @@ def build_peer_server_command(
     port: int,
     ready_file: Optional[str] = None,
     bulk_bytes: int = DEFAULT_BULK_BYTES,
+    run_token: Optional[str] = None,
     python_exe: str = sys.executable,
     script_path: Optional[str] = None,
 ) -> List[str]:
@@ -188,7 +208,23 @@ def build_peer_server_command(
     ]
     if ready_file:
         cmd.extend(["--ready-file", ready_file])
+    if run_token:
+        cmd.extend(["--run-token", str(run_token)])
     return cmd
+
+
+def _redirect_stderr_to_devnull() -> None:
+    """Redirect fd 2 (stderr) to ``os.devnull`` so closing the startup pipe never raises EPIPE."""
+    try:
+        sys.stderr.flush()
+    except Exception:
+        pass
+    devnull_fd = os.open(os.devnull, os.O_WRONLY)
+    try:
+        os.dup2(devnull_fd, 2)
+    finally:
+        if devnull_fd != 2:
+            os.close(devnull_fd)
 
 
 def _write_ready_file_atomic(path: str, payload: Dict[str, Any]) -> None:
@@ -214,6 +250,8 @@ def start_peer_http_server(
     startup_timeout_s: float = 5.0,
     registered_pids: Optional[List[int]] = None,
     registered_files: Optional[List[str]] = None,
+    run_token: Optional[str] = None,
+    sync_plan: Optional[Callable[[], Any]] = None,
     python_exe: str = sys.executable,
 ) -> Dict[str, Any]:
     """Spawn the TOS-marked peer HTTP server inside ``peer_netns`` and wait for readiness."""
@@ -223,6 +261,12 @@ def start_peer_http_server(
     if registered_files is not None and ready_file not in registered_files:
         registered_files.append(ready_file)
 
+    effective_run_token = (
+        str(run_token).strip()
+        if run_token is not None and str(run_token).strip()
+        else f"netmesh-{os.getpid()}-{secrets.token_hex(8)}"
+    )
+
     cmd = build_peer_server_command(
         ip_path=ip_path,
         peer_netns=peer_netns,
@@ -230,8 +274,16 @@ def start_peer_http_server(
         port=port,
         ready_file=ready_file,
         bulk_bytes=bulk_bytes,
+        run_token=effective_run_token,
         python_exe=python_exe,
     )
+
+    def _sync() -> None:
+        if sync_plan is not None:
+            try:
+                sync_plan()
+            except Exception:
+                pass
 
     try:
         proc = subprocess.Popen(
@@ -250,6 +302,7 @@ def start_peer_http_server(
             "port": int(port),
             "peer_netns": peer_netns,
             "ready_file": ready_file,
+            "run_token": effective_run_token,
             "cmd": cmd,
             "error": str(exc),
         }
@@ -258,7 +311,13 @@ def start_peer_http_server(
         if pid > 0 and registered_pids is not None and pid not in registered_pids:
             registered_pids.append(pid)
 
+    def _untrack_pid(pid: int) -> None:
+        if registered_pids is not None:
+            while pid in registered_pids:
+                registered_pids.remove(pid)
+
     _track_pid(proc.pid)
+    _sync()
 
     deadline = time.monotonic() + max(0.2, float(startup_timeout_s))
     while time.monotonic() < deadline:
@@ -271,6 +330,7 @@ def start_peer_http_server(
                 continue
             ready_pid = int(ready_data.get("pid") or proc.pid)
             _track_pid(ready_pid)
+            _sync()
             if proc.stderr is not None:
                 try:
                     proc.stderr.close()
@@ -284,6 +344,7 @@ def start_peer_http_server(
                 "port": int(ready_data.get("port") or port),
                 "peer_netns": peer_netns,
                 "ready_file": ready_file,
+                "run_token": effective_run_token,
                 "cmd": cmd,
                 "error": None,
             }
@@ -297,6 +358,8 @@ def start_peer_http_server(
                     proc.stderr.close()
                 except OSError:
                     pass
+            _untrack_pid(proc.pid)
+            _sync()
             return {
                 "ok": False,
                 "pid": None,
@@ -304,26 +367,62 @@ def start_peer_http_server(
                 "port": int(port),
                 "peer_netns": peer_netns,
                 "ready_file": ready_file,
+                "run_token": effective_run_token,
                 "cmd": cmd,
                 "error": stderr_text or f"peer server exited early (rc={rc})",
             }
         time.sleep(0.02)
 
-    # Timed out waiting for readiness — terminate spawned process cleanly.
+    # Timed out waiting for readiness — terminate session process group cleanly.
     try:
-        proc.terminate()
-        proc.wait(timeout=1.0)
-    except (OSError, subprocess.TimeoutExpired):
+        pgid = os.getpgid(proc.pid)
+    except OSError:
+        pgid = proc.pid
+
+    try:
+        if pgid > 0 and pgid != os.getpgrp():
+            os.killpg(pgid, signal.SIGTERM)
+        else:
+            proc.terminate()
+    except ProcessLookupError:
+        pass
+    except OSError:
         try:
-            proc.kill()
-            proc.wait(timeout=1.0)
-        except (OSError, subprocess.TimeoutExpired):
+            proc.terminate()
+        except OSError:
             pass
+
+    reaped = False
+    try:
+        proc.wait(timeout=1.0)
+        reaped = True
+    except subprocess.TimeoutExpired:
+        try:
+            if pgid > 0 and pgid != os.getpgrp():
+                os.killpg(pgid, signal.SIGKILL)
+            else:
+                proc.kill()
+        except ProcessLookupError:
+            pass
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=1.0)
+            reaped = True
+        except subprocess.TimeoutExpired:
+            pass
+
     if proc.stderr is not None:
         try:
             proc.stderr.close()
         except OSError:
             pass
+    if reaped or proc.poll() is not None:
+        _untrack_pid(proc.pid)
+        _sync()
     return {
         "ok": False,
         "pid": None,
@@ -331,6 +430,7 @@ def start_peer_http_server(
         "port": int(port),
         "peer_netns": peer_netns,
         "ready_file": ready_file,
+        "run_token": effective_run_token,
         "cmd": cmd,
         "error": f"peer server did not become ready within {startup_timeout_s}s",
     }
@@ -353,6 +453,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=None,
         help="Optional JSON file path written atomically once the server socket is listening.",
     )
+    parser.add_argument(
+        "--run-token",
+        default=None,
+        help="Optional per-run token embedded in argv for process identity verification during teardown.",
+    )
     args = parser.parse_args(argv)
 
     server = create_peer_http_server(args.bind, args.port, bulk_bytes=args.bulk_bytes)
@@ -372,14 +477,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             pass
 
     if args.ready_file:
-        _write_ready_file_atomic(
-            args.ready_file,
-            {
-                "pid": os.getpid(),
-                "host": str(bound_host),
-                "port": int(bound_port),
-            },
-        )
+        _redirect_stderr_to_devnull()
+        ready_payload: Dict[str, Any] = {
+            "pid": os.getpid(),
+            "host": str(bound_host),
+            "port": int(bound_port),
+        }
+        if args.run_token:
+            ready_payload["run_token"] = str(args.run_token)
+        _write_ready_file_atomic(args.ready_file, ready_payload)
 
     try:
         server.serve_forever(poll_interval=0.2)
