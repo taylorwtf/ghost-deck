@@ -147,6 +147,7 @@ DEFAULT_LTE_STATE_FILE = str(lab_runtime_path("lte_phy_tap", "lte_phy_tap_state.
 
 DEFAULT_POLL_HZ = 2.0
 DEFAULT_STATE_HEARTBEAT_S = 3.0
+DEFAULT_SAMPLE_LOG_INTERVAL_S = 0.0
 DEFAULT_WINDOW_S = 30.0
 DEFAULT_RECENT_OBSERVATIONS_MIN_INTERVAL_S = 1.0
 DEFAULT_RECENT_OBSERVATIONS_MAX_LEN = 30
@@ -2970,6 +2971,7 @@ class WifiMotionLabDaemon:
         events_writer: Optional[RotatingJsonlWriter] = None,
         poll_hz: float = DEFAULT_POLL_HZ,
         log_samples: bool = True,
+        sample_log_interval_s: float = DEFAULT_SAMPLE_LOG_INTERVAL_S,
         state_heartbeat_s: float = DEFAULT_STATE_HEARTBEAT_S,
         recent_obs_min_interval_s: float = DEFAULT_RECENT_OBSERVATIONS_MIN_INTERVAL_S,
         recent_obs_max_len: int = DEFAULT_RECENT_OBSERVATIONS_MAX_LEN,
@@ -2983,6 +2985,9 @@ class WifiMotionLabDaemon:
         ble_variance_threshold: float = DEFAULT_BLE_VARIANCE_THRESHOLD,
     ) -> None:
         validated_poll_hz = require_positive_float(poll_hz, "poll_hz")
+        validated_sample_log_interval_s = require_non_negative_float(
+            sample_log_interval_s, "sample_log_interval_s"
+        )
         validated_state_heartbeat_s = require_non_negative_float(
             state_heartbeat_s, "state_heartbeat_s"
         )
@@ -3008,6 +3013,7 @@ class WifiMotionLabDaemon:
         self.poll_hz = validated_poll_hz
         self.interval_s = 1.0 / self.poll_hz
         self.log_samples = log_samples
+        self.sample_log_interval_s = validated_sample_log_interval_s
         self.state_heartbeat_s = validated_state_heartbeat_s
         self.recent_obs_min_interval_s = validated_recent_obs_min_interval_s
         self.recent_obs_max_len = validated_recent_obs_max_len
@@ -3037,6 +3043,7 @@ class WifiMotionLabDaemon:
         self.samples_live = 0
         self.samples_dropped = 0
         self._started_mono = self._monotonic()
+        self._last_event_log_mono: Optional[float] = None
         self._last_state_write_mono: Optional[float] = None
         self._last_state_doc: Optional[Dict[str, Any]] = None
         self._state_dirty: bool = False
@@ -3255,7 +3262,12 @@ class WifiMotionLabDaemon:
                 }
             )
             self._record_event_log_result(append_res)
-        elif self.log_samples:
+            self._last_event_log_mono = mono_now
+        elif self.log_samples and (
+            self.sample_log_interval_s <= 0.0
+            or self._last_event_log_mono is None
+            or (mono_now - self._last_event_log_mono) >= self.sample_log_interval_s
+        ):
             append_res = self.events_writer.try_append(
                 {
                     "event": "sample",
@@ -3277,6 +3289,7 @@ class WifiMotionLabDaemon:
                 }
             )
             self._record_event_log_result(append_res)
+            self._last_event_log_mono = mono_now
 
         event_log_changed = (
             self._event_log_status != prev_event_log_status
@@ -3441,6 +3454,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_BACKUP_COUNT,
         help="Number of rotated JSONL archive files",
     )
+    p.add_argument(
+        "--sample-log-interval-s",
+        type=argparse_non_negative_float,
+        default=DEFAULT_SAMPLE_LOG_INTERVAL_S,
+        help="Minimum interval in seconds between non-transition sample JSONL appends (default: 0.0; transitions log immediately)",
+    )
     p.add_argument("--transitions-only", action="store_true", help="Log only state transitions (skip per-sample JSONL records)")
     p.add_argument(
         "--log-samples",
@@ -3581,6 +3600,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         events_writer=writer,
         poll_hz=args.poll_hz,
         log_samples=not args.transitions_only,
+        sample_log_interval_s=args.sample_log_interval_s,
         state_heartbeat_s=args.state_heartbeat_s,
         lte_state_file=lte_state_file,
         ble_state_file=args.ble_state_file,

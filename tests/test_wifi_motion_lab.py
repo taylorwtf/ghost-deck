@@ -2247,14 +2247,22 @@ class TestSocketFallbackRotationAndCli(unittest.TestCase):
         parser = wml.build_arg_parser()
         default_args = parser.parse_args([])
         self.assertEqual(default_args.state_heartbeat_s, 3.0)
+        self.assertEqual(default_args.sample_log_interval_s, 0.0)
         self.assertFalse(default_args.transitions_only)
 
         hb_args = parser.parse_args(["--state-heartbeat-s", "1.5", "--transitions-only"])
         self.assertEqual(hb_args.state_heartbeat_s, 1.5)
         self.assertTrue(hb_args.transitions_only)
 
+        interval_args = parser.parse_args(["--sample-log-interval-s", "5.0"])
+        self.assertEqual(interval_args.sample_log_interval_s, 5.0)
+        self.assertFalse(interval_args.transitions_only)
+
         override_args = parser.parse_args(["--transitions-only", "--log-samples"])
         self.assertFalse(override_args.transitions_only)
+
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["--sample-log-interval-s", "-1.0"])
 
         with self.assertRaises(ValueError):
             wml.WifiMotionLabDaemon(
@@ -2262,6 +2270,131 @@ class TestSocketFallbackRotationAndCli(unittest.TestCase):
                 detector=wml.MotionDetector(),
                 state_heartbeat_s=-1.0,
             )
+
+        with self.assertRaises(ValueError):
+            wml.WifiMotionLabDaemon(
+                sampler=wml.RssiSampler(wpa_client=wml.WpaSignalClient(sock_path="/nonexistent")),
+                detector=wml.MotionDetector(),
+                sample_log_interval_s=-0.5,
+            )
+
+    def test_sample_log_interval_rate_limits_samples_and_preserves_transitions(self):
+        td = tempfile.mkdtemp(prefix="mlab_sli_")
+        self.addCleanup(shutil.rmtree, td, True)
+
+        # 1. sample_log_interval_s=5.0 throttles non-transition samples to every 5.0s
+        #    while logging state_transition events immediately and resetting the timer.
+        state_file = os.path.join(td, "state.json")
+        events_file = os.path.join(td, "events.jsonl")
+        clock = {"mono": 100.0, "wall": 1_750_000_000.0}
+        rssi_box = {"rssi": -55.0}
+
+        class _StaticSampler:
+            def sample(self):
+                return {
+                    "rssi_dbm": rssi_box["rssi"],
+                    "bssid": "aa:bb:cc:dd:ee:01",
+                    "frequency_mhz": 5180,
+                    "source": "wpa_signal_poll",
+                }, None
+
+            def close(self):
+                pass
+
+        daemon = wml.WifiMotionLabDaemon(
+            sampler=_StaticSampler(),
+            detector=wml.MotionDetector(wml.DetectorConfig(warmup_samples=3)),
+            state_path=state_file,
+            events_writer=wml.RotatingJsonlWriter(events_file, max_total_bytes=65536),
+            poll_hz=2.0,
+            log_samples=True,
+            sample_log_interval_s=5.0,
+            state_heartbeat_s=3.0,
+            monotonic_fn=lambda: clock["mono"],
+            wall_time_fn=lambda: clock["wall"],
+            sleep_fn=lambda _s: None,
+        )
+
+        # Drive 25s (51 steps at 2 Hz):
+        # - step 0 (100.0): STANDBY transition
+        # - step 2 (101.0): STILL transition -> resets interval timer
+        # - steady STILL samples expected at 106.0, 111.0
+        # - inject motion spike at step 26 (113.0) -> immediate MOTION transition
+        #   (only 2.0s after 111.0) -> resets interval timer
+        # - return to steady RSSI -> next sample at least 5.0s after last transition
+        for step_i in range(51):
+            clock["mono"] = 100.0 + step_i * 0.5
+            clock["wall"] = 1_750_000_000.0 + step_i * 0.5
+            if step_i == 26:
+                rssi_box["rssi"] = -40.0
+            else:
+                rssi_box["rssi"] = -55.0
+            daemon.step()
+
+        events = wml.read_motion_events(events_file, limit=200)
+        transitions = [ev for ev in events if ev.get("event") == "state_transition"]
+        samples = [ev for ev in events if ev.get("event") == "sample"]
+
+        # Immediate transitions: STANDBY, STILL, MOTION, STILL
+        self.assertGreaterEqual(len(transitions), 3)
+        motion_transitions = [ev for ev in transitions if ev.get("state") == "MOTION"]
+        self.assertEqual(len(motion_transitions), 1)
+        self.assertAlmostEqual(motion_transitions[0]["ts_epoch"], 1_750_000_013.0, places=3)
+
+        # Samples are rate-limited to >= 5.0s after the preceding logged event
+        self.assertGreaterEqual(len(samples), 2)
+        self.assertLessEqual(len(samples), 6)
+        for idx, ev in enumerate(events):
+            if idx == 0:
+                continue
+            if ev.get("event") == "sample":
+                delta = ev["ts_epoch"] - events[idx - 1]["ts_epoch"]
+                self.assertGreaterEqual(delta, 5.0 - 1e-6)
+
+        # 2. sample_log_interval_s=0.0 with log_samples=True logs every sample at full rate
+        events_full = os.path.join(td, "events_full.jsonl")
+        clock2 = {"mono": 200.0, "wall": 1_750_001_000.0}
+        rssi_box["rssi"] = -55.0
+        daemon_full = wml.WifiMotionLabDaemon(
+            sampler=_StaticSampler(),
+            detector=wml.MotionDetector(wml.DetectorConfig(warmup_samples=3)),
+            state_path=os.path.join(td, "state_full.json"),
+            events_writer=wml.RotatingJsonlWriter(events_full, max_total_bytes=65536),
+            poll_hz=2.0,
+            log_samples=True,
+            sample_log_interval_s=0.0,
+            monotonic_fn=lambda: clock2["mono"],
+            wall_time_fn=lambda: clock2["wall"],
+            sleep_fn=lambda _s: None,
+        )
+        for step_i in range(10):
+            clock2["mono"] = 200.0 + step_i * 0.5
+            clock2["wall"] = 1_750_001_000.0 + step_i * 0.5
+            daemon_full.step()
+        full_events = wml.read_motion_events(events_full, limit=50)
+        self.assertEqual(len(full_events), 10)
+
+        # 3. log_samples=False (--transitions-only) disables sample logging even with sample_log_interval_s=5.0
+        events_trans = os.path.join(td, "events_trans.jsonl")
+        clock3 = {"mono": 300.0, "wall": 1_750_002_000.0}
+        daemon_trans = wml.WifiMotionLabDaemon(
+            sampler=_StaticSampler(),
+            detector=wml.MotionDetector(wml.DetectorConfig(warmup_samples=3)),
+            state_path=os.path.join(td, "state_trans.json"),
+            events_writer=wml.RotatingJsonlWriter(events_trans, max_total_bytes=65536),
+            poll_hz=2.0,
+            log_samples=False,
+            sample_log_interval_s=5.0,
+            monotonic_fn=lambda: clock3["mono"],
+            wall_time_fn=lambda: clock3["wall"],
+            sleep_fn=lambda _s: None,
+        )
+        for step_i in range(40):
+            clock3["mono"] = 300.0 + step_i * 0.5
+            clock3["wall"] = 1_750_002_000.0 + step_i * 0.5
+            daemon_trans.step()
+        trans_events = wml.read_motion_events(events_trans, limit=50)
+        self.assertTrue(all(ev.get("event") == "state_transition" for ev in trans_events))
 
     def test_recent_observations_ring_buffer_bounded_rate_limited_and_zero_mock(self):
         from unittest import mock

@@ -2439,6 +2439,101 @@ class TestOptionalAdaptersAndZeroMockIsolation(unittest.TestCase):
         self.assertGreaterEqual(cli_snap["correlation_matrix"]["pairs"][0]["overlap"], 3)
         self.assertGreater(cli_snap["correlation_matrix"]["pairs"][0]["corr"], 0.9)
 
+    def test_rate_limited_sample_log_interval_populates_jsonl_for_calibration_and_correlation(self) -> None:
+        motion_state = os.path.join(self.tmpdir, "motion_state_sli.json")
+        motion_events = os.path.join(self.tmpdir, "motion_events_sli.jsonl")
+        baseline_file = os.path.join(self.tmpdir, "baseline_sli.json")
+        room_state = os.path.join(self.tmpdir, "room_state_sli.json")
+        room_events = os.path.join(self.tmpdir, "room_events_sli.jsonl")
+
+        base_wall = 1_750_010_000.0
+        clock = {"mono": 100.0, "wall": base_wall}
+
+        class _SteadyTwoBssidSampler:
+            def __init__(self) -> None:
+                self._n = 0
+
+            def sample(self):
+                self._n += 1
+                delta = 0.25 if (self._n % 2 == 0) else -0.25
+                return {
+                    "sensing_mode": "unassociated_scan",
+                    "source": "wpa_scan_results",
+                    "scan_fresh": True,
+                    "ambient_bssids": [
+                        {"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -52.0 + delta},
+                        {"bssid": "aa:00:00:00:00:02", "freq_mhz": 5200, "rssi_dbm": -61.0 + delta},
+                    ],
+                }, None
+
+            def close(self) -> None:
+                pass
+
+        motion_daemon = wml.WifiMotionLabDaemon(
+            sampler=_SteadyTwoBssidSampler(),  # type: ignore[arg-type]
+            detector=wml.MotionDetector(wml.DetectorConfig(window_s=30.0, ambient_warmup_samples=3)),
+            state_path=motion_state,
+            events_writer=runtime.RotatingJsonlWriter(motion_events, max_total_bytes=wml.DEFAULT_MAX_EVENTS_BYTES),
+            poll_hz=2.0,
+            log_samples=True,
+            sample_log_interval_s=5.0,
+            state_heartbeat_s=3.0,
+            monotonic_fn=lambda: clock["mono"],
+            wall_time_fn=lambda: clock["wall"],
+            sleep_fn=lambda _s: None,
+        )
+
+        # Drive steady 2-BSSID room at 2 Hz for 90s with sample_log_interval_s=5.0
+        for step_i in range(181):
+            clock["mono"] = 100.0 + step_i * 0.5
+            clock["wall"] = base_wall + step_i * 0.5
+            motion_daemon.step()
+
+        events = wml.read_motion_events(motion_events, limit=500)
+        sample_events = [ev for ev in events if ev.get("event") == "sample"]
+        self.assertGreaterEqual(len(sample_events), 15)
+        self.assertLessEqual(len(sample_events), 18)
+        for prev_ev, cur_ev in zip(sample_events, sample_events[1:]):
+            self.assertAlmostEqual(cur_ev["ts_epoch"] - prev_ev["ts_epoch"], 5.0, places=3)
+
+        # Reading wifi_motion_events.jsonl alone yields 6 observations in trailing 30.0s window
+        jsonl_obs, jsonl_reason = rrm.read_wifi_motion_observations(
+            events_path=motion_events,
+            state_path=None,
+            window_s=30.0,
+            now=clock["wall"],
+        )
+        self.assertEqual(jsonl_reason, "OK")
+        self.assertEqual(len(jsonl_obs), 6)
+
+        # Unmodified RfRoomMapDaemon.run_calibration succeeds using wifi_motion_events.jsonl alone
+        room_daemon = rrm.RfRoomMapDaemon(
+            motion_events_path=motion_events,
+            motion_state_path=os.path.join(self.tmpdir, "no_motion_state.json"),
+            phy_db_path=os.path.join(self.tmpdir, "no_phy.db"),
+            phy_jsonl_path=os.path.join(self.tmpdir, "no_phy.jsonl"),
+            lte_dir=os.path.join(self.tmpdir, "no_lte"),
+            lte_state_path=os.path.join(self.tmpdir, "no_lte.json"),
+            rtl_dir=os.path.join(self.tmpdir, "no_rtl"),
+            sensor_state_path=os.path.join(self.tmpdir, "no_sensor.json"),
+            sensor_jsonl_path=os.path.join(self.tmpdir, "no_sensor.jsonl"),
+            baseline_path=baseline_file,
+            state_path=room_state,
+            events_writer=runtime.RotatingJsonlWriter(room_events, max_total_bytes=65536),
+            wall_time_fn=lambda: clock["wall"],
+            sleep_fn=lambda _s: None,
+        )
+        cal = room_daemon.run_calibration(calibration_window_s=30.0, min_samples=3)
+        self.assertEqual(cal["status"], "CALIBRATED")
+        self.assertEqual(cal["reason"], "OK")
+        self.assertEqual(cal["bssid_count"], 2)
+
+        corr = rrm.compute_link_correlation_matrix(jsonl_obs, baseline=cal)
+        self.assertEqual(len(corr["pairs"]), 1)
+        pair = corr["pairs"][0]
+        self.assertGreaterEqual(pair["overlap"], 3)
+        self.assertEqual(pair["overlap"], 6)
+
     def test_read_wifi_motion_observations_backward_compat_dedup_and_stale(self) -> None:
         now = 1_750_003_000.0
         legacy_state = os.path.join(self.tmpdir, "legacy_state.json")
