@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime
 from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -423,7 +424,8 @@ class TestRfWatchdog(unittest.TestCase):
             },
         }
 
-        with mock.patch("rf_watchdog.time.time", return_value=t0):
+        with mock.patch("rf_watchdog.time.time", return_value=t0), \
+             mock.patch("rf_watchdog.time.monotonic", return_value=1000.0):
             base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
 
         self.assertTrue(wrote)
@@ -454,7 +456,8 @@ class TestRfWatchdog(unittest.TestCase):
         ])
         base["watch_state"][watched_key] = {"last": (t1 - 5) - 2760}  # 46m offline
 
-        with mock.patch("rf_watchdog.time.time", return_value=t1):
+        with mock.patch("rf_watchdog.time.time", return_value=t1), \
+             mock.patch("rf_watchdog.time.monotonic", return_value=1060.0):
             base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
 
         self.assertTrue(wrote)
@@ -470,7 +473,8 @@ class TestRfWatchdog(unittest.TestCase):
         ])
         base["watch_state"][watched_key] = {"last": (t2 - 5) - 2820}  # 47m offline
 
-        with mock.patch("rf_watchdog.time.time", return_value=t2):
+        with mock.patch("rf_watchdog.time.time", return_value=t2), \
+             mock.patch("rf_watchdog.time.monotonic", return_value=1901.0):
             base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
 
         self.assertTrue(wrote)
@@ -1120,6 +1124,8 @@ class TestRfWatchdog(unittest.TestCase):
     def test_wd_reset_clears_alert_cooldowns_and_reemits_evil_twin(self):
         t1 = 1_700_000_000.0
         t2 = t1 + 30.0  # Well within the 900s fresh() cooldown window
+        m1 = 1000.0
+        m2 = m1 + 30.0
         self._insert_wifi([
             ("aa:00:00:00:00:01", "CorpWiFi", 1, 2412, -45, "WPA2", "V", t1, t1),
             ("aa:00:00:00:00:02", "CorpWiFi", 6, 2437, -48, "WPA2", "V", t1, t1),
@@ -1127,7 +1133,8 @@ class TestRfWatchdog(unittest.TestCase):
 
         expected_key = "EVIL_TWIN:CorpWiFi:aa:00:00:00:00:01:aa:00:00:00:00:02"
         base = {"bssids": {}, "ssid_bss": {}}
-        with mock.patch("rf_watchdog.time.time", return_value=t1):
+        with mock.patch("rf_watchdog.time.time", return_value=t1), \
+             mock.patch("rf_watchdog.time.monotonic", return_value=m1):
             base, alerts, _ = rf_watchdog.run_cycle(base, [], dirty=False)
 
         evil_c1 = [a for a in alerts if a.get("rule") == "EVIL_TWIN"]
@@ -1136,15 +1143,16 @@ class TestRfWatchdog(unittest.TestCase):
         self.assertEqual(len(self._fetch_events("EVIL_TWIN")), 1)
         self.assertEqual(len(rf_watchdog.ALERT_T), 1)
         evil_cooldown_key, first_cooldown_ts = next(iter(rf_watchdog.ALERT_T.items()))
-        self.assertEqual(first_cooldown_ts, t1)
+        self.assertEqual(first_cooldown_ts, m1)
 
         # Add an unrelated prior cooldown entry to verify WD_RESET clears stale entries too.
-        rf_watchdog.ALERT_T["CELL_RECONFIG|stale"] = t1
+        rf_watchdog.ALERT_T["CELL_RECONFIG|stale"] = m1
 
         with open(self.wd_reset_path, "w", encoding="utf-8") as f:
             f.write(str(t2))
 
-        with mock.patch("rf_watchdog.time.time", return_value=t2):
+        with mock.patch("rf_watchdog.time.time", return_value=t2), \
+             mock.patch("rf_watchdog.time.monotonic", return_value=m2):
             base, alerts_reset, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
 
         self.assertTrue(wrote)
@@ -1154,7 +1162,151 @@ class TestRfWatchdog(unittest.TestCase):
         self.assertEqual(len(evil_c2), 1)
         self.assertEqual(evil_c2[0]["key"], expected_key)
         self.assertEqual(len(self._fetch_events("EVIL_TWIN")), 2)
-        self.assertEqual(rf_watchdog.ALERT_T, {evil_cooldown_key: t2})
+        self.assertEqual(rf_watchdog.ALERT_T, {evil_cooldown_key: m2})
+
+    def test_fresh_monotonic_survives_backward_wall_clock_step_and_low_uptime(self):
+        # Freshly booted device with monotonic uptime < 900s must still allow initial alert.
+        with mock.patch("rf_watchdog.time.monotonic", return_value=10.0), \
+             mock.patch("rf_watchdog.time.time", return_value=1_700_000_000.0):
+            self.assertTrue(rf_watchdog.fresh("EVIL_TWIN", "boot-key"))
+        # Zero monotonic clock edge case.
+        rf_watchdog.ALERT_T.clear()
+        with mock.patch("rf_watchdog.time.monotonic", return_value=0.0):
+            self.assertTrue(rf_watchdog.fresh("EVIL_TWIN", "zero-key"))
+        with mock.patch("rf_watchdog.time.monotonic", return_value=10.0):
+            self.assertFalse(rf_watchdog.fresh("EVIL_TWIN", "zero-key"))
+
+        # Simulate a -3600s SNTP backward wall-clock step while monotonic time advances past 900s.
+        rf_watchdog.ALERT_T.clear()
+        wall_t0 = 1_700_000_000.0
+        mono_t0 = 5000.0
+        with mock.patch("rf_watchdog.time.time", return_value=wall_t0), \
+             mock.patch("rf_watchdog.time.monotonic", return_value=mono_t0):
+            self.assertTrue(rf_watchdog.fresh("EVIL_TWIN", "sntp-step-key"))
+
+        # Still inside 900s monotonic cooldown even if wall clock jumped backward by 3600s.
+        with mock.patch("rf_watchdog.time.time", return_value=wall_t0 - 3600.0), \
+             mock.patch("rf_watchdog.time.monotonic", return_value=mono_t0 + 899.0):
+            self.assertFalse(rf_watchdog.fresh("EVIL_TWIN", "sntp-step-key"))
+
+        # Once monotonic cooldown (900s) elapses, alert fires even though wall clock is still -3600s behind.
+        with mock.patch("rf_watchdog.time.time", return_value=wall_t0 - 2700.0), \
+             mock.patch("rf_watchdog.time.monotonic", return_value=mono_t0 + 900.0):
+            self.assertTrue(rf_watchdog.fresh("EVIL_TWIN", "sntp-step-key"))
+
+    def test_fresh_evicts_100_expired_keys_from_alert_t(self):
+        m0 = 10_000.0
+        with mock.patch("rf_watchdog.time.monotonic", return_value=m0):
+            for i in range(100):
+                self.assertTrue(rf_watchdog.fresh("EVIL_TWIN", f"expired-key-{i}"))
+        self.assertEqual(len(rf_watchdog.ALERT_T), 100)
+
+        # Advance monotonic clock past the 900s cooldown and call fresh() once.
+        m1 = m0 + 901.0
+        with mock.patch("rf_watchdog.time.monotonic", return_value=m1):
+            self.assertTrue(rf_watchdog.fresh("EVIL_TWIN", "new-key"))
+        # All 100 expired keys must have been evicted, leaving only the newly inserted key.
+        self.assertEqual(len(rf_watchdog.ALERT_T), 1)
+        self.assertEqual(next(iter(rf_watchdog.ALERT_T.values())), m1)
+
+        # Also verify expired keys are evicted even when fresh() returns False for an active key.
+        with mock.patch("rf_watchdog.time.monotonic", return_value=m1 + 500.0):
+            self.assertTrue(rf_watchdog.fresh("EVIL_TWIN", "active-key"))
+        self.assertEqual(len(rf_watchdog.ALERT_T), 2)
+        with mock.patch("rf_watchdog.time.monotonic", return_value=m1 + 901.0):
+            # "new-key" is now expired (901s old), while "active-key" is 401s old (still suppressed).
+            self.assertFalse(rf_watchdog.fresh("EVIL_TWIN", "active-key"))
+        self.assertEqual(len(rf_watchdog.ALERT_T), 1)
+
+    def test_wd_reset_clears_alert_t_and_allows_immediate_evil_twin_and_cell_reconfig(self):
+        t0 = 1_700_000_000.0
+        m0 = 2000.0
+        self._insert_wifi([
+            ("aa:00:00:00:00:01", "CorpWiFi", 1, 2412, -45, "WPA2", "V", t0, t0),
+            ("aa:00:00:00:00:02", "CorpWiFi", 6, 2437, -48, "WPA2", "V", t0, t0),
+        ])
+        fp1 = {"dl_bw": 50, "phich": 1, "part_earfcn": 1950}
+        fp2 = {"dl_bw": 100, "phich": 2, "part_earfcn": 1950}
+        with open(self.mib_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"last": fp2}, f)
+
+        base = {"bssids": {}, "ssid_bss": {}, "mib": dict(fp1)}
+        with mock.patch("rf_watchdog.time.time", return_value=t0), \
+             mock.patch("rf_watchdog.time.monotonic", return_value=m0):
+            base, alerts, _ = rf_watchdog.run_cycle(base, [], dirty=False)
+
+        self.assertEqual(len([a for a in alerts if a.get("rule") == "EVIL_TWIN"]), 1)
+        self.assertEqual(len([a for a in alerts if a.get("rule") == "CELL_RECONFIG"]), 1)
+        self.assertEqual(len(rf_watchdog.ALERT_T), 2)
+
+        # Trigger WD_RESET 10s later (well inside 900s cooldown) with MIB restored to fp1.
+        with open(self.mib_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"last": fp1}, f)
+        with open(self.wd_reset_path, "w", encoding="utf-8") as f:
+            f.write("reset")
+
+        with mock.patch("rf_watchdog.time.time", return_value=t0 + 10.0), \
+             mock.patch("rf_watchdog.time.monotonic", return_value=m0 + 10.0):
+            base, alerts_after_reset, _ = rf_watchdog.run_cycle(base, alerts, dirty=False)
+
+        # EVIL_TWIN fires immediately on the reset cycle, and stale CELL_RECONFIG cooldown was cleared.
+        self.assertEqual(len([a for a in alerts_after_reset if a.get("rule") == "EVIL_TWIN"]), 1)
+        self.assertEqual(len(rf_watchdog.ALERT_T), 1)
+        self.assertTrue(all(k.startswith("EVIL_TWIN|") for k in rf_watchdog.ALERT_T))
+
+        # 10s later (still well within 900s cooldown of original CELL_RECONFIG), fp1 -> fp2 fires immediately.
+        with open(self.mib_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"last": fp2}, f)
+        with mock.patch("rf_watchdog.time.time", return_value=t0 + 20.0), \
+             mock.patch("rf_watchdog.time.monotonic", return_value=m0 + 20.0):
+            base, alerts_reconfig, _ = rf_watchdog.run_cycle(base, alerts_after_reset, dirty=False)
+
+        reconfig_alerts = [a for a in alerts_reconfig if a.get("rule") == "CELL_RECONFIG"]
+        self.assertEqual(len(reconfig_alerts), 1)
+
+    def test_now_emits_strict_rfc3339_milliseconds_with_timezone_colon(self):
+        ts = rf_watchdog.now()
+        self.assertRegex(
+            ts,
+            r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}[+-]\d{2}:\d{2}$",
+        )
+        parsed = datetime.fromisoformat(ts)
+        self.assertIsNotNone(parsed.tzinfo)
+
+        # Verify emitted watchdog_state.json preserves schema and uses RFC 3339 millisecond timestamps.
+        now_ts = time.time()
+        self._insert_wifi([
+            ("aa:bb:cc:dd:ee:10", "TestNet", 1, 2412, -50, "WPA2", "V", now_ts, now_ts),
+        ])
+        rf_watchdog.run_cycle({"bssids": {}, "ssid_bss": {}}, [], dirty=False)
+        with open(self.out_path, "r", encoding="utf-8") as f:
+            state = json.load(f)
+        self.assertEqual(
+            set(state.keys()),
+            {"ts", "watch", "rules_active", "alerts", "baseline_bssids"},
+        )
+        self.assertRegex(
+            state["ts"],
+            r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}[+-]\d{2}:\d{2}$",
+        )
+        self.assertTrue(state["alerts"])
+        for a in state["alerts"]:
+            self.assertRegex(
+                a["ts"],
+                r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}[+-]\d{2}:\d{2}$",
+            )
+
+        # Verify JavaScript Date.parse() accepts the emitted timestamp when node is available.
+        node_bin = shutil.which("node")
+        if node_bin:
+            proc = subprocess.run(
+                [node_bin, "-e", "const ms = Date.parse(process.argv[1]); if (!Number.isFinite(ms)) process.exit(1); console.log(ms);", ts],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"Date.parse failed for {ts}: {proc.stderr}")
+            self.assertEqual(int(proc.stdout.strip()), int(round(parsed.timestamp() * 1000)))
 
     def test_wd_reset_preserves_alert_cooldowns_on_operational_error_rollback(self):
         import copy
@@ -1162,16 +1314,20 @@ class TestRfWatchdog(unittest.TestCase):
         t1 = 1_700_000_000.0
         t2 = t1 + 30.0
         t3 = t1 + 60.0
+        m1 = 1000.0
+        m2 = m1 + 30.0
+        m3 = m1 + 60.0
         self._insert_wifi([
             ("aa:00:00:00:00:01", "CorpWiFi", 1, 2412, -45, "WPA2", "V", t1, t1),
             ("aa:00:00:00:00:02", "CorpWiFi", 6, 2437, -48, "WPA2", "V", t1, t1),
         ])
 
         base = {"bssids": {}, "ssid_bss": {}}
-        with mock.patch("rf_watchdog.time.time", return_value=t1):
+        with mock.patch("rf_watchdog.time.time", return_value=t1), \
+             mock.patch("rf_watchdog.time.monotonic", return_value=m1):
             base, alerts, _ = rf_watchdog.run_cycle(base, [], dirty=False)
 
-        rf_watchdog.ALERT_T["WATCHLIST_SEEN|prior"] = t1
+        rf_watchdog.ALERT_T["WATCHLIST_SEEN|prior"] = m1
         alert_t_before = dict(rf_watchdog.ALERT_T)
         base_before = copy.deepcopy(base)
         alerts_before = copy.deepcopy(alerts)
@@ -1196,10 +1352,12 @@ class TestRfWatchdog(unittest.TestCase):
             def close(self):
                 return self._conn.close()
 
-        with mock.patch("rf_watchdog.time.time", return_value=t2), mock.patch(
-            "rf_watchdog.sqlite3.connect",
-            side_effect=lambda *a, **kw: FailingCommitConn(orig_connect(*a, **kw)),
-        ):
+        with mock.patch("rf_watchdog.time.time", return_value=t2), \
+             mock.patch("rf_watchdog.time.monotonic", return_value=m2), \
+             mock.patch(
+                 "rf_watchdog.sqlite3.connect",
+                 side_effect=lambda *a, **kw: FailingCommitConn(orig_connect(*a, **kw)),
+             ):
             with self.assertRaises(sqlite3.OperationalError):
                 rf_watchdog.run_cycle(base, alerts, dirty=False)
 
@@ -1212,14 +1370,15 @@ class TestRfWatchdog(unittest.TestCase):
         self.assertEqual(len(self._fetch_events("EVIL_TWIN")), 1)
 
         # Next healthy cycle applies WD_RESET, clears stale cooldowns, and re-emits EVIL_TWIN.
-        with mock.patch("rf_watchdog.time.time", return_value=t3):
+        with mock.patch("rf_watchdog.time.time", return_value=t3), \
+             mock.patch("rf_watchdog.time.monotonic", return_value=m3):
             base, alerts_after, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
 
         self.assertTrue(wrote)
         self.assertFalse(os.path.exists(self.wd_reset_path))
         self.assertNotIn("WATCHLIST_SEEN|prior", rf_watchdog.ALERT_T)
         self.assertEqual(len(rf_watchdog.ALERT_T), 1)
-        self.assertEqual(next(iter(rf_watchdog.ALERT_T.values())), t3)
+        self.assertEqual(next(iter(rf_watchdog.ALERT_T.values())), m3)
         evil_after = [a for a in alerts_after if a.get("rule") == "EVIL_TWIN"]
         self.assertEqual(len(evil_after), 1)
         self.assertEqual(len(self._fetch_events("EVIL_TWIN")), 2)
