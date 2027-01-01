@@ -378,11 +378,36 @@ def dumpsys_bss():
     return rows
 
 HIST_T = {}
-def hist_add(db, key, v, now, node_id=None):
+HIST_INTERVAL_S = 60
+HIST_TTL_S = 3600
+HIST_MAX_KEYS = 4096
+
+
+def prune_hist_cache(mono_now=None):
+    if not HIST_T:
+        return 0
+    if mono_now is None:
+        mono_now = time.monotonic()
+    removed = 0
+    stale_keys = [k for k, ts in HIST_T.items() if mono_now - ts >= HIST_TTL_S]
+    for k in stale_keys:
+        HIST_T.pop(k, None)
+        removed += 1
+    limit = max(0, HIST_MAX_KEYS)
+    overflow = len(HIST_T) - limit
+    if overflow > 0:
+        for k in list(HIST_T.keys())[:overflow]:
+            HIST_T.pop(k, None)
+            removed += 1
+    return removed
+
+
+def hist_add(db, key, v, now, node_id=None, mono_now=None):
     nid = node_id or get_local_node_id()
-    last = HIST_T.get(key, 0)
-    if now < last or now - last >= 60:
-        HIST_T[key] = now
+    if mono_now is None:
+        mono_now = time.monotonic()
+    last = HIST_T.get(key)
+    if last is None or mono_now - last >= HIST_INTERVAL_S:
         if table_has_column(db, "rssi_hist", "node_id"):
             db.execute(
                 "INSERT INTO rssi_hist(key,ts,v,node_id) VALUES(?,?,?,?)",
@@ -393,6 +418,10 @@ def hist_add(db, key, v, now, node_id=None):
                 "INSERT INTO rssi_hist(key,ts,v) VALUES(?,?,?)",
                 (key, now, v),
             )
+        HIST_T.pop(key, None)
+        HIST_T[key] = mono_now
+        if len(HIST_T) > HIST_MAX_KEYS:
+            prune_hist_cache(mono_now)
         return True
     return False
 
@@ -751,6 +780,7 @@ def prune_db(
     max_db_bytes=None,
     db_path=None,
 ):
+    prune_hist_cache()
     if now is None:
         now = time.time()
     try:

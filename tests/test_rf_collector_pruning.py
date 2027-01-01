@@ -216,12 +216,13 @@ class TestRfCollectorPruning(unittest.TestCase):
         self.db.commit()
 
         scan_output = "bssid / frequency / signal level / flags / ssid\naa:bb:cc:11:22:33\t2437\t-58\t[WPA2]\tCorpWiFi\n"
-        # Cycle 1: t0=4000, check=4000 (>= 3600) triggers prune, sets last_prune=4001, finally=4001.
-        # Cycle 2: t0=4016, check=4016 (diff 15 < 3600) skips prune, finally=4017.
+        # Cycle 1: t0=4000, hist_add=4000, check=4000 (>= 3600) triggers prune (prune_hist_cache=4000),
+        # sets last_prune=4001, finally=4001.
+        # Cycle 2: t0=4016, hist_add=4016 (throttled), check=4016 (diff 15 < 3600) skips prune, finally=4017.
         state = self._run_main_cycles(
             wpa_return=scan_output,
             dumpsys_return=[],
-            monotonic_values=[4000.0, 4000.0, 4001.0, 4001.0, 4016.0, 4016.0, 4017.0],
+            monotonic_values=[4000.0, 4000.0, 4000.0, 4000.0, 4001.0, 4001.0, 4016.0, 4016.0, 4016.0, 4017.0],
             now=now,
         )
 
@@ -254,7 +255,7 @@ class TestRfCollectorPruning(unittest.TestCase):
         state = self._run_main_cycles(
             wpa_return="ERR no socket",
             dumpsys_return=[("aa:bb:cc:44:55:66", 5180, -63, "FallbackWiFi")],
-            monotonic_values=[4000.0, 4000.0, 4001.0, 4001.0, 4016.0, 4016.0, 4017.0],
+            monotonic_values=[4000.0, 4000.0, 4000.0, 4000.0, 4001.0, 4001.0, 4016.0, 4016.0, 4016.0, 4017.0],
             now=now,
         )
 

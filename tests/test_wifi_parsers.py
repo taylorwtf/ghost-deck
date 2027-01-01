@@ -178,11 +178,13 @@ class TestRfCollectorWifiPoll(unittest.TestCase):
         with (
             mock.patch.object(rf_collector, "wpa", return_value=scan_1),
             mock.patch.object(rf_collector.time, "time", return_value=t1),
+            mock.patch.object(rf_collector.time, "monotonic", return_value=100.0),
         ):
             rf_collector.wifi_poll(self.db, self.oui, st)
         with (
             mock.patch.object(rf_collector, "wpa", return_value=scan_2),
             mock.patch.object(rf_collector.time, "time", return_value=t1 + 60.0),
+            mock.patch.object(rf_collector.time, "monotonic", return_value=160.0),
         ):
             rf_collector.wifi_poll(self.db, self.oui, st)
 
@@ -209,6 +211,7 @@ class TestRfCollectorWifiPoll(unittest.TestCase):
         with (
             mock.patch.object(rf_collector, "wpa", return_value=scan_out),
             mock.patch.object(rf_collector.time, "time", return_value=t1),
+            mock.patch.object(rf_collector.time, "monotonic", return_value=100.0),
         ):
             rf_collector.wifi_poll(self.db, self.oui, st)
 
@@ -222,6 +225,7 @@ class TestRfCollectorWifiPoll(unittest.TestCase):
         with (
             mock.patch.object(rf_collector, "wpa", return_value=scan_out.replace("-57", "-50")),
             mock.patch.object(rf_collector.time, "time", return_value=t1 + 15.0),
+            mock.patch.object(rf_collector.time, "monotonic", return_value=115.0),
         ):
             rf_collector.wifi_poll(self.db, self.oui, st)
 
@@ -756,7 +760,10 @@ class TestRfCollectorWifiscanPoll(unittest.TestCase):
                 "rows": [["NewAP", "aa:bb:cc:dd:ee:10", -55, 6, 2437, "[ESS]"]],
             }
         )
-        with mock.patch.object(rf_collector.time, "time", return_value=t0 + 1.0):
+        with (
+            mock.patch.object(rf_collector.time, "time", return_value=t0 + 1.0),
+            mock.patch.object(rf_collector.time, "monotonic", return_value=100.0),
+        ):
             self.assertTrue(rf_collector.wifiscan_poll(self.db, self.oui, {}))
 
         # Older timestamp within 120s should not overwrite DB
@@ -767,7 +774,10 @@ class TestRfCollectorWifiscanPoll(unittest.TestCase):
             }
         )
         st_old = {}
-        with mock.patch.object(rf_collector.time, "time", return_value=t0 + 15.0):
+        with (
+            mock.patch.object(rf_collector.time, "time", return_value=t0 + 15.0),
+            mock.patch.object(rf_collector.time, "monotonic", return_value=115.0),
+        ):
             self.assertTrue(rf_collector.wifiscan_poll(self.db, self.oui, st_old))
         self.assertEqual(st_old["wifi_networks"], 1)
         row = self.db.execute("SELECT ssid, rssi, last FROM wifi WHERE bssid=?", ("aa:bb:cc:dd:ee:10",)).fetchone()
@@ -781,7 +791,10 @@ class TestRfCollectorWifiscanPoll(unittest.TestCase):
                 "rows": [["NewAP", "aa:bb:cc:dd:ee:10", -48, 6, 2437, "[ESS]"]],
             }
         )
-        with mock.patch.object(rf_collector.time, "time", return_value=t1 + 1.0):
+        with (
+            mock.patch.object(rf_collector.time, "time", return_value=t1 + 1.0),
+            mock.patch.object(rf_collector.time, "monotonic", return_value=165.0),
+        ):
             self.assertTrue(rf_collector.wifiscan_poll(self.db, self.oui, {}))
         row = self.db.execute("SELECT ssid, rssi, last FROM wifi WHERE bssid=?", ("aa:bb:cc:dd:ee:10",)).fetchone()
         self.assertEqual(row, ("NewAP", -48, t1))
@@ -981,10 +994,13 @@ class TestRfCollectorWifiscanPoll(unittest.TestCase):
                 "rows": [["StepAP", "aa:bb:cc:dd:ee:50", -55, 6, 2437, "[ESS]"]],
             }
         )
-        with mock.patch.object(rf_collector.time, "time", return_value=t0):
+        with (
+            mock.patch.object(rf_collector.time, "time", return_value=t0),
+            mock.patch.object(rf_collector.time, "monotonic", return_value=100.0),
+        ):
             self.assertTrue(rf_collector.wifiscan_poll(self.db, self.oui, {}))
 
-        # Backward SNTP clock step of -3600s
+        # Backward SNTP clock step of -3600s after >= 60 monotonic seconds
         t1 = t0 - 3600.0
         self._write_scan(
             {
@@ -992,7 +1008,10 @@ class TestRfCollectorWifiscanPoll(unittest.TestCase):
                 "rows": [["StepAP", "aa:bb:cc:dd:ee:50", -49, 6, 2437, "[ESS]"]],
             }
         )
-        with mock.patch.object(rf_collector.time, "time", return_value=t1):
+        with (
+            mock.patch.object(rf_collector.time, "time", return_value=t1),
+            mock.patch.object(rf_collector.time, "monotonic", return_value=165.0),
+        ):
             self.assertTrue(rf_collector.wifiscan_poll(self.db, self.oui, {}))
 
         row = self.db.execute(
@@ -1006,7 +1025,10 @@ class TestRfCollectorWifiscanPoll(unittest.TestCase):
         self.assertEqual(hist_rows, [(t0, -55.0), (t1, -49.0)])
 
         # Unchanged snapshot after backward step stays deduplicated
-        with mock.patch.object(rf_collector.time, "time", return_value=t1 + 10.0):
+        with (
+            mock.patch.object(rf_collector.time, "time", return_value=t1 + 10.0),
+            mock.patch.object(rf_collector.time, "monotonic", return_value=175.0),
+        ):
             self.assertTrue(rf_collector.wifiscan_poll(self.db, self.oui, {}))
         hist_rows_dup = self.db.execute(
             "SELECT ts, v FROM rssi_hist WHERE key=? ORDER BY rowid",
@@ -1022,7 +1044,10 @@ class TestRfCollectorWifiscanPoll(unittest.TestCase):
                 "rows": [["StepAP", "aa:bb:cc:dd:ee:50", -46, 6, 2437, "[ESS]"]],
             }
         )
-        with mock.patch.object(rf_collector.time, "time", return_value=t2):
+        with (
+            mock.patch.object(rf_collector.time, "time", return_value=t2),
+            mock.patch.object(rf_collector.time, "monotonic", return_value=230.0),
+        ):
             self.assertTrue(rf_collector.wifiscan_poll(self.db, self.oui, {}))
         hist_rows_after = self.db.execute(
             "SELECT ts, v FROM rssi_hist WHERE key=? ORDER BY rowid",
@@ -1088,7 +1113,10 @@ class TestRfCollectorWifiscanPoll(unittest.TestCase):
                 "rows": [["ThrottleAP", "aa:bb:cc:dd:ee:30", -62, 6, 2437, "[ESS]"]],
             }
         )
-        with mock.patch.object(rf_collector.time, "time", return_value=t0 + 1.0):
+        with (
+            mock.patch.object(rf_collector.time, "time", return_value=t0 + 1.0),
+            mock.patch.object(rf_collector.time, "monotonic", return_value=100.0),
+        ):
             self.assertTrue(rf_collector.wifiscan_poll(self.db, self.oui, {}))
 
         # Newer snapshot 15s later updates wifi.rssi/last, but rssi_hist stays throttled
@@ -1099,7 +1127,10 @@ class TestRfCollectorWifiscanPoll(unittest.TestCase):
                 "rows": [["ThrottleAP", "aa:bb:cc:dd:ee:30", -54, 6, 2437, "[ESS]"]],
             }
         )
-        with mock.patch.object(rf_collector.time, "time", return_value=t1 + 1.0):
+        with (
+            mock.patch.object(rf_collector.time, "time", return_value=t1 + 1.0),
+            mock.patch.object(rf_collector.time, "monotonic", return_value=115.0),
+        ):
             self.assertTrue(rf_collector.wifiscan_poll(self.db, self.oui, {}))
 
         row = self.db.execute(
@@ -1119,7 +1150,10 @@ class TestRfCollectorWifiscanPoll(unittest.TestCase):
                 "rows": [["ThrottleAP", "aa:bb:cc:dd:ee:30", -49, 6, 2437, "[ESS]"]],
             }
         )
-        with mock.patch.object(rf_collector.time, "time", return_value=t2 + 1.0):
+        with (
+            mock.patch.object(rf_collector.time, "time", return_value=t2 + 1.0),
+            mock.patch.object(rf_collector.time, "monotonic", return_value=160.0),
+        ):
             self.assertTrue(rf_collector.wifiscan_poll(self.db, self.oui, {}))
 
         hist_rows = self.db.execute(
@@ -1139,7 +1173,10 @@ class TestRfCollectorWifiscanPoll(unittest.TestCase):
                 ],
             }
         )
-        with mock.patch.object(rf_collector.time, "time", return_value=t0 + 1.0):
+        with (
+            mock.patch.object(rf_collector.time, "time", return_value=t0 + 1.0),
+            mock.patch.object(rf_collector.time, "monotonic", return_value=100.0),
+        ):
             self.assertTrue(rf_collector.wifiscan_poll(self.db, self.oui, {}))
 
         # 2. Update via dumpsys_bss fallback after 60s with mixed-case BSSID
@@ -1154,6 +1191,7 @@ class TestRfCollectorWifiscanPoll(unittest.TestCase):
                 return_value=[("AA:bb:CC:dd:EE:ff", 5180, -52, "CaseAP")],
             ),
             mock.patch.object(rf_collector.time, "time", return_value=t1),
+            mock.patch.object(rf_collector.time, "monotonic", return_value=165.0),
         ):
             rf_collector.wifi_poll(self.db, self.oui, st_dumpsys)
         self.assertEqual(st_dumpsys["wifi_src"], "dumpsys")
@@ -1169,6 +1207,7 @@ class TestRfCollectorWifiscanPoll(unittest.TestCase):
             mock.patch.object(rf_collector, "wifiscan_poll", return_value=False),
             mock.patch.object(rf_collector, "wpa", return_value=scan_out),
             mock.patch.object(rf_collector.time, "time", return_value=t2),
+            mock.patch.object(rf_collector.time, "monotonic", return_value=230.0),
         ):
             rf_collector.wifi_poll(self.db, self.oui, st_wpa)
         self.assertEqual(st_wpa["wifi"], "LIVE")
@@ -1916,6 +1955,127 @@ class TestFreqToChanAndMultiBandChannels(unittest.TestCase):
                 "aa:bb:cc:33:01:06": 233,
             },
         )
+
+
+class TestRfCollectorHistCache(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="rf_hist_cache_test_")
+        self.db_path = os.path.join(self.tmpdir, "rf.db")
+        self._orig_db = rf_collector.DB
+        self._orig_hist_t = dict(rf_collector.HIST_T)
+        rf_collector.DB = self.db_path
+        rf_collector.HIST_T.clear()
+        self.db = rf_collector.db_init()
+
+    def tearDown(self):
+        self.db.close()
+        rf_collector.DB = self._orig_db
+        rf_collector.HIST_T.clear()
+        rf_collector.HIST_T.update(self._orig_hist_t)
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_first_sighting_below_60s_boot_monotonic_records_and_throttles(self):
+        wall_t0 = 1_750_000_000.0
+        # Right after boot, time.monotonic() can be < 60s; first sighting must not be suppressed.
+        self.assertTrue(
+            rf_collector.hist_add(self.db, "w:aa:bb:cc:00:00:01", -60, wall_t0, mono_now=5.0)
+        )
+        self.assertEqual(rf_collector.HIST_T["w:aa:bb:cc:00:00:01"], 5.0)
+
+        # Within 60 monotonic seconds -> throttled even if monotonic is still < 60
+        self.assertFalse(
+            rf_collector.hist_add(
+                self.db, "w:aa:bb:cc:00:00:01", -55, wall_t0 + 40.0, mono_now=45.0
+            )
+        )
+        # At 60 monotonic seconds elapsed -> writes with wall-clock timestamp
+        self.assertTrue(
+            rf_collector.hist_add(
+                self.db, "w:aa:bb:cc:00:00:01", -52, wall_t0 + 60.0, mono_now=65.0
+            )
+        )
+        self.db.commit()
+
+        rows = self.db.execute(
+            "SELECT ts, v FROM rssi_hist WHERE key=? ORDER BY rowid",
+            ("w:aa:bb:cc:00:00:01",),
+        ).fetchall()
+        self.assertEqual(rows, [(wall_t0, -60.0), (wall_t0 + 60.0, -52.0)])
+
+    def test_backward_wall_clock_step_inside_60s_window_keeps_throttling(self):
+        wall_t0 = 1_750_000_000.0
+        self.assertTrue(
+            rf_collector.hist_add(self.db, "w:aa:bb:cc:00:00:02", -58, wall_t0, mono_now=100.0)
+        )
+
+        # Backward wall-clock step (-3600s) only 15 monotonic seconds later must stay throttled
+        stepped_wall = wall_t0 - 3600.0
+        self.assertFalse(
+            rf_collector.hist_add(
+                self.db, "w:aa:bb:cc:00:00:02", -49, stepped_wall, mono_now=115.0
+            )
+        )
+        self.assertEqual(rf_collector.HIST_T["w:aa:bb:cc:00:00:02"], 100.0)
+
+        # Once 60 monotonic seconds elapse, writes resume with corrected wall-clock timestamp
+        resumed_wall = stepped_wall + 45.0
+        self.assertTrue(
+            rf_collector.hist_add(
+                self.db, "w:aa:bb:cc:00:00:02", -46, resumed_wall, mono_now=160.0
+            )
+        )
+        self.db.commit()
+
+        rows = self.db.execute(
+            "SELECT ts, v FROM rssi_hist WHERE key=? ORDER BY rowid",
+            ("w:aa:bb:cc:00:00:02",),
+        ).fetchall()
+        self.assertEqual(rows, [(wall_t0, -58.0), (resumed_wall, -46.0)])
+
+    def test_prune_hist_cache_ttl_eviction_and_prune_db_integration(self):
+        wall_t0 = 1_750_000_000.0
+        rf_collector.hist_add(self.db, "w:stale_exact", -65, wall_t0, mono_now=100.0)
+        rf_collector.hist_add(self.db, "w:stale_old", -66, wall_t0, mono_now=50.0)
+        rf_collector.hist_add(self.db, "w:fresh", -55, wall_t0, mono_now=100.1)
+
+        evicted = rf_collector.prune_hist_cache(mono_now=100.0 + rf_collector.HIST_TTL_S)
+        self.assertEqual(evicted, 2)
+        self.assertEqual(list(rf_collector.HIST_T.keys()), ["w:fresh"])
+
+        # prune_db() also invokes prune_hist_cache()
+        rf_collector.hist_add(self.db, "w:stale_for_prune_db", -70, wall_t0, mono_now=200.0)
+        rf_collector.hist_add(self.db, "w:active_for_prune_db", -50, wall_t0, mono_now=4000.0)
+        self.db.commit()
+
+        with mock.patch.object(
+            rf_collector.time, "monotonic", return_value=200.0 + rf_collector.HIST_TTL_S
+        ):
+            ok = rf_collector.prune_db(self.db, now=wall_t0)
+        self.assertTrue(ok)
+        self.assertNotIn("w:stale_for_prune_db", rf_collector.HIST_T)
+        self.assertNotIn("w:fresh", rf_collector.HIST_T)
+        self.assertIn("w:active_for_prune_db", rf_collector.HIST_T)
+
+    def test_hist_max_keys_evicts_oldest_write_order(self):
+        wall_t0 = 1_750_000_000.0
+        with mock.patch.object(rf_collector, "HIST_MAX_KEYS", 3):
+            rf_collector.hist_add(self.db, "w:k1", -60, wall_t0, mono_now=100.0)
+            rf_collector.hist_add(self.db, "w:k2", -61, wall_t0, mono_now=101.0)
+            rf_collector.hist_add(self.db, "w:k3", -62, wall_t0, mono_now=102.0)
+
+            # Refresh w:k1 after >= 60s so w:k2 becomes the oldest-written key
+            self.assertTrue(
+                rf_collector.hist_add(self.db, "w:k1", -55, wall_t0 + 70.0, mono_now=170.0)
+            )
+            self.assertEqual(list(rf_collector.HIST_T.keys()), ["w:k2", "w:k3", "w:k1"])
+
+            # Adding a 4th key exceeds HIST_MAX_KEYS=3 and evicts w:k2 (oldest write)
+            self.assertTrue(
+                rf_collector.hist_add(self.db, "w:k4", -50, wall_t0 + 71.0, mono_now=171.0)
+            )
+            self.assertEqual(len(rf_collector.HIST_T), 3)
+            self.assertEqual(list(rf_collector.HIST_T.keys()), ["w:k3", "w:k1", "w:k4"])
+            self.assertNotIn("w:k2", rf_collector.HIST_T)
 
 
 if __name__ == "__main__":
