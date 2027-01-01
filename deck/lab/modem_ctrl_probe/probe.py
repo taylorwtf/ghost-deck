@@ -8,9 +8,13 @@ Stage 1 (always passive, zero device writes):
   ``lte_watch.py``, or other processes).
 
 Stage 2 (opt-in only, gated by ``DECK_LAB_MODEM_PROBE=1`` and exclusive ``flock``):
-- Skips any exclusive character device held by ``rild``, ``qmuxd``, ``lte_watch.py``,
-  or any other process with ``STANDBY_NODE_BUSY``; allows client connects to shared
-  ``qmuxd``-held Unix domain sockets (``qmux_socket``).
+- Requires explicit ``--target-node`` / ``ProbeConfig.target_nodes`` selection before
+  opening any ``/dev/smd*`` serial node; unselected ``smd_char`` nodes are skipped with
+  ``STANDBY_OPT_IN_REQUIRED`` and zero ``os.open()`` calls.
+- Re-scans ``/proc/<pid>/fd`` under the exclusive ``flock`` immediately before opening
+  each targeted node; skips any exclusive character device held by ``rild``, ``qmuxd``,
+  ``lte_watch.py``, or any other process with ``STANDBY_NODE_BUSY``; allows client
+  connects to shared ``qmuxd``-held Unix domain sockets (``qmux_socket``).
 - Probes uncontested serial nodes using the strict read-only AT allowlist
   (``AT``, ``ATI``, ``AT+CGMR``, ``AT+CSQ``, ``AT+CFUN?``) bounded to 1.5s via
   ``select``.
@@ -36,7 +40,6 @@ from . import (
     DEFAULT_QMI_TIMEOUT,
     DEFAULT_QMUX_SOCKET_GLOBS,
     DEFAULT_REPORT_PATH,
-    DEFAULT_SMD_AT_PORTS,
     DEFAULT_SMD_GLOBS,
     ENV_OPT_IN,
     GRADUATION_CRITERIA,
@@ -51,7 +54,7 @@ from . import (
     UNVERIFIED_HARDWARE_ASSUMPTIONS,
 )
 from .at_probe import probe_at_serial_node, validate_at_commands
-from .inventory import find_node_holders, is_node_busy, run_stage1_inventory
+from .inventory import find_node_holders, is_node_busy, is_target_node, run_stage1_inventory
 from .qmi_qmux import probe_qmi_endpoint
 
 try:
@@ -82,7 +85,7 @@ class ProbeConfig:
     lockfile: str = DEFAULT_LOCKFILE
     report_path: Optional[str] = DEFAULT_REPORT_PATH
     smd_globs: Tuple[str, ...] = DEFAULT_SMD_GLOBS
-    smd_at_ports: Tuple[str, ...] = DEFAULT_SMD_AT_PORTS
+    target_nodes: Tuple[str, ...] = ()
     qmux_socket_globs: Tuple[str, ...] = DEFAULT_QMUX_SOCKET_GLOBS
     proc_root: str = "/proc"
     at_commands: Tuple[str, ...] = READONLY_AT_COMMANDS
@@ -124,6 +127,7 @@ def _build_report(
         "synthetic_values": 0,
         "opt_in_env": ENV_OPT_IN,
         "lockfile": config.lockfile,
+        "target_nodes": list(config.target_nodes),
         "inventory": inventory,
         "proc_holders": proc_holders,
         "stage2_results": stage2_results,
@@ -156,6 +160,8 @@ def _aggregate_stage2_status(
         return STANDBY_PERMISSION_DENIED, STANDBY_PERMISSION_DENIED
     if statuses and all(s == STANDBY_NODE_ABSENT for s in statuses):
         return STANDBY_NODE_ABSENT, STANDBY_NODE_ABSENT
+    if statuses and all(s == STANDBY_OPT_IN_REQUIRED for s in statuses):
+        return STANDBY_OPT_IN_REQUIRED, STANDBY_OPT_IN_REQUIRED
     return STANDBY_UNSUPPORTED, STANDBY_UNSUPPORTED
 
 
@@ -185,7 +191,7 @@ class ModemCtrlProbe:
             smd_globs=self.config.smd_globs,
             qmux_socket_globs=self.config.qmux_socket_globs,
             proc_root=self.config.proc_root,
-            smd_at_ports=self.config.smd_at_ports,
+            target_nodes=self.config.target_nodes,
         )
 
         # Stage 2 opt-in gate.
@@ -253,6 +259,23 @@ class ModemCtrlProbe:
                             "protocol": "SKIPPED",
                             "status": STANDBY_NODE_ABSENT,
                             "holders": [],
+                            "raw_excerpts": {},
+                            "parsed_telemetry": {"verified": False},
+                            "client_ids_released": [],
+                        }
+                    )
+                    continue
+
+                if kind == "smd_char" or (
+                    kind == "smd_at" and not is_target_node(path, self.config.target_nodes)
+                ):
+                    stage2_results.append(
+                        {
+                            "path": path,
+                            "kind": kind,
+                            "protocol": "SKIPPED",
+                            "status": STANDBY_OPT_IN_REQUIRED,
+                            "holders": list(node.get("holders", [])),  # type: ignore[arg-type]
                             "raw_excerpts": {},
                             "parsed_telemetry": {"verified": False},
                             "client_ids_released": [],
@@ -363,13 +386,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Override/add Stage 1 SMD/AT device glob pattern (repeatable).",
     )
     parser.add_argument(
-        "--smd-at-port",
+        "--target-node",
         action="append",
-        dest="smd_at_ports",
+        dest="target_nodes",
         default=None,
         help=(
-            "Override allowlisted /dev/smd* AT port basenames for Stage 2 "
-            f"(repeatable; defaults to {', '.join(DEFAULT_SMD_AT_PORTS)})."
+            "Explicit /dev/smd* device path approved for Stage 2 active AT probing "
+            "(repeatable; required before Stage 2 opens any /dev/smd* node)."
         ),
     )
     parser.add_argument(
@@ -396,9 +419,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         lockfile=args.lockfile,
         report_path=args.report_path,
         smd_globs=tuple(args.smd_globs) if args.smd_globs else DEFAULT_SMD_GLOBS,
-        smd_at_ports=(
-            tuple(args.smd_at_ports) if args.smd_at_ports else DEFAULT_SMD_AT_PORTS
-        ),
+        target_nodes=tuple(args.target_nodes) if args.target_nodes else (),
         qmux_socket_globs=(
             tuple(args.qmux_socket_globs)
             if args.qmux_socket_globs

@@ -21,20 +21,29 @@ status without disturbing `rild`, `qmuxd`, `/dev/diag`, `lte_watch.py`,
     `/dev/socket/qmux_radio/*`, and `/var/run/qmux_radio/*`, and inspects
     `/proc/<pid>/fd` for active holders. Performs **zero** device opens or writes.
   - **Stage 2 (active read-only probe)**: Strictly gated behind
-    `DECK_LAB_MODEM_PROBE=1`. When unset, the probe writes the atomic Stage 1 report
-    and exits cleanly with `STANDBY_OPT_IN_REQUIRED`.
+    `DECK_LAB_MODEM_PROBE=1` **and** explicit `--target-node <path>` selection for
+    `/dev/smd*` serial nodes. When `DECK_LAB_MODEM_PROBE=1` is unset, the probe writes
+    the atomic Stage 1 report and exits cleanly with `STANDBY_OPT_IN_REQUIRED`. When
+    `DECK_LAB_MODEM_PROBE=1` is set without `--target-node`, non-control `/dev/smd*`
+    nodes are classified neutrally as `smd_char` and skipped with
+    `STANDBY_OPT_IN_REQUIRED` and **zero** `os.open()` calls.
 - **Exclusive lockfile**: Acquires a non-blocking exclusive `flock` on
   `/data/adb/edge-core/modem_ctrl_lab.lock` refusing symlinks via `O_NOFOLLOW`; exits
   cleanly with `STANDBY_LOCK_CONTENDED` on contention.
-- **`/proc` open-FD contention guard**: Any exclusive character device node held by
-  `rild`, `qmuxd`, `lte_watch.py`, or any other process is skipped with
-  `STANDBY_NODE_BUSY`. Shared `qmuxd`-held Unix domain sockets (`qmux_socket`) remain
-  connectable for read-only QMI client sessions (or report `STANDBY_NO_LISTENER` if no
-  listener is active).
-- **Strict read-only AT allowlist**: Only `AT`, `ATI`, `AT+CGMR`, `AT+CSQ`, and
-  `AT+CFUN?` are permitted. Any mutating, chained, or unknown command (e.g.,
-  `AT+CFUN=`, `AT+COPS=`, `AT$QCNV`) raises `ValueError`. Each query is bounded to
-  1.5 seconds via `select`.
+- **Per-node `/proc` open-FD contention guard**: Re-scans `/proc/<pid>/fd` under the
+  exclusive `flock` immediately before opening each targeted node so mid-run daemon
+  claims are never disturbed. Any exclusive character device node held by `rild`,
+  `qmuxd`, `lte_watch.py`, or any other process is skipped with `STANDBY_NODE_BUSY`.
+  Shared `qmuxd`-held Unix domain sockets (`qmux_socket`) remain connectable for
+  read-only QMI client sessions (or report `STANDBY_NO_LISTENER` if no listener is
+  active).
+- **Strict read-only AT allowlist & serial hygiene**: Only `AT`, `ATI`, `AT+CGMR`,
+  `AT+CSQ`, and `AT+CFUN?` are permitted. Any mutating, chained, or unknown command
+  (e.g., `AT+CFUN=`, `AT+COPS=`, `AT$QCNV`) raises `ValueError`. Each query is bounded
+  to 1.5 seconds via `select`, flushes unread RX bytes before writing, scans all
+  response lines for terminal AT codes (`OK`, `ERROR`, `+CME ERROR:`, `+CMS ERROR:`) so
+  trailing URCs do not cause false timeouts, aborts remaining commands if the initial
+  `AT` times out, and saves/restores TTY `termios` attributes in `finally`.
 - **Read-only QMI QMUX framing**: Minimal stdlib QMUX CTL/DMS/NAS implementation
   supporting DMS (`0x02`) device revision (`0x0023`) and operating mode (`0x002D`) plus
   NAS (`0x03`) serving system (`0x0024`) and signal strength (`0x0020`). Every allocated
@@ -63,19 +72,22 @@ Until an operator executes both stages on the TB-X704V device, the following rem
 
 ## Real-Signal On-Device Verification Plan
 
-Run Stage 1 first (passive, zero writes) to inspect available nodes and confirm at least
-one uncontested channel before opting into Stage 2:
+Run Stage 1 first (passive, zero writes) to inspect available nodes and identify
+uncontested candidate paths before opting into Stage 2 with explicit `--target-node`
+arguments:
 
 ```sh
 # Stage 1: Passive inventory only (zero device writes, exits with STANDBY_OPT_IN_REQUIRED)
 python3 -m deck.lab.modem_ctrl_probe
 
 # Inspect /data/adb/edge-core/modem_ctrl_lab_report.json and confirm:
-# - Candidate nodes under /dev/smd*, /dev/smdcntl*, /dev/at_usb*, or qmux_radio sockets
-# - At least one node has "busy": false (not held by rild, qmuxd, or lte_watch.py)
+# - Candidate nodes under /dev/smd* (labeled neutrally as smd_char), /dev/smdcntl*,
+#   /dev/at_usb*, or qmux_radio sockets
+# - Which specific /dev/smd* path(s) have "busy": false (not held by rild, qmuxd, or lte_watch.py)
 
-# Stage 2: Opt-in read-only AT & QMI probe on uncontested nodes
-DECK_LAB_MODEM_PROBE=1 python3 -m deck.lab.modem_ctrl_probe
+# Stage 2: Opt-in read-only AT & QMI probe targeting only operator-approved /dev/smd* paths
+# (repeatable --target-node; unselected /dev/smd* nodes are never opened)
+DECK_LAB_MODEM_PROBE=1 python3 -m deck.lab.modem_ctrl_probe --target-node /dev/smd7
 ```
 
 Real-signal verification checks in `/data/adb/edge-core/modem_ctrl_lab_report.json`:

@@ -292,10 +292,11 @@ class TestModemCtrlProbe(unittest.TestCase):
                     report["graduation_criteria"]["require_cold_reboot_soak_test"]
                 )
 
-                # Confirm deduplication and classification (smdcntl0 must not be duplicated).
+                # Confirm deduplication and classification (smdcntl0 must not be duplicated,
+                # and non-control smd* nodes are classified neutrally as smd_char).
                 inv_by_path = {entry["path"]: entry for entry in report["inventory"]}
                 self.assertEqual(len(report["inventory"]), 3)
-                self.assertEqual(inv_by_path[smd7]["kind"], "smd_at")
+                self.assertEqual(inv_by_path[smd7]["kind"], "smd_char")
                 self.assertEqual(inv_by_path[smdcntl0]["kind"], "qmi_smdcntl")
                 self.assertEqual(inv_by_path[at_usb0]["kind"], "at_usb")
                 self.assertTrue(inv_by_path[smdcntl0]["busy"])
@@ -409,7 +410,7 @@ class TestModemCtrlProbe(unittest.TestCase):
             [at_usb0],
         )
 
-        cfg = self._base_config()
+        cfg = self._base_config(target_nodes=(smd0,))
         runner = probe.ModemCtrlProbe(cfg, env={pkg.ENV_OPT_IN: "1"})
         code, report = runner.run()
 
@@ -915,37 +916,55 @@ class TestModemCtrlProbe(unittest.TestCase):
         self.assertEqual(report2["stage2_results"][0]["status"], pkg.STANDBY_NO_LISTENER)
         self.assertFalse(report2["stage2_results"][0]["parsed_telemetry"]["verified"])
 
-    # 11. Non-AT /dev/smd* nodes classify as smd_other, skip in Stage 2 with zero opens, and honor allowlist overrides
-    def test_non_at_smd_nodes_classified_as_smd_other_and_never_opened_in_stage2(self):
-        self.assertEqual(inventory.classify_node_kind("/dev/smd0"), "smd_at")
-        self.assertEqual(inventory.classify_node_kind("/dev/smd7"), "smd_at")
-        for non_at in ("/dev/smd2", "/dev/smd3", "/dev/smdpkt0", "/dev/smd_cxm_qmi"):
-            self.assertEqual(inventory.classify_node_kind(non_at), "smd_other")
+    # 11. Explicit Stage 2 target selection gates all /dev/smd* nodes (neutral smd_char by default)
+    def test_explicit_stage2_target_selection_gates_smd_nodes(self):
+        # Without target_nodes, all non-control /dev/smd* devices classify neutrally as smd_char.
+        for smd_path in (
+            "/dev/smd0",
+            "/dev/smd7",
+            "/dev/smd2",
+            "/dev/smd3",
+            "/dev/smdpkt0",
+            "/dev/smd_cxm_qmi",
+        ):
+            self.assertEqual(inventory.classify_node_kind(smd_path), "smd_char")
         self.assertEqual(inventory.classify_node_kind("/dev/smdcntl0"), "qmi_smdcntl")
         self.assertEqual(inventory.classify_node_kind("/dev/at_usb0"), "at_usb")
 
-        # Explicit allowlist override allows operator-selected port and excludes others.
+        # Explicit target_nodes classifies only matched paths as smd_at; others stay smd_char.
         self.assertEqual(
-            inventory.classify_node_kind("/dev/smd11", smd_at_ports=("smd11",)),
+            inventory.classify_node_kind("/dev/smd7", target_nodes=("/dev/smd7",)),
             "smd_at",
         )
         self.assertEqual(
-            inventory.classify_node_kind("/dev/smd0", smd_at_ports=("smd11",)),
-            "smd_other",
+            inventory.classify_node_kind("/dev/smd0", target_nodes=("/dev/smd7",)),
+            "smd_char",
+        )
+        self.assertEqual(
+            inventory.classify_node_kind("/dev/smd2", target_nodes=("/dev/smd7",)),
+            "smd_char",
         )
 
-        # CLI parser supports repeatable --smd-at-port override.
+        # CLI parser supports repeatable --target-node option.
         parsed_args = probe.build_arg_parser().parse_args(
-            ["--smd-at-port", "smd11", "--smd-at-port", "smd7"]
+            ["--target-node", "/dev/smd7", "--target-node", "/dev/smd11"]
         )
-        self.assertEqual(parsed_args.smd_at_ports, ["smd11", "smd7"])
+        self.assertEqual(parsed_args.target_nodes, ["/dev/smd7", "/dev/smd11"])
 
-        non_at_paths = []
-        for name in ("smd2", "smd3", "smdpkt0", "smd_cxm_qmi"):
+        # Stage 2 with DECK_LAB_MODEM_PROBE=1 and NO target_nodes must perform ZERO os.open()
+        # calls on any /dev/smd* node (including smd0 and smd7).
+        master_fd, slave_fd = os.openpty()
+        slave_path = os.ttyname(slave_fd)
+        smd7_link = os.path.join(self.dev_dir, "smd7")
+        os.symlink(slave_path, smd7_link)
+
+        other_smd_paths = []
+        for name in ("smd0", "smd2", "smd3", "smdpkt0"):
             p = os.path.join(self.dev_dir, name)
             with open(p, "wb") as fh:
                 fh.write(b"")
-            non_at_paths.append(p)
+            other_smd_paths.append(p)
+        all_smd_paths = [smd7_link] + other_smd_paths
 
         opened_paths = []
         real_open = os.open
@@ -954,69 +973,88 @@ class TestModemCtrlProbe(unittest.TestCase):
             opened_paths.append(os.fspath(path))
             return real_open(path, flags, *args, **kwargs)
 
-        cfg = self._base_config()
-        with mock.patch("os.open", side_effect=_tracking_open):
-            runner = probe.ModemCtrlProbe(cfg, env={pkg.ENV_OPT_IN: "1"})
-            code, report = runner.run()
-
-        self.assertEqual(code, 0)
-        self.assertEqual(report["status"], pkg.STANDBY_UNSUPPORTED)
-        self.assertEqual(report["stage2_status"], pkg.STANDBY_UNSUPPORTED)
-        self.assertEqual(len(report["inventory"]), 4)
-        for entry in report["inventory"]:
-            self.assertEqual(entry["kind"], "smd_other")
-        self.assertEqual(len(report["stage2_results"]), 4)
-        for res in report["stage2_results"]:
-            self.assertEqual(res["kind"], "smd_other")
-            self.assertEqual(res["status"], pkg.STANDBY_UNSUPPORTED)
-        for p in non_at_paths:
-            self.assertNotIn(p, opened_paths)
-
-        # Verify operator-supplied smd_at_ports override probes smd11 over a PTY.
-        master_fd, slave_fd = os.openpty()
-        slave_path = os.ttyname(slave_fd)
-        smd11_link = os.path.join(self.dev_dir, "smd11")
-        os.symlink(slave_path, smd11_link)
-        stop_srv = threading.Event()
-
-        def _fake_modem_smd11() -> None:
-            buf = b""
-            while not stop_srv.is_set():
-                r, _, _ = select.select([master_fd], [], [], 0.05)
-                if not r:
-                    continue
-                try:
-                    data = os.read(master_fd, 256)
-                except OSError:
-                    break
-                if not data:
-                    break
-                buf += data
-                while b"\n" in buf:
-                    line, buf = buf.split(b"\n", 1)
-                    cmd = line.strip().decode("ascii", "replace").upper()
-                    if cmd == "AT":
-                        os.write(master_fd, b"\r\nOK\r\n")
-                    elif cmd == "ATI":
-                        os.write(master_fd, b"\r\nQUALCOMM MSM8953\r\nOK\r\n")
-                    else:
-                        os.write(master_fd, b"\r\nOK\r\n")
-
-        t = threading.Thread(target=_fake_modem_smd11, daemon=True)
-        t.start()
         try:
-            override_cfg = self._base_config(smd_at_ports=("smd11",))
-            runner2 = probe.ModemCtrlProbe(override_cfg, env={pkg.ENV_OPT_IN: "1"})
-            code2, report2 = runner2.run()
+            cfg_no_targets = self._base_config()
+            with mock.patch("os.open", side_effect=_tracking_open):
+                runner = probe.ModemCtrlProbe(cfg_no_targets, env={pkg.ENV_OPT_IN: "1"})
+                code, report = runner.run()
+
+            self.assertEqual(code, 0)
+            self.assertEqual(report["status"], pkg.STANDBY_OPT_IN_REQUIRED)
+            self.assertEqual(report["stage2_status"], pkg.STANDBY_OPT_IN_REQUIRED)
+            self.assertEqual(report["target_nodes"], [])
+            self.assertEqual(len(report["inventory"]), 5)
+            for entry in report["inventory"]:
+                self.assertEqual(entry["kind"], "smd_char")
+            self.assertEqual(len(report["stage2_results"]), 5)
+            for res in report["stage2_results"]:
+                self.assertEqual(res["kind"], "smd_char")
+                self.assertEqual(res["protocol"], "SKIPPED")
+                self.assertEqual(res["status"], pkg.STANDBY_OPT_IN_REQUIRED)
+            for p in all_smd_paths:
+                self.assertNotIn(p, opened_paths)
+
+            # Now run Stage 2 with explicit target_nodes=(smd7_link,):
+            # opens ONLY smd7_link and skips smd0, smd2, smd3, smdpkt0 with zero os.open().
+            opened_paths.clear()
+            stop_srv = threading.Event()
+
+            def _fake_modem_smd7() -> None:
+                buf = b""
+                while not stop_srv.is_set():
+                    r, _, _ = select.select([master_fd], [], [], 0.05)
+                    if not r:
+                        continue
+                    try:
+                        data = os.read(master_fd, 256)
+                    except OSError:
+                        break
+                    if not data:
+                        break
+                    buf += data
+                    while b"\n" in buf:
+                        line, buf = buf.split(b"\n", 1)
+                        cmd = line.strip().decode("ascii", "replace").upper()
+                        if cmd == "AT":
+                            os.write(master_fd, b"\r\nOK\r\n")
+                        elif cmd == "ATI":
+                            os.write(master_fd, b"\r\nQUALCOMM MSM8953\r\nOK\r\n")
+                        else:
+                            os.write(master_fd, b"\r\nOK\r\n")
+
+            t = threading.Thread(target=_fake_modem_smd7, daemon=True)
+            t.start()
+            try:
+                cfg_smd7 = self._base_config(target_nodes=(smd7_link,))
+                with mock.patch("os.open", side_effect=_tracking_open):
+                    runner2 = probe.ModemCtrlProbe(cfg_smd7, env={pkg.ENV_OPT_IN: "1"})
+                    code2, report2 = runner2.run()
+            finally:
+                stop_srv.set()
+                t.join(timeout=1.0)
         finally:
-            stop_srv.set()
             os.close(master_fd)
             os.close(slave_fd)
-            t.join(timeout=1.0)
 
         self.assertEqual(code2, 0)
         self.assertEqual(report2["status"], "PASS")
-        self.assertEqual(report2["verified_channels"], [smd11_link])
+        self.assertEqual(report2["stage2_status"], "VERIFIED")
+        self.assertEqual(report2["target_nodes"], [smd7_link])
+        self.assertEqual(report2["verified_channels"], [smd7_link])
+        self.assertIn(smd7_link, opened_paths)
+        for p in other_smd_paths:
+            self.assertNotIn(p, opened_paths)
+
+        inv2_by_path = {e["path"]: e for e in report2["inventory"]}
+        self.assertEqual(inv2_by_path[smd7_link]["kind"], "smd_at")
+        for p in other_smd_paths:
+            self.assertEqual(inv2_by_path[p]["kind"], "smd_char")
+
+        res2_by_path = {r["path"]: r for r in report2["stage2_results"]}
+        self.assertEqual(res2_by_path[smd7_link]["status"], "VERIFIED")
+        for p in other_smd_paths:
+            self.assertEqual(res2_by_path[p]["protocol"], "SKIPPED")
+            self.assertEqual(res2_by_path[p]["status"], pkg.STANDBY_OPT_IN_REQUIRED)
 
     # 12. Mid-run /proc holder claim after Stage 1 skips node with STANDBY_NODE_BUSY and zero writes
     def test_mid_run_proc_holder_claim_skips_node_with_zero_writes(self):
@@ -1040,7 +1078,7 @@ class TestModemCtrlProbe(unittest.TestCase):
             return real_probe_at(path, *args, **kwargs)
 
         try:
-            cfg = self._base_config(at_timeout=0.1)
+            cfg = self._base_config(at_timeout=0.1, target_nodes=(smd0, smd7))
             with mock.patch.object(
                 probe, "probe_at_serial_node", side_effect=_claim_smd7_during_smd0
             ):

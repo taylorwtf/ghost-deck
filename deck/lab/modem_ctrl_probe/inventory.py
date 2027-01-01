@@ -15,16 +15,34 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from . import (
     DEFAULT_QMUX_SOCKET_GLOBS,
-    DEFAULT_SMD_AT_PORTS,
     DEFAULT_SMD_GLOBS,
     PROTECTED_HOLDER_NAMES,
 )
 
 
+def normalize_target_nodes(target_nodes: Optional[Sequence[str]]) -> Set[str]:
+    """Normalize an explicit Stage 2 target node allowlist into a path set."""
+    if not target_nodes:
+        return set()
+    return {
+        os.path.normpath(p.strip())
+        for p in target_nodes
+        if isinstance(p, str) and p.strip()
+    }
+
+
+def is_target_node(path: str, target_nodes: Optional[Sequence[str]]) -> bool:
+    """Return True if ``path`` matches an explicitly approved Stage 2 target path."""
+    normalized_targets = normalize_target_nodes(target_nodes)
+    if not normalized_targets:
+        return False
+    return os.path.normpath(path) in normalized_targets
+
+
 def classify_node_kind(
     path: str,
     is_socket: bool = False,
-    smd_at_ports: Optional[Sequence[str]] = None,
+    target_nodes: Optional[Sequence[str]] = None,
 ) -> str:
     """Classify a candidate path into a control-plane channel kind."""
     base = os.path.basename(path)
@@ -35,11 +53,9 @@ def classify_node_kind(
     if base.startswith("at_usb"):
         return "at_usb"
     if base.startswith("smd"):
-        allowed = DEFAULT_SMD_AT_PORTS if smd_at_ports is None else smd_at_ports
-        allowed_bases = {os.path.basename(p.strip()) for p in allowed if p and p.strip()}
-        if base in allowed_bases:
+        if is_target_node(path, target_nodes):
             return "smd_at"
-        return "smd_other"
+        return "smd_char"
     return "unknown"
 
 
@@ -228,10 +244,10 @@ def discover_candidate_paths(
 
 def stat_candidate_node(
     path: str,
-    smd_at_ports: Optional[Sequence[str]] = None,
+    target_nodes: Optional[Sequence[str]] = None,
 ) -> Dict[str, object]:
     """Inspect a candidate path using ``os.lstat`` and ``os.stat`` ONLY (zero opens)."""
-    initial_kind = classify_node_kind(path, smd_at_ports=smd_at_ports)
+    initial_kind = classify_node_kind(path, target_nodes=target_nodes)
     entry: Dict[str, object] = {
         "path": path,
         "realpath": path,
@@ -275,7 +291,7 @@ def stat_candidate_node(
     kind = classify_node_kind(
         path,
         is_socket=(file_type == "socket"),
-        smd_at_ports=smd_at_ports,
+        target_nodes=target_nodes,
     )
     entry["kind"] = kind
     entry["shared_socket"] = kind == "qmux_socket" or file_type == "socket"
@@ -294,7 +310,7 @@ def run_stage1_inventory(
     qmux_socket_globs: Sequence[str] = DEFAULT_QMUX_SOCKET_GLOBS,
     proc_root: str = "/proc",
     self_pid: Optional[int] = None,
-    smd_at_ports: Optional[Sequence[str]] = None,
+    target_nodes: Optional[Sequence[str]] = None,
 ) -> Tuple[List[Dict[str, object]], Dict[str, List[Dict[str, object]]]]:
     """Run Stage 1 passive inventory and ``/proc`` open-FD holder scan.
 
@@ -313,7 +329,7 @@ def run_stage1_inventory(
 
     inventory: List[Dict[str, object]] = []
     for path in paths:
-        node = stat_candidate_node(path, smd_at_ports=smd_at_ports)
+        node = stat_candidate_node(path, target_nodes=target_nodes)
         holders = holders_by_path.get(path, [])
         shared_socket = bool(
             node.get("shared_socket")
