@@ -121,8 +121,13 @@ class TestOperatorAssets(unittest.TestCase):
         self.assertEqual(payload["active"]["video"], "")
         self.assertEqual(payload["active"]["source"], "local")
 
-        # Verify persisted active.json
-        with open(os.path.join(self.assets_dir, "active.json"), "r", encoding="utf-8") as fh:
+        # Verify persisted operator_active.json outside assets/ with 0o600 permissions
+        active_path = os.path.join(self.tmpdir, "operator_active.json")
+        self.assertTrue(os.path.isfile(active_path))
+        self.assertEqual(stat.S_IMODE(os.stat(active_path).st_mode), 0o600)
+        self.assertFalse(os.path.exists(os.path.join(self.assets_dir, "active.json")))
+        self.assertEqual([f for f in os.listdir(self.assets_dir) if f.endswith(".json")], [])
+        with open(active_path, "r", encoding="utf-8") as fh:
             saved = json.load(fh)
         self.assertEqual(saved["portrait"], "/assets/operator_rig.png")
         self.assertEqual(saved["source"], "local")
@@ -167,7 +172,7 @@ class TestOperatorAssets(unittest.TestCase):
         status, _ = self._request("POST", "/api/operator/select", valid_req)
         self.assertEqual(status, 200)
 
-        active_path = os.path.join(self.assets_dir, "active.json")
+        active_path = os.path.join(self.tmpdir, "operator_active.json")
         with open(active_path, "r", encoding="utf-8") as fh:
             before = fh.read()
 
@@ -198,7 +203,7 @@ class TestOperatorAssets(unittest.TestCase):
                 self.assertEqual(fh.read(), before, f"active.json modified by rejected payload {bad!r}")
 
     def test_op_active_falls_back_to_default_on_deleted_or_corrupted_active_json(self):
-        active_path = os.path.join(self.assets_dir, "active.json")
+        active_path = os.path.join(self.tmpdir, "operator_active.json")
 
         cases = [
             # References a deleted portrait file
@@ -339,7 +344,7 @@ class TestOperatorAssets(unittest.TestCase):
             with open(os.path.join(self.assets_dir, fname), "wb") as fh:
                 fh.write(b"RIFF\x00\x00\x00\x00WEBP")
 
-        active_path = os.path.join(self.assets_dir, "active.json")
+        active_path = os.path.join(self.tmpdir, "operator_active.json")
         with open(active_path, "w", encoding="utf-8") as fh:
             json.dump(
                 {
@@ -412,7 +417,7 @@ class TestOperatorAssets(unittest.TestCase):
         self.assertEqual(payload["active"]["portrait"], "/assets/grok_1700000001.png")
         self.assertEqual(payload["active"]["source"], "grok")
 
-        with open(os.path.join(self.assets_dir, "active.json"), "r", encoding="utf-8") as fh:
+        with open(os.path.join(self.tmpdir, "operator_active.json"), "r", encoding="utf-8") as fh:
             saved = json.load(fh)
         self.assertEqual(saved["source"], "grok")
         self.assertEqual(saved["name"], "SCOUT-1")
@@ -533,7 +538,7 @@ class TestOperatorAssets(unittest.TestCase):
             {"name": "OPERATOR_RIG", "portrait": "/assets/operator_rig.png", "video": "", "source": "local"},
         )
         self.assertEqual(status, 200)
-        active_path = os.path.join(self.assets_dir, "active.json")
+        active_path = os.path.join(self.tmpdir, "operator_active.json")
         with open(active_path, "r", encoding="utf-8") as fh:
             before = fh.read()
 
@@ -628,8 +633,9 @@ class TestOperatorAssets(unittest.TestCase):
         with open(os.path.join(self.assets_dir, "operator_hud.webp"), "wb") as fh:
             fh.write(b"RIFF\x00\x00\x00\x00WEBP")
 
-        active_path = os.path.join(self.assets_dir, "active.json")
-        with open(active_path, "w", encoding="utf-8") as fh:
+        # Seed legacy assets/active.json to verify migration + query-string normalization
+        legacy_active_path = os.path.join(self.assets_dir, "active.json")
+        with open(legacy_active_path, "w", encoding="utf-8") as fh:
             json.dump(
                 {
                     "id": "legacy",
@@ -647,6 +653,12 @@ class TestOperatorAssets(unittest.TestCase):
         self.assertEqual(act["name"], "VALKYRIE")
         self.assertEqual(act["portrait"], "/assets/operator_hud.webp")
         self.assertEqual(act["video"], "/assets/operator_splash.mp4")
+
+        # Legacy active.json must have been migrated to private operator_active.json (0o600) and removed
+        private_active_path = os.path.join(self.tmpdir, "operator_active.json")
+        self.assertTrue(os.path.isfile(private_active_path))
+        self.assertEqual(stat.S_IMODE(os.stat(private_active_path).st_mode), 0o600)
+        self.assertFalse(os.path.exists(legacy_active_path))
 
         # Active custom codename should also appear in the roster list
         by_portrait = {item["portrait"]: item for item in payload["items"]}
@@ -668,9 +680,11 @@ class TestOperatorAssets(unittest.TestCase):
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["active"]["name"], "VALKYRIE")
 
-        # roster.json sidecar should persist the custom metadata
-        roster_path = os.path.join(self.assets_dir, "roster.json")
+        # operator_roster.json sidecar should persist outside assets/ with 0o600 permissions
+        roster_path = os.path.join(self.tmpdir, "operator_roster.json")
         self.assertTrue(os.path.isfile(roster_path))
+        self.assertEqual(stat.S_IMODE(os.stat(roster_path).st_mode), 0o600)
+        self.assertFalse(os.path.exists(os.path.join(self.assets_dir, "roster.json")))
         with open(roster_path, "r", encoding="utf-8") as fh:
             roster_data = json.load(fh)
         self.assertEqual(roster_data["/assets/operator_rig.png"]["name"], "VALKYRIE")
@@ -845,7 +859,7 @@ class TestOperatorAssets(unittest.TestCase):
             {"name": "OPERATOR_RIG", "portrait": "/assets/operator_rig.png", "video": "", "source": "local"},
         )
         self.assertEqual(status, 200)
-        active_path = os.path.join(self.assets_dir, "active.json")
+        active_path = os.path.join(self.tmpdir, "operator_active.json")
         with open(active_path, "r", encoding="utf-8") as fh:
             active_before = fh.read()
 
@@ -986,7 +1000,7 @@ class TestOperatorAssets(unittest.TestCase):
             {"name": "OPERATOR_RIG", "portrait": "/assets/operator_rig.png", "video": "", "source": "local"},
         )
         self.assertEqual(status, 200)
-        active_path = os.path.join(self.assets_dir, "active.json")
+        active_path = os.path.join(self.tmpdir, "operator_active.json")
         with open(active_path, "r", encoding="utf-8") as fh:
             active_before = fh.read()
         files_before = set(os.listdir(self.assets_dir))
@@ -1490,11 +1504,11 @@ class TestOperatorAssets(unittest.TestCase):
         self.assertEqual(sel_back["active"]["name"], "RECON01")
         self.assertEqual(sel_back["active"]["portrait"], "/assets/operator_hud.webp")
 
-        with open(os.path.join(self.assets_dir, "active.json"), "r", encoding="utf-8") as fh:
+        with open(os.path.join(self.tmpdir, "operator_active.json"), "r", encoding="utf-8") as fh:
             saved_active = json.load(fh)
         self.assertEqual(saved_active["name"], "RECON01")
 
-        with open(os.path.join(self.assets_dir, "roster.json"), "r", encoding="utf-8") as fh:
+        with open(os.path.join(self.tmpdir, "operator_roster.json"), "r", encoding="utf-8") as fh:
             saved_roster = json.load(fh)
         self.assertEqual(saved_roster["/assets/operator_hud.webp"]["name"], "RECON01")
 
@@ -1518,7 +1532,7 @@ class TestOperatorAssets(unittest.TestCase):
         self.assertTrue(gen_res["ok"])
         self.assertEqual(gen_res["active"]["name"], "NOVA")
 
-        with open(os.path.join(self.assets_dir, "roster.json"), "r", encoding="utf-8") as fh:
+        with open(os.path.join(self.tmpdir, "operator_roster.json"), "r", encoding="utf-8") as fh:
             roster_data = json.load(fh)
         self.assertEqual(roster_data["/assets/operator_hud.webp"]["name"], "RECON01")
 
@@ -1538,8 +1552,8 @@ class TestOperatorAssets(unittest.TestCase):
         with open(os.path.join(self.assets_dir, "operator_hud.webp"), "wb") as fh:
             fh.write(b"RIFF\x00\x00\x00\x00WEBP")
 
-        # Seed active.json with an explicit custom name on operator_hud.webp (no roster.json yet)
-        active_path = os.path.join(self.assets_dir, "active.json")
+        # Seed operator_active.json with an explicit custom name on operator_hud.webp (no roster yet)
+        active_path = os.path.join(self.tmpdir, "operator_active.json")
         with open(active_path, "w", encoding="utf-8") as fh:
             json.dump(
                 {
@@ -1552,7 +1566,7 @@ class TestOperatorAssets(unittest.TestCase):
                 fh,
             )
 
-        # Switch away to operator_rig.png; SHADOW01 must be preserved in roster.json
+        # Switch away to operator_rig.png; SHADOW01 must be preserved in operator_roster.json
         status, _ = self._request(
             "POST",
             "/api/operator/select",
@@ -1570,8 +1584,8 @@ class TestOperatorAssets(unittest.TestCase):
         by_portrait = {item["portrait"]: item for item in list_payload["items"]}
         self.assertEqual(by_portrait["/assets/operator_hud.webp"]["name"], "SHADOW01")
 
-        # Also verify custom active.json name on operator_rig.png survives Grok generation
-        os.unlink(os.path.join(self.assets_dir, "roster.json"))
+        # Also verify custom operator_active.json name on operator_rig.png survives Grok generation
+        os.unlink(os.path.join(self.tmpdir, "operator_roster.json"))
         with open(active_path, "w", encoding="utf-8") as fh:
             json.dump(
                 {
@@ -1619,7 +1633,7 @@ class TestOperatorAssets(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertTrue(sel_rig["ok"])
 
-        roster_path = os.path.join(self.assets_dir, "roster.json")
+        roster_path = os.path.join(self.tmpdir, "operator_roster.json")
         with open(roster_path, "r", encoding="utf-8") as fh:
             roster_before = fh.read()
         roster_data = json.loads(roster_before)
@@ -1631,8 +1645,8 @@ class TestOperatorAssets(unittest.TestCase):
         by_portrait = {item["portrait"]: item for item in list_payload["items"]}
         self.assertEqual(by_portrait["/assets/operator_hud.png"]["name"], "RECON01")
 
-        # Invalid select payload must leave both active.json and roster.json unchanged
-        active_path = os.path.join(self.assets_dir, "active.json")
+        # Invalid select payload must leave both operator_active.json and operator_roster.json unchanged
+        active_path = os.path.join(self.tmpdir, "operator_active.json")
         with open(active_path, "r", encoding="utf-8") as fh:
             active_before = fh.read()
 
@@ -1650,7 +1664,7 @@ class TestOperatorAssets(unittest.TestCase):
             self.assertEqual(fh.read(), roster_before)
 
     def test_select_updates_active_id_across_switches_partial_renames_and_validates_explicit_id(self):
-        active_path = os.path.join(self.assets_dir, "active.json")
+        active_path = os.path.join(self.tmpdir, "operator_active.json")
 
         # Select Grok operator -> id derives from portrait filename stem
         status, payload = self._request(
