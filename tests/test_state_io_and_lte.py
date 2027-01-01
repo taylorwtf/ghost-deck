@@ -372,6 +372,78 @@ class TestStateIoAndLte(unittest.TestCase):
         finally:
             lte_watch.STATE = orig_state
 
+    def test_rotating_jsonl_writer_rejects_symlinks_in_all_modes_and_rotation(self):
+        secret_target = os.path.join(self.tmpdir, "secret.txt")
+        with open(secret_target, "w", encoding="utf-8") as fh:
+            fh.write("DO_NOT_MODIFY\n" * 20)
+
+        for keep_open in (True, False):
+            link_path = os.path.join(self.tmpdir, f"actlog_link_{int(keep_open)}.jsonl")
+            os.symlink(secret_target, link_path)
+            writer = state_io.RotatingJsonlWriter(
+                link_path, max_bytes=64, backup_count=1, keep_open=keep_open
+            )
+            try:
+                with self.assertRaises(OSError):
+                    writer.write_record({"event": "should_fail", "keep_open": keep_open})
+            finally:
+                writer.close()
+
+        # Direct _rotate_unlocked call on a symlink must also fail closed with PermissionError
+        rot_link = os.path.join(self.tmpdir, "rotate_link.jsonl")
+        os.symlink(secret_target, rot_link)
+        rot_writer = state_io.RotatingJsonlWriter(rot_link, max_bytes=64, backup_count=1)
+        try:
+            with self.assertRaises(PermissionError):
+                rot_writer._rotate_unlocked()
+        finally:
+            rot_writer.close()
+
+        # Dangling symlink must also be rejected without creating target
+        dangling_target = os.path.join(self.tmpdir, "nonexistent_target.txt")
+        dangling_link = os.path.join(self.tmpdir, "dangling.jsonl")
+        os.symlink(dangling_target, dangling_link)
+        dangling_writer = state_io.RotatingJsonlWriter(dangling_link, max_bytes=128, keep_open=False)
+        with self.assertRaises(OSError):
+            dangling_writer.write_record({"event": "dangling"})
+        self.assertFalse(os.path.exists(dangling_target))
+
+        with open(secret_target, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "DO_NOT_MODIFY\n" * 20)
+
+    def test_rotating_jsonl_writer_rejects_fifo_without_blocking(self):
+        fifo_path = os.path.join(self.tmpdir, "actlog.fifo")
+        os.mkfifo(fifo_path)
+
+        # Without a reader, O_NONBLOCK must prevent blocking and raise PermissionError
+        for keep_open in (True, False):
+            writer = state_io.RotatingJsonlWriter(
+                fifo_path, max_bytes=256, backup_count=1, keep_open=keep_open
+            )
+            try:
+                with self.assertRaises(PermissionError):
+                    writer.write_record({"event": "fifo_no_reader"})
+            finally:
+                writer.close()
+
+        # With an open reader, fstat(fd) S_ISREG check must still reject the FIFO
+        rfd = os.open(fifo_path, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            writer = state_io.RotatingJsonlWriter(fifo_path, max_bytes=256, keep_open=False)
+            with self.assertRaises(PermissionError):
+                writer.write_record({"event": "fifo_with_reader"})
+        finally:
+            os.close(rfd)
+
+    def test_rotating_jsonl_writer_creates_regular_file_mode_0600(self):
+        log_path = os.path.join(self.tmpdir, "secure.jsonl")
+        writer = state_io.RotatingJsonlWriter(log_path, max_bytes=1024, backup_count=1, keep_open=False)
+        writer.write_record({"ok": True})
+        st = os.lstat(log_path)
+        self.assertEqual(st.st_mode & 0o777, 0o600)
+        with open(log_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(json.loads(fh.read().strip()), {"ok": True})
+
 
 if __name__ == "__main__":
     unittest.main()

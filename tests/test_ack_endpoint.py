@@ -233,6 +233,40 @@ class TestAckEndpoint(unittest.TestCase):
         leftover = [f for f in os.listdir(self.tmpdir) if f.endswith(".tmp")]
         self.assertEqual(leftover, [])
 
+    def test_acks_read_rejects_symlink_without_reading_target(self):
+        target = os.path.join(self.tmpdir, "secret_acks.json")
+        with open(target, "w", encoding="utf-8") as fh:
+            json.dump({"secret-alert": "ACK"}, fh)
+        os.symlink(target, self.acks_file)
+
+        self.assertEqual(deck_server._acks_read_unlocked(), {})
+        status, acks = self._get_acks()
+        self.assertEqual(status, 200)
+        self.assertEqual(acks, {})
+
+    def test_acks_read_rejects_oversized_and_fifo_files(self):
+        orig_max = deck_server.ACKS_MAX_FILE_BYTES
+        try:
+            deck_server.ACKS_MAX_FILE_BYTES = 128
+            oversized_payload = json.dumps({"alert": "A" * 200})
+            with open(self.acks_file, "w", encoding="utf-8") as fh:
+                fh.write(oversized_payload)
+
+            self.assertEqual(deck_server._acks_read_unlocked(), {})
+            status, acks = self._get_acks()
+            self.assertEqual(status, 200)
+            self.assertEqual(acks, {})
+        finally:
+            deck_server.ACKS_MAX_FILE_BYTES = orig_max
+
+        # Non-regular file (FIFO) must fail closed without blocking
+        os.unlink(self.acks_file)
+        os.mkfifo(self.acks_file)
+        self.assertEqual(deck_server._acks_read_unlocked(), {})
+        status, acks = self._get_acks()
+        self.assertEqual(status, 200)
+        self.assertEqual(acks, {})
+
 
 if __name__ == "__main__":
     unittest.main()

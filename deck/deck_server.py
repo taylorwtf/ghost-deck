@@ -994,10 +994,14 @@ def _collect_wifi_with_cached_fallback(now):
 ACKS_FILE = "/data/local/acks.json"
 _ACKS_LOCK = threading.Lock()
 MAX_POST_BYTES = 1_048_576
+ACKS_MAX_FILE_BYTES = 256 * 1024
 ACKS_MAX_BODY_BYTES = 4096
 ACKS_MAX_ID_LEN = 128
 ACKS_MAX_ENTRIES = 1000
 ACKS_ALLOWED_STATES = frozenset(("ACK", "DIS"))
+PERSIST_DECODE_SERVICE_SH = "/data/adb/modules/tb-x704v-stage2/service.sh"
+PERSIST_DECODE_MAX_BYTES = 256 * 1024
+_PERSIST_DECODE_LOCK = threading.Lock()
 GNSS_JSONL = "/data/local/gnss.jsonl"
 ALERTS_JSONL = "/data/local/alerts.jsonl"
 ACTLOG_JSONL = "/data/local/actlog.jsonl"
@@ -1030,12 +1034,43 @@ def append_actlog(record, path=None, max_bytes=None, backup_count=None):
         writer.write_record(record)
 
 def _acks_read_unlocked():
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
     try:
-        with open(ACKS_FILE, "r", encoding="utf-8") as f:
-            data = json.loads(f.read())
+        fd = os.open(ACKS_FILE, flags)
+    except Exception:
+        return {}
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return {}
+        max_bytes = ACKS_MAX_FILE_BYTES
+        if st.st_size > max_bytes:
+            return {}
+        chunks = []
+        total = 0
+        limit = max_bytes + 1
+        while total < limit:
+            chunk = os.read(fd, min(8192, limit - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > max_bytes:
+            return {}
+        data = json.loads(b"".join(chunks).decode("utf-8"))
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 def _acks_write_unlocked(data):
     parent = os.path.dirname(os.path.abspath(ACKS_FILE))
@@ -3398,16 +3433,80 @@ def do_action(p, auth_token=None):
     if a == "persist_decode":
         # idempotently add lte_decode loop launch to module service.sh
         try:
-            sp = "/data/adb/modules/tb-x704v-stage2/service.sh"
-            src = open(sp).read()
-            if "lte_decode" not in src:
-                src += ('\npgrep -f lte_decode >/dev/null || {\n'
-                        "  setsid sh -c 'chroot /data/local/linux /usr/bin/python3 -u /root/deck/lte_decode.py >> /data/local/linux/root/deck/logs/deck.log 2>&1' </dev/null >/dev/null 2>&1 &\n"
-                        '  echo "lte_decode launched pid=$!"\n}\n')
-                open(sp, "w").write(src)
-                evt("CTRL", "service.sh updated: lte_decode boot-launch added")
-                return {"ok": True, "updated": True}
-            return {"ok": True, "updated": False}
+            with _PERSIST_DECODE_LOCK:
+                sp = PERSIST_DECODE_SERVICE_SH
+                rflags = (
+                    os.O_RDONLY
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_NONBLOCK", 0)
+                    | getattr(os, "O_CLOEXEC", 0)
+                )
+                rfd = os.open(sp, rflags)
+                try:
+                    st = os.fstat(rfd)
+                    if not stat.S_ISREG(st.st_mode):
+                        raise PermissionError("Refusing non-regular service.sh: %s" % sp)
+                    mode = stat.S_IMODE(st.st_mode)
+                    max_bytes = PERSIST_DECODE_MAX_BYTES
+                    if st.st_size > max_bytes:
+                        raise ValueError("service.sh exceeds maximum size (%d bytes)" % max_bytes)
+                    chunks = []
+                    total = 0
+                    limit = max_bytes + 1
+                    while total < limit:
+                        chunk = os.read(rfd, min(8192, limit - total))
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                        total += len(chunk)
+                    if total > max_bytes:
+                        raise ValueError("service.sh exceeds maximum size (%d bytes)" % max_bytes)
+                    src = b"".join(chunks).decode("utf-8")
+                finally:
+                    try:
+                        os.close(rfd)
+                    except OSError:
+                        pass
+
+                if "lte_decode" not in src:
+                    src += ('\npgrep -f lte_decode >/dev/null || {\n'
+                            "  setsid sh -c 'chroot /data/local/linux /usr/bin/python3 -u /root/deck/lte_decode.py >> /data/local/linux/root/deck/logs/deck.log 2>&1' </dev/null >/dev/null 2>&1 &\n"
+                            '  echo "lte_decode launched pid=$!"\n}\n')
+                    parent = os.path.dirname(os.path.abspath(sp)) or "."
+                    base = os.path.basename(sp)
+                    tmp = os.path.join(
+                        parent,
+                        f".{base}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp",
+                    )
+                    wflags = (
+                        os.O_WRONLY
+                        | os.O_CREAT
+                        | os.O_EXCL
+                        | getattr(os, "O_NOFOLLOW", 0)
+                        | getattr(os, "O_CLOEXEC", 0)
+                    )
+                    wfd = os.open(tmp, wflags, mode)
+                    try:
+                        try:
+                            os.fchmod(wfd, mode)
+                            wf = os.fdopen(wfd, "w", encoding="utf-8")
+                        except BaseException:
+                            os.close(wfd)
+                            raise
+                        with wf:
+                            wf.write(src)
+                            wf.flush()
+                            os.fsync(wf.fileno())
+                        os.replace(tmp, sp)
+                    except BaseException:
+                        try:
+                            os.unlink(tmp)
+                        except OSError:
+                            pass
+                        raise
+                    evt("CTRL", "service.sh updated: lte_decode boot-launch added")
+                    return {"ok": True, "updated": True}
+                return {"ok": True, "updated": False}
         except Exception as e:
             return {"ok": False, "err": str(e)}
     if a == "selfpull":

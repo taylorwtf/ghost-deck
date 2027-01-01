@@ -747,6 +747,106 @@ class TestDoActionHardening(unittest.TestCase):
 
         self.assertEqual(len(calls), 2)
 
+    def test_persist_decode_atomic_mode_preserving_and_idempotent(self):
+        service_sh = os.path.join(self.tmpdir, "service.sh")
+        with open(service_sh, "w", encoding="utf-8") as fh:
+            fh.write("#!/system/bin/sh\necho boot\n")
+        os.chmod(service_sh, 0o755)
+        orig_ino = os.lstat(service_sh).st_ino
+
+        with mock.patch.object(deck_server, "PERSIST_DECODE_SERVICE_SH", service_sh), \
+             mock.patch.object(deck_server, "evt") as mock_evt:
+            res1 = deck_server.do_action({"action": "persist_decode"}, auth_token=self.token)
+            res2 = deck_server.do_action({"action": "persist_decode"}, auth_token=self.token)
+
+        self.assertEqual(res1, {"ok": True, "updated": True})
+        self.assertEqual(res2, {"ok": True, "updated": False})
+        mock_evt.assert_called_once_with("CTRL", "service.sh updated: lte_decode boot-launch added")
+
+        st = os.lstat(service_sh)
+        self.assertEqual(st.st_mode & 0o777, 0o755)
+        self.assertNotEqual(st.st_ino, orig_ino)
+        with open(service_sh, "r", encoding="utf-8") as fh:
+            body = fh.read()
+        self.assertEqual(body.count("pgrep -f lte_decode"), 1)
+        leftovers = [fn for fn in os.listdir(self.tmpdir) if fn.endswith(".tmp")]
+        self.assertEqual(leftovers, [])
+
+    def test_persist_decode_rejects_symlink_and_oversized_without_modifying_target(self):
+        target = os.path.join(self.tmpdir, "real_service.sh")
+        with open(target, "w", encoding="utf-8") as fh:
+            fh.write("#!/system/bin/sh\necho untouched\n")
+        link_sh = os.path.join(self.tmpdir, "service_link.sh")
+        os.symlink(target, link_sh)
+
+        with mock.patch.object(deck_server, "PERSIST_DECODE_SERVICE_SH", link_sh), \
+             mock.patch.object(deck_server, "evt") as mock_evt:
+            res = deck_server.do_action({"action": "persist_decode"}, auth_token=self.token)
+
+        self.assertFalse(res["ok"])
+        self.assertIn("err", res)
+        mock_evt.assert_not_called()
+        with open(target, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "#!/system/bin/sh\necho untouched\n")
+
+        # Oversized service.sh must also be rejected
+        big_sh = os.path.join(self.tmpdir, "big_service.sh")
+        with open(big_sh, "w", encoding="utf-8") as fh:
+            fh.write("#" * 200)
+        with mock.patch.object(deck_server, "PERSIST_DECODE_SERVICE_SH", big_sh), \
+             mock.patch.object(deck_server, "PERSIST_DECODE_MAX_BYTES", 64), \
+             mock.patch.object(deck_server, "evt") as mock_evt:
+            res_big = deck_server.do_action({"action": "persist_decode"}, auth_token=self.token)
+
+        self.assertFalse(res_big["ok"])
+        self.assertIn("maximum size", res_big["err"])
+        mock_evt.assert_not_called()
+
+    def test_persist_decode_cleans_up_temp_file_on_replace_error(self):
+        service_sh = os.path.join(self.tmpdir, "service.sh")
+        with open(service_sh, "w", encoding="utf-8") as fh:
+            fh.write("#!/system/bin/sh\necho boot\n")
+        os.chmod(service_sh, 0o755)
+
+        with mock.patch.object(deck_server, "PERSIST_DECODE_SERVICE_SH", service_sh), \
+             mock.patch.object(deck_server.os, "replace", side_effect=OSError("replace failed")), \
+             mock.patch.object(deck_server, "evt") as mock_evt:
+            res = deck_server.do_action({"action": "persist_decode"}, auth_token=self.token)
+
+        self.assertFalse(res["ok"])
+        self.assertIn("replace failed", res["err"])
+        mock_evt.assert_not_called()
+        leftovers = [fn for fn in os.listdir(self.tmpdir) if fn.endswith(".tmp")]
+        self.assertEqual(leftovers, [])
+        with open(service_sh, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "#!/system/bin/sh\necho boot\n")
+
+    def test_persist_decode_concurrent_calls_single_update(self):
+        service_sh = os.path.join(self.tmpdir, "service.sh")
+        with open(service_sh, "w", encoding="utf-8") as fh:
+            fh.write("#!/system/bin/sh\necho boot\n")
+        os.chmod(service_sh, 0o750)
+
+        with mock.patch.object(deck_server, "PERSIST_DECODE_SERVICE_SH", service_sh), \
+             mock.patch.object(deck_server, "evt"):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                futs = [
+                    pool.submit(deck_server.do_action, {"action": "persist_decode"}, self.token)
+                    for _ in range(12)
+                ]
+                results = [f.result(timeout=5) for f in futs]
+
+        self.assertTrue(all(r.get("ok") is True for r in results))
+        updated_true = [r for r in results if r.get("updated") is True]
+        updated_false = [r for r in results if r.get("updated") is False]
+        self.assertEqual(len(updated_true), 1)
+        self.assertEqual(len(updated_false), 11)
+        self.assertEqual(os.lstat(service_sh).st_mode & 0o777, 0o750)
+        with open(service_sh, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read().count("pgrep -f lte_decode"), 1)
+        leftovers = [fn for fn in os.listdir(self.tmpdir) if fn.endswith(".tmp")]
+        self.assertEqual(leftovers, [])
+
 
 class TestDoPostSafety(unittest.TestCase):
     def setUp(self):
@@ -930,6 +1030,20 @@ class TestDoPostSafety(unittest.TestCase):
         self.assertEqual(recs[1]["action"], "decode")
         self.assertFalse(recs[1]["result"]["ok"])
         self.assertTrue(recs[1]["result"]["busy"])
+
+    def test_api_action_ignores_symlinked_actlog_without_modifying_target(self):
+        target = os.path.join(self.tmpdir, "protected.txt")
+        with open(target, "w", encoding="utf-8") as fh:
+            fh.write("PROTECTED\n")
+        os.symlink(target, self.actlog_file)
+
+        with mock.patch.object(deck_server, "do_action", return_value={"ok": True}):
+            code, body = self._post_json("/api/action", {"action": "noop"})
+
+        self.assertEqual(code, 200)
+        self.assertEqual(body, {"ok": True})
+        with open(target, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "PROTECTED\n")
 
 
 if __name__ == "__main__":

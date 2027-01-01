@@ -6,6 +6,7 @@ import errno
 import fcntl
 import json
 import os
+import stat
 import threading
 import time
 
@@ -182,10 +183,40 @@ class RotatingJsonlWriter:
             finally:
                 fcntl.flock(fd, fcntl.LOCK_UN)
 
+    def _open_append_nofollow(self):
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_APPEND
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        try:
+            fd = os.open(self.path, flags, 0o600)
+        except OSError as exc:
+            if exc.errno == errno.ENXIO:
+                raise PermissionError(
+                    "Refusing non-regular file: %s" % self.path
+                ) from exc
+            raise
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise PermissionError("Refusing non-regular file: %s" % self.path)
+            fh = os.fdopen(fd, "a", encoding="utf-8")
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        return fh
+
     def _ensure_open_unlocked(self):
         if self._fh is None or self._fh.closed:
             self._ensure_parent()
-            self._fh = open(self.path, "a", encoding="utf-8")
+            self._fh = self._open_append_nofollow()
 
     def _current_size_unlocked(self):
         if self._fh is not None and not self._fh.closed:
@@ -210,7 +241,7 @@ class RotatingJsonlWriter:
     def _rotate_unlocked(self):
         self._close_unlocked()
         if os.path.islink(self.path):
-            return
+            raise PermissionError("Refusing to rotate symlink: %s" % self.path)
         if self.backup_count == 0:
             try:
                 os.unlink(self.path)
@@ -273,7 +304,7 @@ class RotatingJsonlWriter:
                     cur_size = self._current_size_unlocked()
                     if cur_size > 0 and cur_size + encoded_len > self.segment_cap:
                         self._rotate_unlocked()
-                    with open(self.path, "a", encoding="utf-8") as fh:
+                    with self._open_append_nofollow() as fh:
                         fh.write(text)
                         fh.flush()
                 if self._total_bytes_unlocked() > self.max_total_bytes:
