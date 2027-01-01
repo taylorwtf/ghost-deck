@@ -969,7 +969,7 @@ last_export_attempt = None
 EXPORT_RETRY_COOLDOWN = 60.0
 DAEMONS = [os.path.join(DECK, rel) for rel in CORE_DAEMON_REL]
 _REFUSAL_STATE = {}
-_BATTERY_SHED_STATE = {"shed_ui": False, "shed_daemons": False}
+_BATTERY_SHED_STATE = {"shed_ui": False, "shed_daemons": False, "sigterm_pids": set()}
 
 
 def read_battery_capacity(path=None):
@@ -1218,6 +1218,27 @@ def maybe_daily_export(now=None):
     return False
 
 
+def _run_shed_ui_cmds(shed_ui_cmds, refusal_state, log_line):
+    """Run UI shedding Android commands, logging deduplicated refusals on failure."""
+    all_ok = True
+    for cmd in shed_ui_cmds:
+        cmd_str = " ".join(cmd)
+        refusal_key = "battery_shed_ui:" + cmd_str
+        ok, _rc, err_text = _run_android_cmd(cmd)
+        if ok:
+            _clear_refusal(refusal_key, refusal_state)
+        else:
+            all_ok = False
+            _record_refusal(
+                refusal_key,
+                cmd[0],
+                "battery shed_ui command failed (%s): %s" % (cmd_str, err_text),
+                refusal_state,
+                log_line,
+            )
+    return all_ok
+
+
 def _evaluate_battery_shedding(
     base_deck,
     snapshot,
@@ -1229,6 +1250,7 @@ def _evaluate_battery_shedding(
     """Evaluate tiered battery load shedding with in-memory hysteresis (<15 UI, <8 daemons, >=22 restore)."""
     shed_state.setdefault("shed_ui", False)
     shed_state.setdefault("shed_daemons", False)
+    sigterm_pids = shed_state.setdefault("sigterm_pids", set())
 
     cap_path = BATTERY_CAPACITY_PATH if battery_capacity_path is None else battery_capacity_path
     cap, err = read_battery_capacity(cap_path)
@@ -1243,29 +1265,37 @@ def _evaluate_battery_shedding(
         [AM_BIN, "force-stop", KIOSK_PKG],
     )
 
-    if cap < BATTERY_SHED_UI_PCT and not shed_state["shed_ui"]:
-        all_ok = True
+    if cap >= BATTERY_RESTORE_PCT:
         for cmd in shed_ui_cmds:
-            cmd_str = " ".join(cmd)
-            refusal_key = "battery_shed_ui:" + cmd_str
-            ok, _rc, err_text = _run_android_cmd(cmd)
-            if ok:
-                _clear_refusal(refusal_key, refusal_state)
-            else:
-                all_ok = False
-                _record_refusal(
-                    refusal_key,
-                    cmd[0],
-                    "battery shed_ui command failed (%s): %s" % (cmd_str, err_text),
-                    refusal_state,
-                    log_line,
-                )
-        if all_ok:
+            _clear_refusal("battery_shed_ui:" + " ".join(cmd), refusal_state)
+        was_shed = shed_state["shed_ui"] or shed_state["shed_daemons"]
+        shed_state["shed_ui"] = False
+        shed_state["shed_daemons"] = False
+        sigterm_pids.clear()
+        if was_shed:
+            log_line(
+                "[SUP] battery cap=%d%% restore: resuming kiosk and non-critical daemons"
+                % cap
+            )
+        return cap
+
+    if cap < BATTERY_SHED_UI_PCT and not shed_state["shed_ui"]:
+        if _run_shed_ui_cmds(shed_ui_cmds, refusal_state, log_line):
             shed_state["shed_ui"] = True
             log_line(
                 "[SUP] battery cap=%d%% shed_ui: sleep screen + force-stop %s"
                 % (cap, KIOSK_PKG)
             )
+    elif shed_state["shed_ui"]:
+        if is_kiosk_alive(KIOSK_PKG, snapshot):
+            if _run_shed_ui_cmds(shed_ui_cmds, refusal_state, log_line):
+                log_line(
+                    "[SUP] battery cap=%d%% shed_ui re-enforce: sleep screen + force-stop %s"
+                    % (cap, KIOSK_PKG)
+                )
+        else:
+            for cmd in shed_ui_cmds:
+                _clear_refusal("battery_shed_ui:" + " ".join(cmd), refusal_state)
     elif cap >= BATTERY_SHED_UI_PCT:
         for cmd in shed_ui_cmds:
             _clear_refusal("battery_shed_ui:" + " ".join(cmd), refusal_state)
@@ -1273,20 +1303,41 @@ def _evaluate_battery_shedding(
     if cap < BATTERY_SHED_DAEMONS_PCT and not shed_state["shed_daemons"]:
         shed_state["shed_daemons"] = True
         log_line("[SUP] battery cap=%d%% shed_daemons: %s" % (cap, " ".join(SHED_DAEMON_REL)))
+
+    if shed_state["shed_daemons"]:
+        alive_pairs = set()
         for rel in SHED_DAEMON_REL:
             daemon_path = os.path.join(base_deck, rel)
+            norm_path = os.path.normpath(daemon_path)
             for pid in find_python_daemon_pids(daemon_path, snapshot):
-                try:
-                    os.kill(pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                except OSError as exc:
-                    log_line("[SUP] battery shed_daemons failed SIGTERM %s pid=%d: %s" % (rel, pid, exc))
-
-    if cap >= BATTERY_RESTORE_PCT and (shed_state["shed_ui"] or shed_state["shed_daemons"]):
-        shed_state["shed_ui"] = False
-        shed_state["shed_daemons"] = False
-        log_line("[SUP] battery cap=%d%% restore: resuming kiosk and non-critical daemons" % cap)
+                pair = (norm_path, pid)
+                alive_pairs.add(pair)
+                if pair in sigterm_pids:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                        log_line(
+                            "[SUP] battery shed_daemons escalating SIGKILL %s pid=%d"
+                            % (rel, pid)
+                        )
+                    except ProcessLookupError:
+                        pass
+                    except OSError as exc:
+                        log_line(
+                            "[SUP] battery shed_daemons failed SIGKILL %s pid=%d: %s"
+                            % (rel, pid, exc)
+                        )
+                else:
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                        sigterm_pids.add(pair)
+                    except ProcessLookupError:
+                        pass
+                    except OSError as exc:
+                        log_line(
+                            "[SUP] battery shed_daemons failed SIGTERM %s pid=%d: %s"
+                            % (rel, pid, exc)
+                        )
+        sigterm_pids.intersection_update(alive_pairs)
 
     return cap
 
