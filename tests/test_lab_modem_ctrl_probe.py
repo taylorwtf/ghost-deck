@@ -159,7 +159,7 @@ def _start_mock_qmux_server(
                     resp_tlvs = {
                         0x02: _make_qmi_result_tlv(0, 0),
                         0x01: struct.pack("<bB", -75, 0x08),
-                        0x14: struct.pack("<bB", -9, 0x08),
+                        0x16: struct.pack("<bB", -9, 0x08),
                         0x18: struct.pack("<h", -98),
                     }
                 else:
@@ -692,7 +692,7 @@ class TestModemCtrlProbe(unittest.TestCase):
         self.assertTrue(parsed_rev["msm8953_present"])
         self.assertTrue(parsed_rev["mpss_present"])
 
-        # NAS signal strength response
+        # NAS signal strength response (1-byte SINR in TLV 0x14, 2-byte LTE RSRQ in TLV 0x16)
         nas_frame = qmi_qmux.encode_qmux_frame(
             service_type=qmi_qmux.QMI_SVC_NAS,
             client_id=13,
@@ -701,7 +701,8 @@ class TestModemCtrlProbe(unittest.TestCase):
             tlvs={
                 0x02: _make_qmi_result_tlv(0, 0),
                 0x01: struct.pack("<bB", -82, 0x08),
-                0x14: struct.pack("<bB", -11, 0x08),
+                0x14: struct.pack("<B", 8),
+                0x16: struct.pack("<bB", -11, 0x08),
                 0x18: struct.pack("<h", -104),
             },
             qmux_flags=qmi_qmux.QMUX_FLAG_SERVICE,
@@ -721,6 +722,87 @@ class TestModemCtrlProbe(unittest.TestCase):
             qmi_qmux.decode_qmux_frame(b"\x02" + ctl_frame[1:])
         with self.assertRaises(ValueError):
             qmi_qmux.decode_qmux_frame(ctl_frame[:-1])
+
+    def test_parse_nas_signal_strength_rsrq_tlv_0x16_and_edge_cases(self):
+        def _decode_nas(tlvs):
+            frame = qmi_qmux.encode_qmux_frame(
+                service_type=qmi_qmux.QMI_SVC_NAS,
+                client_id=13,
+                txn_id=0x0006,
+                msg_id=qmi_qmux.QMI_NAS_GET_SIGNAL_STRENGTH,
+                tlvs=tlvs,
+                qmux_flags=qmi_qmux.QMUX_FLAG_SERVICE,
+                sdu_flags=qmi_qmux.QMI_SVC_FLAG_RESPONSE,
+            )
+            return qmi_qmux.parse_nas_signal_strength(qmi_qmux.decode_qmux_frame(frame))
+
+        # 1. Spec-compliant response: 1-byte SINR in TLV 0x14 + 2-byte LTE RSRQ in TLV 0x16.
+        parsed_spec = _decode_nas(
+            {
+                0x02: _make_qmi_result_tlv(0, 0),
+                0x01: struct.pack("<bB", -75, 0x08),
+                0x14: struct.pack("<B", 8),
+                0x16: struct.pack("<bB", -9, 0x08),
+                0x18: struct.pack("<h", -98),
+            }
+        )
+        self.assertTrue(parsed_spec["ok"])
+        self.assertEqual(parsed_spec["rssi_dbm"], -75)
+        self.assertEqual(parsed_spec["radio_interface"], "LTE")
+        self.assertEqual(parsed_spec["rsrq_db"], -9)
+        self.assertEqual(parsed_spec["rsrp_dbm"], -98)
+        self.assertEqual(parsed_spec["error_code"], 0)
+
+        # 2. Missing TLV 0x16 with TLV 0x14 present (1-byte SINR or even 2-byte payload):
+        #    must never fall back to TLV 0x14; rsrq_db stays None.
+        parsed_missing_0x16_1b = _decode_nas(
+            {
+                0x02: _make_qmi_result_tlv(0, 0),
+                0x01: struct.pack("<bB", -75, 0x08),
+                0x14: struct.pack("<B", 8),
+            }
+        )
+        self.assertTrue(parsed_missing_0x16_1b["ok"])
+        self.assertEqual(parsed_missing_0x16_1b["rssi_dbm"], -75)
+        self.assertIsNone(parsed_missing_0x16_1b["rsrq_db"])
+
+        parsed_missing_0x16_2b = _decode_nas(
+            {
+                0x02: _make_qmi_result_tlv(0, 0),
+                0x14: struct.pack("<bB", -9, 0x08),
+            }
+        )
+        self.assertFalse(parsed_missing_0x16_2b["ok"])
+        self.assertIsNone(parsed_missing_0x16_2b["rsrq_db"])
+
+        # 3. Truncated TLV 0x16 (< 2 bytes): rsrq_db stays None.
+        parsed_truncated_0x16 = _decode_nas(
+            {
+                0x02: _make_qmi_result_tlv(0, 0),
+                0x01: struct.pack("<bB", -75, 0x08),
+                0x14: struct.pack("<B", 8),
+                0x16: struct.pack("<b", -9),
+            }
+        )
+        self.assertTrue(parsed_truncated_0x16["ok"])
+        self.assertIsNone(parsed_truncated_0x16["rsrq_db"])
+
+        # 4. Non-zero result_code: ok is False and all signal fields remain None.
+        parsed_error = _decode_nas(
+            {
+                0x02: _make_qmi_result_tlv(1, 0x0047),
+                0x01: struct.pack("<bB", -75, 0x08),
+                0x14: struct.pack("<B", 8),
+                0x16: struct.pack("<bB", -9, 0x08),
+                0x18: struct.pack("<h", -98),
+            }
+        )
+        self.assertFalse(parsed_error["ok"])
+        self.assertIsNone(parsed_error["rssi_dbm"])
+        self.assertIsNone(parsed_error["radio_interface"])
+        self.assertIsNone(parsed_error["rsrq_db"])
+        self.assertIsNone(parsed_error["rsrp_dbm"])
+        self.assertEqual(parsed_error["error_code"], 0x0047)
 
     # 7. End-to-end QMI probe over AF_UNIX socket + CID release guarantee
     def test_qmi_unix_socket_end_to_end_and_cid_release_on_success_and_timeout(self):

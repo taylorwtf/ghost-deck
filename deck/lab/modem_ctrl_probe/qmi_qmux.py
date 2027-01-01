@@ -293,8 +293,8 @@ def parse_nas_signal_strength(decoded: Dict[str, object]) -> Dict[str, object]:
         rssi_dbm = sig_val
         radio_interface = NAS_RADIO_INTERFACES.get(rat_code, f"RAT_0x{rat_code:02X}")
 
-    if ok and 0x14 in tlvs and len(tlvs[0x14]) >= 2:
-        rsrq_val, _ = struct.unpack_from("<bB", tlvs[0x14], 0)
+    if ok and 0x16 in tlvs and len(tlvs[0x16]) >= 2:
+        rsrq_val, _ = struct.unpack_from("<bB", tlvs[0x16], 0)
         rsrq_db = rsrq_val
 
     if ok and 0x18 in tlvs and len(tlvs[0x18]) >= 2:
