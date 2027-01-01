@@ -2376,6 +2376,36 @@ def lte_truth(hours=24):
         pass
     return out
 
+BACKLIGHT_BRIGHTNESS_PATH = "/sys/class/leds/lcd-backlight/brightness"
+BACKLIGHT_MAX_BRIGHTNESS_PATH = "/sys/class/leds/lcd-backlight/max_brightness"
+
+
+def _read_backlight_int(path, min_val=0):
+    raw = rd(path)
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    if val < min_val:
+        return None
+    return val
+
+
+def _update_cached_telemetry(guard_state=None, **updates):
+    with LOCK:
+        if _TELEMETRY_SNAPSHOT is None:
+            return
+        for k, v in updates.items():
+            _TELEMETRY_SNAPSHOT[k] = v
+        if guard_state is not None:
+            bat = _TELEMETRY_SNAPSHOT.get("battery")
+            bat_copy = dict(bat) if isinstance(bat, dict) else {}
+            bat_copy["guard"] = guard_state
+            _TELEMETRY_SNAPSHOT["battery"] = bat_copy
+
+
 def _empty_telemetry_snapshot():
     return {
         "ts": time.time(),
@@ -2383,6 +2413,8 @@ def _empty_telemetry_snapshot():
         "tz": time.strftime("%H:%M:%S %Z", time.localtime()),
         "cpu": [],
         "gov": None,
+        "brightness": None,
+        "max_brightness": None,
         "load": None,
         "mem": {},
         "zram": None,
@@ -2468,6 +2500,8 @@ def collect_telemetry_once():
             "tz": time.strftime("%H:%M:%S %Z", time.localtime()),
             "cpu": per,
             "gov": _safe_subsys("gov", lambda: rd("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"), None),
+            "brightness": _safe_subsys("brightness", lambda: _read_backlight_int(BACKLIGHT_BRIGHTNESS_PATH, min_val=0), None),
+            "max_brightness": _safe_subsys("max_brightness", lambda: _read_backlight_int(BACKLIGHT_MAX_BRIGHTNESS_PATH, min_val=1), None),
             "load": _safe_subsys("load", lambda: rd("/proc/loadavg"), None),
             "mem": mem,
             "zram": _safe_subsys("zram", zram_stats, None),
@@ -2889,6 +2923,8 @@ def _reap_failed_guard_proc(proc, *, grace_timeout=0.0, term_timeout=None, kill_
 
 
 def _handle_guard_toggle(value):
+    if value not in ("on", "off"):
+        return {"ok": False, "err": "missing_or_invalid_value"}
     with _GUARD_TOGGLE_LOCK:
         pidf = f"{SENT}/guard-daemon.pid"
         statef = f"{SENT}/guard.state"
@@ -2947,11 +2983,13 @@ def _handle_guard_toggle(value):
                 if not ok:
                     return {"ok": False, "err": err or "failed to write guard.state"}
             evt("CTRL", "guard OFF")
-            return {"ok": True}
+            _update_cached_telemetry(guard_state=_read_guard_state_token(statef) or "off")
+            return {"ok": True, "msg": "guard OFF"}
 
         if pid is not None and _is_guard_pid_alive(pid):
             evt("CTRL", f"guard already running (pid {pid})")
-            return {"ok": True, "pid": pid, "already_running": True}
+            _update_cached_telemetry(guard_state=_read_guard_state_token(statef) or "on")
+            return {"ok": True, "pid": pid, "already_running": True, "msg": f"guard already running (pid {pid})"}
 
         child_env = os.environ.copy()
         child_env["DECK_LAB_POWER_PROFILE"] = "1"
@@ -3012,7 +3050,10 @@ def _handle_guard_toggle(value):
                         LOGGER.warning("failed to record guard pid in %s: %s", pidf, exc)
                     handled_proc = True
                     evt("CTRL", f"guard ON (pid {proc.pid})")
-                    return {"ok": True, "pid": proc.pid}
+                    mode = ready_payload.get("mode") if isinstance(ready_payload, dict) else None
+                    guard_state = (str(mode).strip() if mode else None) or _read_guard_state_token(statef) or "on"
+                    _update_cached_telemetry(guard_state=guard_state)
+                    return {"ok": True, "pid": proc.pid, "msg": f"guard ON (pid {proc.pid})"}
                 rc = proc.poll()
                 _reap_failed_guard_proc(proc)
                 handled_proc = True
@@ -3169,7 +3210,7 @@ def do_action(p, auth_token=None):
     if a == "governor":
         g = p.get("value")
         if g not in ("powersave", "interactive", "performance"):
-            return {"ok": False}
+            return {"ok": False, "err": "missing_or_invalid_value"}
         written = []
         try:
             paths = sorted(glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"))
@@ -3187,7 +3228,8 @@ def do_action(p, auth_token=None):
                 if prev:
                     written.append((c, prev))
             evt("CTRL", f"governor -> {g}")
-            return {"ok": True, "gov": g, "updated": len(paths)}
+            _update_cached_telemetry(gov=g)
+            return {"ok": True, "gov": g, "updated": len(paths), "msg": f"governor -> {g}"}
         except OSError as e:
             rolled_back = 0
             for prev_path, prev_gov in reversed(written):
@@ -3201,17 +3243,25 @@ def do_action(p, auth_token=None):
         except Exception as e:
             return {"ok": False, "err": str(e)}
     if a == "brightness":
+        if "value" not in p:
+            return {"ok": False, "err": "missing_or_invalid_value"}
+        raw_val = p.get("value")
+        if raw_val is None or isinstance(raw_val, bool):
+            return {"ok": False, "err": "missing_or_invalid_value"}
         try:
-            raw_val = p.get("value", 128)
-            if isinstance(raw_val, bool):
-                raise ValueError("invalid brightness value")
             v = int(raw_val)
-            mx = int(rd("/sys/class/leds/lcd-backlight/max_brightness", 255))
+        except (TypeError, ValueError, OverflowError):
+            return {"ok": False, "err": "missing_or_invalid_value"}
+        try:
+            mx = _read_backlight_int(BACKLIGHT_MAX_BRIGHTNESS_PATH, min_val=1)
+            if mx is None:
+                mx = 255
             v = max(10, min(mx, v))
-            with open("/sys/class/leds/lcd-backlight/brightness", "w") as f:
+            with open(BACKLIGHT_BRIGHTNESS_PATH, "w") as f:
                 f.write(str(v))
             evt("CTRL", f"brightness -> {v}/{mx}")
-            return {"ok": True, "v": v}
+            _update_cached_telemetry(brightness=v, max_brightness=mx)
+            return {"ok": True, "v": v, "msg": f"brightness -> {v}/{mx}"}
         except Exception as e:
             return {"ok": False, "err": str(e)}
     if a == "guard_toggle":
@@ -7991,7 +8041,6 @@ KIOSK_SILENCE_TIMEOUT = 300
 KIOSK_WAKE_GRACE_TIMEOUT = 60
 KIOSK_WAKE_GRACE_SECONDS = KIOSK_WAKE_GRACE_TIMEOUT
 KIOSK_CMD_TIMEOUT = 10
-BACKLIGHT_BRIGHTNESS_PATH = "/sys/class/leds/lcd-backlight/brightness"
 
 
 def new_kiosk_watch_state():

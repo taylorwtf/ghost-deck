@@ -387,6 +387,9 @@ a{color:#2dccd3;color:var(--accent-cold);text-decoration:none}
 .pr:hover{background:#121828}
 .actcell{display:inline-block;width:540px;vertical-align:top;margin:0 18px 14px 0}
 .actcell .legend{margin-top:4px}
+.act-state{display:inline-block;margin-left:8px;padding:3px 7px;border:1px solid var(--ui-border-default);border-radius:2px;font-size:0.6875rem;letter-spacing:0.8px;color:#8fa3bf;vertical-align:middle;text-transform:uppercase}
+.act-state.on{border-color:var(--ui-border-active);color:#2dccd3}
+.act-state.warn{border-color:var(--ui-border-warn);color:#ff4d9e;color:var(--accent-hot)}
 #toast{position:absolute;left:50%;bottom:54px;transform:translateX(-50%);background:#121828;border:1px solid #2dccd3;border-radius:2px;
  color:#ffffff;padding:10px 18px;font-size:0.75rem;display:none;z-index:50;max-width:860px;box-shadow:0 12px 32px rgba(0,0,0,.7)}
 body.night #stage > *,body.night #deckAuthOverlay{filter:sepia(0.85) hue-rotate(-35deg) saturate(2.2) brightness(0.9)}
@@ -3029,6 +3032,93 @@ var ACTS=[
  ["guard_toggle","BATTERY GUARD","toggle Stage1 battery guard"],
  ["webhook","TEST WEBHOOK","test webhook or Home Assistant API link"]];
 var ACT_INFLIGHT={};
+var ACT_TELEM=null;
+var ACT_TELEM_REQ=null;
+var ACT_TELEM_TTL=10000;
+var ACT_STATEFUL={brightness:true,governor:true,guard_toggle:true};
+var ACT_GOVS=["powersave","interactive","performance"];
+function isActGuardOn(g){
+ var s=String(g||"").toLowerCase();
+ return s==="on"||s==="charging"||s==="paused"||s==="active";
+}
+function computeActValue(a,telem){
+ var t=(telem&&typeof telem==="object")?telem:null;
+ if(a==="governor"){
+  var cur=(t&&typeof t.gov==="string")?t.gov.trim().toLowerCase():"";
+  var idx=ACT_GOVS.indexOf(cur);
+  return ACT_GOVS[(idx+1)%ACT_GOVS.length];
+ }
+ if(a==="brightness"){
+  var mx=(t&&typeof t.max_brightness==="number"&&isFinite(t.max_brightness)&&t.max_brightness>0)?Math.round(t.max_brightness):255;
+  var floor=Math.min(mx,Math.max(10,Math.round(mx*0.1)));
+  var step=Math.max(1,Math.round(mx*0.2));
+  var curB=(t&&typeof t.brightness==="number"&&isFinite(t.brightness))?Math.round(t.brightness):null;
+  if(curB===null)return Math.min(mx,Math.max(floor,Math.round(mx*0.5)));
+  if(curB>=mx)return floor;
+  return Math.min(mx,curB+step);
+ }
+ if(a==="guard_toggle"){
+  var g=(t&&t.battery&&typeof t.battery==="object"&&typeof t.battery.guard==="string")?t.battery.guard:"";
+  return isActGuardOn(g)?"off":"on";
+ }
+ return undefined;
+}
+function updateActStateBadges(){
+ var g=$("actGrid");
+ if(!g)return;
+ var t=(ACT_TELEM&&typeof ACT_TELEM==="object")?ACT_TELEM:null;
+ var elGov=g.querySelector('[data-act-state="governor"]');
+ if(elGov){
+  var gov=(t&&typeof t.gov==="string"&&t.gov.trim())?t.gov.trim():"";
+  elGov.textContent=gov?gov.toUpperCase():(t?"STANDBY":"--");
+  elGov.className="act-state"+(gov?" on":"");
+ }
+ var elBri=g.querySelector('[data-act-state="brightness"]');
+ if(elBri){
+  if(t&&typeof t.brightness==="number"&&isFinite(t.brightness)){
+   var mx=(typeof t.max_brightness==="number"&&isFinite(t.max_brightness)&&t.max_brightness>0)?t.max_brightness:255;
+   var pct=Math.round((t.brightness/mx)*100);
+   elBri.textContent=Math.round(t.brightness)+"/"+Math.round(mx)+" ("+pct+"%)";
+   elBri.className="act-state on";
+  }else{
+   elBri.textContent=t?"STANDBY":"--";
+   elBri.className="act-state";
+  }
+ }
+ var elGrd=g.querySelector('[data-act-state="guard_toggle"]');
+ if(elGrd){
+  var grd=(t&&t.battery&&typeof t.battery==="object"&&typeof t.battery.guard==="string"&&t.battery.guard.trim())?t.battery.guard.trim():"";
+  if(grd){
+   elGrd.textContent=grd.toUpperCase();
+   elGrd.className="act-state"+(isActGuardOn(grd)?" on":(grd.toLowerCase()==="standby"?" warn":""));
+  }else{
+   elGrd.textContent=t?"STANDBY":"--";
+   elGrd.className="act-state";
+  }
+ }
+}
+function fetchActTelemetry(force){
+ if(!force&&ACT_TELEM_REQ)return ACT_TELEM_REQ;
+ _LAST_FETCH.telemetry=Date.now();
+ var p=fetch("/api/telemetry").then(function(r){
+  if(!r.ok)throw new Error("HTTP "+r.status);
+  return r.json();
+ }).then(function(d){
+  if(ACT_TELEM_REQ===p)ACT_TELEM_REQ=null;
+  if(!d||typeof d!=="object"){_LAST_FETCH.telemetry=0;updateActStateBadges();return null;}
+  ACT_TELEM=d;
+  _LAST_FETCH.telemetry=Date.now();
+  updateActStateBadges();
+  return d;
+ }).catch(function(){
+  if(ACT_TELEM_REQ===p)ACT_TELEM_REQ=null;
+  _LAST_FETCH.telemetry=0;
+  updateActStateBadges();
+  return null;
+ });
+ ACT_TELEM_REQ=p;
+ return p;
+}
 function setActBusy(a,busy){
  var g=$("actGrid");
  if(!g)return;
@@ -3046,12 +3136,26 @@ function setActBusy(a,busy){
  }
 }
 function act(a,label){
- if(a==="decode"&&ACT_INFLIGHT[a])return;
- if(a==="decode"){ACT_INFLIGHT[a]=true;setActBusy(a,true);}
- function finish(){if(a==="decode"){delete ACT_INFLIGHT[a];setActBusy(a,false);}}
- fetch("/api/action",{method:"POST",headers:{"Content-Type":"application/json"},
-  body:JSON.stringify({action:a})}).then(function(r){return r.json()}).then(function(d){
-  finish();
+ var trackBusy=(a==="decode"||!!ACT_STATEFUL[a]);
+ if(trackBusy&&ACT_INFLIGHT[a])return;
+ if(trackBusy){ACT_INFLIGHT[a]=true;setActBusy(a,true);}
+ function finish(){if(trackBusy){delete ACT_INFLIGHT[a];setActBusy(a,false);}}
+ var prep;
+ if(ACT_STATEFUL[a]){
+  prep=(!ACT_TELEM||_isStale("telemetry",ACT_TELEM_TTL))?fetchActTelemetry(true):Promise.resolve(ACT_TELEM);
+ }else{
+  prep=Promise.resolve(null);
+ }
+ prep.then(function(telem){
+  var payload={action:a};
+  if(ACT_STATEFUL[a]){
+   payload.value=computeActValue(a,telem||ACT_TELEM);
+  }
+  return fetch("/api/action",{method:"POST",headers:{"Content-Type":"application/json"},
+   body:JSON.stringify(payload)});
+ }).then(function(r){
+  return r.json().then(function(d){return d;},function(){return {ok:false,err:"HTTP "+r.status};});
+ }).then(function(d){
   var errN=(d&&d.errors&&typeof d.errors==="object")?Object.keys(d.errors).length:0;
   var ok=d&&d.ok!==false;
   var msg;
@@ -3065,6 +3169,10 @@ function act(a,label){
   toast(label+": "+msg);
   if(typeof drawACTLog==="function")drawACTLog();
   if(a==="export"&&ok&&typeof loadExports==="function")loadExports();
+  if(ACT_STATEFUL[a]){
+   return fetchActTelemetry(true).then(function(){finish();},function(){finish();});
+  }
+  finish();
  }).catch(function(e){finish();toast(label+": network error "+e);});}
 var TOAST_TIMER=null;
 function toast(t){var el=$("toast");el.textContent=t;el.style.display="block";
@@ -3073,9 +3181,11 @@ function toast(t){var el=$("toast");el.textContent=t;el.style.display="block";
 function renderActs(){if($("actGrid").childNodes.length)return;
  var h="";for(var i=0;i<ACTS.length;i++){
   var cls=(ACTS[i][0]==="baseline")?"btn warn":"btn";
-  h+='<div class="actcell"><span class="'+cls+'" data-a="'+ACTS[i][0]+'" data-label="'+ACTS[i][1]+'">'+ACTS[i][1]+'</span>'+
+  var badge=ACT_STATEFUL[ACTS[i][0]]?('<span class="act-state" data-act-state="'+ACTS[i][0]+'">--</span>'):"";
+  h+='<div class="actcell"><span class="'+cls+'" data-a="'+ACTS[i][0]+'" data-label="'+ACTS[i][1]+'">'+ACTS[i][1]+'</span>'+badge+
    '<div class="legend">'+ACTS[i][2]+'</div></div>';}
  $("actGrid").innerHTML=h;
+ updateActStateBadges();
  var g=$("actGrid");
  g.onclick=function(ev){var t=ev.target;
   while(t&&t!==g&&!t.getAttribute("data-a"))t=t.parentNode;
@@ -3111,6 +3221,8 @@ function refreshStaleEndpoints(v){
   if(_isStale("ins",60000))fetchINS();
  }else if(v==="graph"){
   if(HISTS_MINS<1440||_isStale("fm",30000))fm(v);
+ }else if(v==="act"){
+  if(_isStale("telemetry",ACT_TELEM_TTL))fetchActTelemetry();
  }
 }
 function setView(v){VIEW=v;var i,tabs=document.querySelectorAll(".tab"),tabsBar=$("tabs"),activeTab=null;
@@ -4047,6 +4159,7 @@ function drawACTLog(){
  }).catch(function(){if(!failed)_actLogErr(0);});
 }
 setTimeout(function(){if(!document.hidden&&VIEW==="act")drawACTLog();},2500);
+setTimeout(function(){if(!document.hidden&&VIEW==="act"&&_isStale("telemetry",ACT_TELEM_TTL))fetchActTelemetry();},2500);
 function _fpProvErr(status){
  _LAST_FETCH.fpProv=0;
  var el=$("fpProv");

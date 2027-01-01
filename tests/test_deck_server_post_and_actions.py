@@ -149,7 +149,7 @@ class TestDoActionHardening(unittest.TestCase):
              mock.patch.object(deck_server.subprocess, "run") as mock_run, \
              mock.patch.object(deck_server, "_is_guard_pid_alive", return_value=True):
             res = deck_server.do_action({"action": "guard_toggle", "value": "on"}, auth_token=self.token)
-        self.assertEqual(res, {"ok": True, "pid": 5432})
+        self.assertEqual(res, {"ok": True, "pid": 5432, "msg": "guard ON (pid 5432)"})
         mock_run.assert_not_called()
         mock_popen.assert_called_once()
         args, kwargs = mock_popen.call_args
@@ -172,7 +172,7 @@ class TestDoActionHardening(unittest.TestCase):
              mock.patch.object(deck_server.os, "kill") as mock_kill, \
              mock.patch.object(deck_server.subprocess, "Popen") as mock_popen:
             res = deck_server.do_action({"action": "guard_toggle", "value": "off"}, auth_token=self.token)
-        self.assertEqual(res, {"ok": True})
+        self.assertEqual(res, {"ok": True, "msg": "guard OFF"})
         mock_kill.assert_called_once_with(4321, signal.SIGTERM)
         mock_popen.assert_not_called()
         with open(pidf, "r", encoding="utf-8") as f:
@@ -207,7 +207,7 @@ class TestDoActionHardening(unittest.TestCase):
              mock.patch.object(deck_server, "evt") as mock_evt:
             res_ok = deck_server.do_action({"action": "guard_toggle", "value": "off"}, auth_token=self.token)
 
-        self.assertEqual(res_ok, {"ok": True})
+        self.assertEqual(res_ok, {"ok": True, "msg": "guard OFF"})
         mock_restore_ok.assert_called_once()
         mock_evt.assert_called_once_with("CTRL", "guard OFF")
         with open(statef, "r", encoding="utf-8") as f:
@@ -220,7 +220,7 @@ class TestDoActionHardening(unittest.TestCase):
         with mock.patch.object(deck_server.glob, "glob", return_value=[gov_file]), \
              mock.patch.object(deck_server, "evt") as mock_evt:
             res = deck_server.do_action({"action": "governor", "value": "powersave"}, auth_token=self.token)
-        self.assertEqual(res, {"ok": True, "gov": "powersave", "updated": 1})
+        self.assertEqual(res, {"ok": True, "gov": "powersave", "updated": 1, "msg": "governor -> powersave"})
         mock_evt.assert_called_once_with("CTRL", "governor -> powersave")
         with open(gov_file, "r", encoding="utf-8") as f:
             self.assertEqual(f.read(), "powersave")
@@ -245,7 +245,7 @@ class TestDoActionHardening(unittest.TestCase):
         with mock.patch.object(deck_server.glob, "glob") as mock_glob, \
              mock.patch.object(deck_server, "evt") as mock_evt:
             res = deck_server.do_action({"action": "governor", "value": "invalid"}, auth_token=self.token)
-        self.assertEqual(res, {"ok": False})
+        self.assertEqual(res, {"ok": False, "err": "missing_or_invalid_value"})
         mock_glob.assert_not_called()
         mock_evt.assert_not_called()
 
@@ -259,7 +259,7 @@ class TestDoActionHardening(unittest.TestCase):
         with mock.patch.object(deck_server.glob, "glob", return_value=[cpu2, cpu0, cpu1]), \
              mock.patch.object(deck_server, "evt") as mock_evt:
             res = deck_server.do_action({"action": "governor", "value": "performance"}, auth_token=self.token)
-        self.assertEqual(res, {"ok": True, "gov": "performance", "updated": 3})
+        self.assertEqual(res, {"ok": True, "gov": "performance", "updated": 3, "msg": "governor -> performance"})
         mock_evt.assert_called_once_with("CTRL", "governor -> performance")
         for path in (cpu0, cpu1, cpu2):
             with open(path, "r", encoding="utf-8") as f:
@@ -368,7 +368,7 @@ class TestDoActionHardening(unittest.TestCase):
         with mock.patch.object(deck_server, "rd", return_value="200"), \
              mock.patch("builtins.open", side_effect=_fake_open):
             res = deck_server.do_action({"action": "brightness", "value": 999}, auth_token=self.token)
-        self.assertEqual(res, {"ok": True, "v": 200})
+        self.assertEqual(res, {"ok": True, "v": 200, "msg": "brightness -> 200/200"})
         with open(bright_file, "r", encoding="utf-8") as f:
             self.assertEqual(f.read(), "200")
 
