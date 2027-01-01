@@ -7757,6 +7757,59 @@ class TestRfmapNumericAndCliBoundaryValidation(unittest.TestCase):
             ],
         )
 
+    def test_rfmap_live_paths_reuse_rssi_sampler_and_bssid_rolling_stats(self) -> None:
+        from deck.lab.wifi_motion_lab import BssidRollingStats, RssiSampler
+
+        b_live = "aa:bb:cc:dd:ee:01"
+        stub = _StubWpaSignalClient(
+            scan_results=[
+                ([{"bssid": b_live, "rssi_dbm": -64.0}], None),
+                ([{"bssid": b_live, "rssi_dbm": -56.0}], None),
+            ]
+        )
+        with rfmap_live_wpa.LiveWpaSampler(
+            client=stub,
+            min_scan_interval_s=0.0,
+            scan_settle_s=0.0,
+        ) as sampler:
+            self.assertIsInstance(sampler.rssi_sampler, RssiSampler)
+            self.assertIsInstance(sampler.rssi_sampler.rolling_stats, BssidRollingStats)
+            self.assertIs(sampler._windows, sampler.rssi_sampler.rolling_stats.windows)
+            obs1, _ts1 = sampler()
+            obs2, _ts2 = sampler()
+            assert obs1 is not None and obs2 is not None
+            self.assertEqual(obs1[b_live]["variance_dbm2"], 0.0)
+            self.assertAlmostEqual(obs2[b_live]["rssi_dbm"], -60.0)
+            self.assertAlmostEqual(obs2[b_live]["variance_dbm2"], 16.0)
+        self.assertTrue(sampler.closed)
+        self.assertTrue(sampler.rssi_sampler.closed)
+        self.assertEqual(stub.close_calls, 1)
+
+        # Verify collect_live_wpa_frames() invokes RssiSampler.sample_multi_bssid() and closes on exit
+        stub_cal = _StubWpaSignalClient(
+            scan_results=[
+                ([{"bssid": b_live, "rssi_dbm": -61.0}], None),
+            ]
+        )
+        orig_sample_multi = RssiSampler.sample_multi_bssid
+        with mock.patch.object(
+            RssiSampler,
+            "sample_multi_bssid",
+            autospec=True,
+            side_effect=orig_sample_multi,
+        ) as spy_multi:
+            frames = rfmap_calibrate.collect_live_wpa_frames(
+                samples=1,
+                interval_s=0.0,
+                min_scan_interval_s=0.0,
+                scan_settle_s=0.0,
+                wpa_client=stub_cal,
+                sleep_fn=lambda _s: None,
+            )
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(spy_multi.call_count, 1)
+        self.assertEqual(stub_cal.close_calls, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

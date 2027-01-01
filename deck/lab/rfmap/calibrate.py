@@ -46,7 +46,11 @@ from deck.lab.rfmap.live_wpa import (
     DEFAULT_MIN_SCAN_INTERVAL_S,
     DEFAULT_SCAN_SETTLE_S,
     FATAL_WPA_ERRORS,
-    LiveWpaSampler,
+)
+from deck.lab.wifi_motion_lab import (
+    DEFAULT_SCAN_INTERVAL_S,
+    RssiSampler,
+    WpaSignalClient,
 )
 from deck.lab.rfmap.model import (
     DEFAULT_MIN_CALIBRATION_SAMPLES,
@@ -183,23 +187,41 @@ def collect_live_wpa_frames(
     )
     scan_settle = require_non_negative_float(scan_settle_s, "scan_settle_s")
     frames: List[Dict[str, Any]] = []
-    with LiveWpaSampler(
-        sock_path=sock_path,
-        min_scan_interval_s=min_scan_interval,
-        scan_settle_s=scan_settle,
-        client=wpa_client,
+    client = (
+        wpa_client if wpa_client is not None else WpaSignalClient(sock_path=sock_path)
+    )
+    with RssiSampler(
+        wpa_client=client,
+        scan_interval_s=(
+            min_scan_interval if min_scan_interval > 0.0 else DEFAULT_SCAN_INTERVAL_S
+        ),
         monotonic_fn=monotonic_fn,
-        time_fn=time_fn,
-        sleep_fn=sleep_fn,
     ) as sampler:
-        if sampler.min_scan_interval_s > 0.0:
-            delay = max(delay, sampler.min_scan_interval_s)
+        if min_scan_interval > 0.0:
+            delay = max(delay, min_scan_interval)
         for idx in range(count):
-            frame = sampler.sample_frame()
-            if sampler.last_error in FATAL_WPA_ERRORS:
+            reading, err = sampler.sample_multi_bssid(
+                min_scan_interval_s=min_scan_interval,
+                scan_settle_s=scan_settle,
+                sleep_fn=sleep_fn,
+                allow_cached=False,
+                fail_on_scan_error=True,
+                update_rolling_stats=False,
+            )
+            if err in FATAL_WPA_ERRORS:
                 break
-            if frame is not None:
-                frames.append(frame)
+            rows = (
+                reading.get("ambient_bssids")
+                if err is None and isinstance(reading, dict)
+                else None
+            )
+            if rows:
+                frames.append(
+                    {
+                        "ts": float(time_fn()),
+                        "ambient_bssids": rows,
+                    }
+                )
             if idx + 1 < count and delay > 0.0:
                 sleep_fn(delay)
     return frames

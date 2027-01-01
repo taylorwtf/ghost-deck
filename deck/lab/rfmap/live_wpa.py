@@ -17,14 +17,21 @@ Wraps ``WpaSignalClient`` from ``deck/lab/wifi_motion_lab.py`` with:
 
 from __future__ import annotations
 
-import collections
 import sys
 import time
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
-from deck.lab.rfmap.model import is_valid_rssi, normalize_bssid
-from deck.lab.wifi_motion_lab import WpaSignalClient
+from deck.lab.wifi_motion_lab import (
+    BssidRollingStats,
+    DEFAULT_BSSID_MAX_TRACKED,
+    DEFAULT_BSSID_WINDOW_MAX_AGE_S,
+    DEFAULT_BSSID_WINDOW_MAX_SAMPLES,
+    DEFAULT_SCAN_INTERVAL_S,
+    FATAL_WPA_SCAN_ERRORS,
+    RssiSampler,
+    WpaSignalClient,
+)
 
 try:
     from deck.lab.validation import (
@@ -44,23 +51,17 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
 
 DEFAULT_MIN_SCAN_INTERVAL_S = 2.0
 DEFAULT_SCAN_SETTLE_S = 1.5
-DEFAULT_WINDOW_MAX_SAMPLES = 10
-DEFAULT_WINDOW_MAX_AGE_S = 30.0
-DEFAULT_MAX_TRACKED_BSSIDS = 256
+DEFAULT_WINDOW_MAX_SAMPLES = DEFAULT_BSSID_WINDOW_MAX_SAMPLES
+DEFAULT_WINDOW_MAX_AGE_S = DEFAULT_BSSID_WINDOW_MAX_AGE_S
+DEFAULT_MAX_TRACKED_BSSIDS = DEFAULT_BSSID_MAX_TRACKED
 DEFAULT_ONCE_SAMPLES = 3
 DEFAULT_ONCE_INTERVAL_S = DEFAULT_MIN_SCAN_INTERVAL_S
 
-FATAL_WPA_ERRORS = frozenset(
-    {
-        "WPA_SOCKET_MOUNT_MISSING",
-        "WPA_CTRL_UNRESPONSIVE",
-        "WPA_CTRL_TRUNCATED",
-    }
-)
+FATAL_WPA_ERRORS = FATAL_WPA_SCAN_ERRORS
 
 
 class LiveWpaSampler:
-    """Context-managed live ``wpa_supplicant`` sampler with bounded RSSI variance window."""
+    """Context-managed live ``wpa_supplicant`` sampler backed by ``RssiSampler``."""
 
     def __init__(
         self,
@@ -96,15 +97,28 @@ class LiveWpaSampler:
         self._client: Any = (
             client if client is not None else WpaSignalClient(sock_path=sock_path)
         )
+        self._rolling_stats = BssidRollingStats(
+            max_samples=self.window_max_samples,
+            max_age_s=self.window_max_age_s,
+            max_tracked_bssids=self.max_tracked_bssids,
+        )
+        self._rssi_sampler = RssiSampler(
+            wpa_client=self._client,
+            scan_interval_s=(
+                self.min_scan_interval_s
+                if self.min_scan_interval_s > 0.0
+                else DEFAULT_SCAN_INTERVAL_S
+            ),
+            monotonic_fn=monotonic_fn,
+            rolling_stats=self._rolling_stats,
+        )
         self._monotonic = monotonic_fn
         self._time = time_fn
         self._sleep = sleep_fn
 
-        self._last_scan_mono: Optional[float] = None
         self._last_fresh_scan_ts: Optional[float] = None
         self._last_obs: Optional[Dict[str, Dict[str, float]]] = None
-        self._windows: Dict[str, Deque[Tuple[float, float]]] = {}
-        self._closed = False
+        self._windows: Dict[str, Deque[Tuple[float, float]]] = self._rolling_stats.windows
         self.last_error: Optional[str] = None
 
     @property
@@ -112,42 +126,23 @@ class LiveWpaSampler:
         return self._client
 
     @property
+    def rssi_sampler(self) -> RssiSampler:
+        return self._rssi_sampler
+
+    @property
     def closed(self) -> bool:
-        return self._closed
+        return self._rssi_sampler.closed
 
     def close(self) -> None:
         """Close the underlying wpa_supplicant control socket idempotently."""
-        if self._closed:
-            return
-        self._closed = True
-        if self._client is not None:
-            self._client.close()
+        self._rssi_sampler.close()
 
     def __enter__(self) -> "LiveWpaSampler":
+        self._rssi_sampler.__enter__()
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        self.close()
-
-    def _maybe_trigger_scan(self, now_mono: float) -> Tuple[bool, Optional[str]]:
-        """Trigger an active SCAN command if min_scan_interval_s has elapsed.
-
-        Returns ``(triggered, error)`` where ``triggered`` is True only when a
-        fresh scan (or in-progress ``FAIL-BUSY`` scan) was accepted.
-        """
-        due = (
-            self._last_scan_mono is None
-            or (now_mono - self._last_scan_mono) >= self.min_scan_interval_s
-        )
-        if not due:
-            return False, None
-        self._last_scan_mono = now_mono
-        ok, scan_err = self._client.trigger_scan()
-        if scan_err is not None:
-            return False, scan_err
-        if not ok:
-            return False, "WPA_SCAN_FAIL"
-        return True, None
+        self._rssi_sampler.__exit__(exc_type, exc, tb)
 
     def fetch_scan_rows(
         self,
@@ -158,20 +153,23 @@ class LiveWpaSampler:
         ``min_scan_interval_s``, returns ``(None, None, False)`` without
         reading stale cached results.
         """
-        now_mono = float(self._monotonic())
-        triggered, scan_err = self._maybe_trigger_scan(now_mono)
-        if scan_err is not None:
-            self.last_error = scan_err
-            return None, scan_err, False
-        if not triggered:
+        reading, err = self._rssi_sampler.sample_multi_bssid(
+            min_scan_interval_s=self.min_scan_interval_s,
+            scan_settle_s=self.scan_settle_s,
+            sleep_fn=self._sleep,
+            allow_cached=False,
+            fail_on_scan_error=True,
+            update_rolling_stats=False,
+        )
+        if err == "SCAN_INTERVAL_WAIT":
             return None, None, False
+        if err is not None:
+            self.last_error = err
+            return None, err, False
 
-        if self.scan_settle_s > 0.0:
-            self._sleep(self.scan_settle_s)
-
-        rows, res_err = self._client.query_scan_results()
-        if res_err is not None or not rows:
-            self.last_error = res_err or "WPA_SCAN_RESULTS_EMPTY"
+        rows = reading.get("ambient_bssids") if isinstance(reading, dict) else None
+        if not rows:
+            self.last_error = "WPA_SCAN_RESULTS_EMPTY"
             return None, self.last_error, False
 
         self.last_error = None
@@ -187,92 +185,38 @@ class LiveWpaSampler:
             "ambient_bssids": rows,
         }
 
-    def _prune_windows(self, now_mono: float) -> None:
-        """Drop expired samples and cap total tracked BSSIDs for bounded RSS."""
-        cutoff = now_mono - self.window_max_age_s
-        stale_bssids: List[str] = []
-        for bssid, buf in self._windows.items():
-            while buf and buf[0][0] < cutoff:
-                buf.popleft()
-            if not buf:
-                stale_bssids.append(bssid)
-        for bssid in stale_bssids:
-            del self._windows[bssid]
-
-        if len(self._windows) > self.max_tracked_bssids:
-            excess = len(self._windows) - self.max_tracked_bssids
-            evict = sorted(
-                self._windows.items(),
-                key=lambda item: (
-                    item[1][-1][0],
-                    sum(x for _t, x in item[1]) / len(item[1]),
-                    len(item[1]),
-                    item[0],
-                ),
-            )[:excess]
-            for bssid, _buf in evict:
-                del self._windows[bssid]
-
     def sample_observations(
         self,
     ) -> Tuple[Optional[Dict[str, Dict[str, float]]], Optional[float]]:
         """Collect one live scan and return sliding-window mean & variance per BSSID."""
-        rows, err, fresh = self.fetch_scan_rows()
+        reading, err = self._rssi_sampler.sample_multi_bssid(
+            min_scan_interval_s=self.min_scan_interval_s,
+            scan_settle_s=self.scan_settle_s,
+            sleep_fn=self._sleep,
+            allow_cached=False,
+            fail_on_scan_error=True,
+            update_rolling_stats=True,
+        )
+        if err == "SCAN_INTERVAL_WAIT":
+            return self._last_obs, self._last_fresh_scan_ts
         if err is not None:
+            self.last_error = err
             if err in FATAL_WPA_ERRORS:
                 return None, None
             return self._last_obs, self._last_fresh_scan_ts
-        if not fresh or not rows:
+
+        rows = reading.get("ambient_bssids") if isinstance(reading, dict) else None
+        if not rows:
+            self.last_error = "WPA_SCAN_RESULTS_EMPTY"
             return self._last_obs, self._last_fresh_scan_ts
 
-        now_mono = float(self._monotonic())
-        now_ts = float(self._time())
-
-        # Deduplicate within a single scan frame (keep strongest valid RSSI per BSSID)
-        frame_rssi: Dict[str, float] = {}
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            bssid = normalize_bssid(row.get("bssid"))
-            rssi = row.get("rssi_dbm")
-            if bssid and is_valid_rssi(rssi):
-                val = float(rssi)
-                prev = frame_rssi.get(bssid)
-                if prev is None or val > prev:
-                    frame_rssi[bssid] = val
-
-        if not frame_rssi:
+        obs = reading.get("bssid_stats") if isinstance(reading, dict) else None
+        if not obs:
             self.last_error = "WPA_NO_VALID_RSSI"
             return self._last_obs, self._last_fresh_scan_ts
 
-        cutoff = now_mono - self.window_max_age_s
-        obs: Dict[str, Dict[str, float]] = {}
-        for bssid, rssi_val in frame_rssi.items():
-            buf = self._windows.get(bssid)
-            if buf is None:
-                buf = collections.deque(maxlen=self.window_max_samples)
-                self._windows[bssid] = buf
-            buf.append((now_mono, rssi_val))
-            while buf and buf[0][0] < cutoff:
-                buf.popleft()
-
-            n = len(buf)
-            if n == 0:
-                continue
-            mean = sum(x for _t, x in buf) / n
-            if n >= 2:
-                var = sum((x - mean) ** 2 for _t, x in buf) / n
-            else:
-                # Strict ZERO-MOCK: never fabricate variance with fewer than 2 real samples
-                var = 0.0
-            obs[bssid] = {
-                "rssi_dbm": mean,
-                "variance_dbm2": var,
-            }
-
-        self._prune_windows(now_mono)
-        if not obs:
-            return self._last_obs, self._last_fresh_scan_ts
+        now_ts = float(self._time())
+        self.last_error = None
         self._last_obs = obs
         self._last_fresh_scan_ts = now_ts
         return obs, now_ts

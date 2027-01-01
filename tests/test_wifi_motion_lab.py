@@ -4380,5 +4380,227 @@ class TestWifiMotionLabNumericValidation(unittest.TestCase):
         self.assertIn("--ewma-alpha", proc.stdout)
 
 
+class TestRssiSamplerMultiBssidAndRollingStats(unittest.TestCase):
+    """Unit tests for RssiSampler.sample_multi_bssid(), context-manager hooks, and BssidRollingStats."""
+
+    class _StubWpaClient:
+        def __init__(
+            self,
+            *,
+            scan_results=None,
+            trigger_responses=None,
+            associated_rssi=-52.0,
+        ):
+            self._scan_results = list(scan_results or [])
+            self._trigger_responses = list(trigger_responses or [])
+            self._associated_rssi = associated_rssi
+            self.trigger_calls = 0
+            self.query_calls = 0
+            self.signal_poll_calls = 0
+            self.close_calls = 0
+
+        def query_signal_poll(self):
+            self.signal_poll_calls += 1
+            return {
+                "rssi_dbm": self._associated_rssi,
+                "source": "signal_poll",
+                "bssid": "aa:bb:cc:dd:ee:01",
+                "wpa_state": "COMPLETED",
+            }, None
+
+        def query_status(self):
+            return {"bssid": "aa:bb:cc:dd:ee:01", "wpa_state": "COMPLETED"}, None
+
+        def trigger_scan(self):
+            self.trigger_calls += 1
+            if self._trigger_responses:
+                return self._trigger_responses.pop(0)
+            return True, None
+
+        def query_scan_results(self):
+            self.query_calls += 1
+            if self._scan_results:
+                return self._scan_results.pop(0)
+            return [], None
+
+        def close(self):
+            self.close_calls += 1
+
+    def test_context_manager_and_idempotent_close(self):
+        client = self._StubWpaClient()
+        with wml.RssiSampler(wpa_client=client, proc_wireless_path="/nonexistent/proc") as sampler:
+            self.assertFalse(sampler.closed)
+        self.assertTrue(sampler.closed)
+        self.assertEqual(client.close_calls, 1)
+        # Idempotent second close must not double-close client
+        sampler.close()
+        self.assertEqual(client.close_calls, 1)
+
+        # Exception inside with block still closes socket cleanly
+        client_err = self._StubWpaClient()
+        with self.assertRaises(RuntimeError):
+            with wml.RssiSampler(wpa_client=client_err, proc_wireless_path="/nonexistent/proc") as s2:
+                self.assertFalse(s2.closed)
+                raise RuntimeError("boom")
+        self.assertTrue(s2.closed)
+        self.assertEqual(client_err.close_calls, 1)
+
+    def test_sample_multi_bssid_scans_when_associated_without_changing_sample(self):
+        mono = [100.0]
+        client = self._StubWpaClient(
+            scan_results=[
+                (
+                    [
+                        {"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -54.0},
+                        {"bssid": "aa:bb:cc:dd:ee:02", "rssi_dbm": -66.0},
+                    ],
+                    None,
+                )
+            ],
+            associated_rssi=-51.0,
+        )
+        with wml.RssiSampler(
+            wpa_client=client,
+            proc_wireless_path="/nonexistent/proc",
+            scan_interval_s=2.0,
+            monotonic_fn=lambda: mono[0],
+        ) as sampler:
+            # Default sample() continues to return associated SIGNAL_POLL without scanning
+            assoc_reading, assoc_err = sampler.sample()
+            self.assertIsNone(assoc_err)
+            self.assertEqual(assoc_reading["source"], "signal_poll")
+            self.assertEqual(assoc_reading["sensing_mode"], "associated")
+            self.assertEqual(assoc_reading["rssi_dbm"], -51.0)
+            self.assertEqual(client.trigger_calls, 0)
+
+            # sample_multi_bssid() triggers SCAN and returns fresh SCAN_RESULTS even while associated
+            scan_reading, scan_err = sampler.sample_multi_bssid()
+            self.assertIsNone(scan_err)
+            self.assertEqual(scan_reading["source"], "scan_results")
+            self.assertEqual(scan_reading["sensing_mode"], "multi_bssid_scan")
+            self.assertTrue(scan_reading["scan_fresh"])
+            self.assertEqual(len(scan_reading["ambient_bssids"]), 2)
+            self.assertEqual(client.trigger_calls, 1)
+            self.assertEqual(client.query_calls, 1)
+        self.assertEqual(client.close_calls, 1)
+
+    def test_sample_multi_bssid_rate_limiting_settle_and_error_handling(self):
+        mono = [50.0]
+        sleeps = []
+
+        def _sleep(sec):
+            sleeps.append(sec)
+            mono[0] += sec
+
+        client = self._StubWpaClient(
+            trigger_responses=[
+                (True, None),
+                (False, None),  # WPA_SCAN_FAIL when fail_on_scan_error=True
+                (True, None),
+                (False, "WPA_SOCKET_MOUNT_MISSING"),
+            ],
+            scan_results=[
+                ([{"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -60.0}], None),
+                ([{"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -56.0}], None),
+            ],
+        )
+        with wml.RssiSampler(
+            wpa_client=client,
+            proc_wireless_path="/nonexistent/proc",
+            scan_interval_s=3.0,
+            monotonic_fn=lambda: mono[0],
+        ) as sampler:
+            # First scan triggers + settles
+            r1, e1 = sampler.sample_multi_bssid(scan_settle_s=0.5, sleep_fn=_sleep)
+            self.assertIsNone(e1)
+            self.assertTrue(r1["scan_fresh"])
+            self.assertEqual(sleeps, [0.5])
+
+            # Within scan_interval_s: allow_cached=True returns cached rows with scan_fresh=False
+            mono[0] += 1.0
+            r_cached, e_cached = sampler.sample_multi_bssid(allow_cached=True)
+            self.assertIsNone(e_cached)
+            self.assertFalse(r_cached["scan_fresh"])
+            self.assertEqual(client.trigger_calls, 1)
+
+            # Within scan_interval_s: allow_cached=False returns SCAN_INTERVAL_WAIT
+            r_wait, e_wait = sampler.sample_multi_bssid(allow_cached=False)
+            self.assertIsNone(r_wait)
+            self.assertEqual(e_wait, "SCAN_INTERVAL_WAIT")
+            self.assertEqual(client.trigger_calls, 1)
+
+            # After interval elapses: fail_on_scan_error=True surfaces WPA_SCAN_FAIL without querying
+            mono[0] += 2.5
+            r_fail, e_fail = sampler.sample_multi_bssid(
+                allow_cached=False, fail_on_scan_error=True
+            )
+            self.assertIsNone(r_fail)
+            self.assertEqual(e_fail, "WPA_SCAN_FAIL")
+            self.assertEqual(client.trigger_calls, 2)
+            self.assertEqual(client.query_calls, 1)
+
+            # Next interval recovers
+            mono[0] += 3.0
+            r2, e2 = sampler.sample_multi_bssid(allow_cached=False, fail_on_scan_error=True)
+            self.assertIsNone(e2)
+            self.assertTrue(r2["scan_fresh"])
+            self.assertEqual(r2["ambient_bssids"][0]["rssi_dbm"], -56.0)
+
+            # Fatal error returns immediately and clears cache
+            mono[0] += 3.0
+            r_fatal, e_fatal = sampler.sample_multi_bssid()
+            self.assertIsNone(r_fatal)
+            self.assertEqual(e_fatal, "WPA_SOCKET_MOUNT_MISSING")
+
+    def test_bssid_rolling_stats_variance_zero_mock_and_bounds(self):
+        mono = [10.0]
+        stats_tracker = wml.BssidRollingStats(
+            max_samples=3,
+            max_age_s=10.0,
+            max_tracked_bssids=2,
+        )
+        client = self._StubWpaClient(
+            scan_results=[
+                (
+                    [
+                        {"bssid": "AA:BB:CC:DD:EE:01", "rssi_dbm": -64.0},
+                        {"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -60.0},  # stronger duplicate wins
+                        {"bssid": "aa:bb:cc:dd:ee:02", "rssi_dbm": -70.0},
+                    ],
+                    None,
+                ),
+                (
+                    [
+                        {"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -52.0},
+                        {"bssid": "aa:bb:cc:dd:ee:03", "rssi_dbm": -58.0},
+                    ],
+                    None,
+                ),
+            ]
+        )
+        with wml.RssiSampler(
+            wpa_client=client,
+            proc_wireless_path="/nonexistent/proc",
+            scan_interval_s=1.0,
+            monotonic_fn=lambda: mono[0],
+            rolling_stats=stats_tracker,
+        ) as sampler:
+            # Sample 1: single sample -> variance must be 0.0 (strict ZERO-MOCK)
+            r1, e1 = sampler.sample_multi_bssid()
+            self.assertIsNone(e1)
+            self.assertIn("bssid_stats", r1)
+            self.assertEqual(r1["bssid_stats"]["aa:bb:cc:dd:ee:01"]["rssi_dbm"], -60.0)
+            self.assertEqual(r1["bssid_stats"]["aa:bb:cc:dd:ee:01"]["variance_dbm2"], 0.0)
+
+            # Sample 2: [-60.0, -52.0] -> mean=-56.0, pop variance=16.0; ee:02 evicted by cap=2
+            mono[0] += 2.0
+            r2, e2 = sampler.sample_multi_bssid()
+            self.assertIsNone(e2)
+            self.assertAlmostEqual(r2["bssid_stats"]["aa:bb:cc:dd:ee:01"]["rssi_dbm"], -56.0)
+            self.assertAlmostEqual(r2["bssid_stats"]["aa:bb:cc:dd:ee:01"]["variance_dbm2"], 16.0)
+            self.assertLessEqual(len(stats_tracker.windows), 2)
+            self.assertNotIn("aa:bb:cc:dd:ee:02", stats_tracker.windows)
+
+
 if __name__ == "__main__":
     unittest.main()

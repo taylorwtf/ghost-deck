@@ -40,7 +40,7 @@ import socket
 import stat
 import sys
 import time
-from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Sequence, Tuple
 
 try:
     from deck.lab.runtime import (
@@ -148,6 +148,17 @@ MAX_BSSID_VECTORS = 32
 DEFAULT_AMBIENT_WARMUP_SAMPLES = 3
 DEFAULT_AMBIENT_SHORT_WINDOW_S = 20.0
 MIN_AMBIENT_BSSIDS = 2
+
+DEFAULT_BSSID_WINDOW_MAX_SAMPLES = 10
+DEFAULT_BSSID_WINDOW_MAX_AGE_S = 30.0
+DEFAULT_BSSID_MAX_TRACKED = 256
+FATAL_WPA_SCAN_ERRORS = frozenset(
+    {
+        "WPA_SOCKET_MOUNT_MISSING",
+        "WPA_CTRL_UNRESPONSIVE",
+        "WPA_CTRL_TRUNCATED",
+    }
+)
 
 MIN_VALID_RSSI_DBM = -120.0
 MAX_VALID_RSSI_DBM = -1.0
@@ -601,9 +612,129 @@ class WpaSignalClient:
         return parse_scan_results(raw), None
 
 
+def _normalize_bssid_str(bssid: Any) -> Optional[str]:
+    """Normalize a BSSID string to lowercase or return None if invalid."""
+    if not isinstance(bssid, str):
+        return None
+    cleaned = bssid.strip().lower()
+    if not cleaned or ":" not in cleaned:
+        return None
+    return cleaned
+
+
+def _coerce_valid_rssi(value: Any) -> Optional[float]:
+    """Return a valid finite RSSI float in dBm, rejecting bools and invalid values."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        v = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return v if is_valid_rssi(v) else None
+
+
+class BssidRollingStats:
+    """Bounded per-BSSID rolling RSSI mean and variance tracker.
+
+    Maintains a fixed-size ``collections.deque`` per BSSID with maximum age and
+    total tracked-BSSID caps so memory stays strictly bounded within the 350 MB
+    combined RSS budget. Enforces strict ZERO-MOCK semantics: returns
+    ``variance_dbm2 = 0.0`` whenever fewer than 2 real samples exist.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_samples: int = DEFAULT_BSSID_WINDOW_MAX_SAMPLES,
+        max_age_s: float = DEFAULT_BSSID_WINDOW_MAX_AGE_S,
+        max_tracked_bssids: int = DEFAULT_BSSID_MAX_TRACKED,
+    ) -> None:
+        self.max_samples = require_int(max_samples, "max_samples", min_value=1)
+        self.max_age_s = require_positive_float(max_age_s, "max_age_s")
+        self.max_tracked_bssids = require_int(
+            max_tracked_bssids, "max_tracked_bssids", min_value=1
+        )
+        self.windows: Dict[str, Deque[Tuple[float, float]]] = {}
+
+    def prune(self, now_mono: float) -> None:
+        """Drop expired samples and cap total tracked BSSIDs for bounded RSS."""
+        cutoff = now_mono - self.max_age_s
+        stale_bssids: List[str] = []
+        for bssid, buf in self.windows.items():
+            while buf and buf[0][0] < cutoff:
+                buf.popleft()
+            if not buf:
+                stale_bssids.append(bssid)
+        for bssid in stale_bssids:
+            del self.windows[bssid]
+
+        if len(self.windows) > self.max_tracked_bssids:
+            excess = len(self.windows) - self.max_tracked_bssids
+            evict = sorted(
+                self.windows.items(),
+                key=lambda item: (
+                    item[1][-1][0],
+                    sum(x for _t, x in item[1]) / len(item[1]),
+                    len(item[1]),
+                    item[0],
+                ),
+            )[:excess]
+            for bssid, _buf in evict:
+                del self.windows[bssid]
+
+    def update(
+        self,
+        rows: Sequence[Mapping[str, Any]],
+        now_mono: float,
+    ) -> Dict[str, Dict[str, float]]:
+        """Ingest one multi-BSSID scan frame and return measured mean & variance per BSSID."""
+        frame_rssi: Dict[str, float] = {}
+        for row in rows:
+            if not isinstance(row, Mapping):
+                continue
+            bssid = _normalize_bssid_str(row.get("bssid"))
+            rssi_val = _coerce_valid_rssi(row.get("rssi_dbm"))
+            if bssid is not None and rssi_val is not None:
+                prev = frame_rssi.get(bssid)
+                if prev is None or rssi_val > prev:
+                    frame_rssi[bssid] = rssi_val
+
+        if not frame_rssi:
+            return {}
+
+        cutoff = now_mono - self.max_age_s
+        stats: Dict[str, Dict[str, float]] = {}
+        for bssid, rssi_val in frame_rssi.items():
+            buf = self.windows.get(bssid)
+            if buf is None:
+                buf = collections.deque(maxlen=self.max_samples)
+                self.windows[bssid] = buf
+            buf.append((now_mono, rssi_val))
+            while buf and buf[0][0] < cutoff:
+                buf.popleft()
+
+            n = len(buf)
+            if n == 0:
+                continue
+            mean = sum(x for _t, x in buf) / n
+            if n >= 2:
+                var = sum((x - mean) ** 2 for _t, x in buf) / n
+            else:
+                # Strict ZERO-MOCK: never fabricate variance with fewer than 2 real samples
+                var = 0.0
+            stats[bssid] = {
+                "rssi_dbm": mean,
+                "variance_dbm2": var,
+            }
+
+        self.prune(now_mono)
+        return stats
+
+
 class RssiSampler:
     """Polls SIGNAL_POLL + STATUS first, falls back to /proc/net/wireless,
-    and optionally polls bounded SCAN_RESULTS when unassociated.
+    supports rate-limited multi-BSSID SCAN_RESULTS polling (even when associated),
+    and optionally tracks bounded per-BSSID rolling RSSI statistics.
     """
 
     def __init__(
@@ -614,6 +745,7 @@ class RssiSampler:
         unassociated_scan_mode: bool = False,
         scan_interval_s: float = DEFAULT_SCAN_INTERVAL_S,
         monotonic_fn: Callable[[], float] = time.monotonic,
+        rolling_stats: Optional[BssidRollingStats] = None,
     ) -> None:
         validated_scan_interval_s = require_positive_float(scan_interval_s, "scan_interval_s")
         self.wpa_client = wpa_client if wpa_client is not None else WpaSignalClient()
@@ -622,49 +754,113 @@ class RssiSampler:
         self.unassociated_scan_mode = bool(unassociated_scan_mode)
         self.scan_interval_s = validated_scan_interval_s
         self._monotonic = monotonic_fn
+        self.rolling_stats = rolling_stats
         self._last_scan_mono: Optional[float] = None
         self._last_ambient_rows: Optional[List[Dict[str, Any]]] = None
+        self._last_bssid_stats: Optional[Dict[str, Dict[str, float]]] = None
+        self._closed = False
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
 
     def close(self) -> None:
+        """Close the underlying wpa_supplicant control socket idempotently."""
+        if self._closed:
+            return
+        self._closed = True
         if self.wpa_client is not None:
             self.wpa_client.close()
 
-    def _sample_unassociated_scan(self) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    def __enter__(self) -> "RssiSampler":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def sample_multi_bssid(
+        self,
+        *,
+        min_scan_interval_s: Optional[float] = None,
+        scan_settle_s: float = 0.0,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        allow_cached: bool = True,
+        fail_on_scan_error: bool = False,
+        sensing_mode: str = "multi_bssid_scan",
+        update_rolling_stats: bool = True,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """Trigger a rate-limited SCAN and query SCAN_RESULTS even when associated.
+
+        Returns ``(reading, None)`` on success or ``(None, reason_code)`` on error
+        or rate-limit wait (when ``allow_cached=False``). When ``self.rolling_stats``
+        is configured and ``update_rolling_stats`` is True, attaches measured
+        per-BSSID ``rssi_dbm`` and ``variance_dbm2`` under ``reading["bssid_stats"]``.
+        """
+        interval = (
+            self.scan_interval_s
+            if min_scan_interval_s is None
+            else require_non_negative_float(min_scan_interval_s, "min_scan_interval_s")
+        )
+        settle = require_non_negative_float(scan_settle_s, "scan_settle_s")
+
         if self.wpa_client is None:
             self._last_ambient_rows = None
+            self._last_bssid_stats = None
             return None, "WPA_SOCKET_MOUNT_MISSING"
 
-        now = self._monotonic()
-        due = self._last_scan_mono is None or (now - self._last_scan_mono) >= self.scan_interval_s
+        now = float(self._monotonic())
+        due = self._last_scan_mono is None or (now - self._last_scan_mono) >= interval
         if not due:
-            if self._last_ambient_rows is not None:
-                return {
+            if allow_cached and self._last_ambient_rows is not None:
+                cached: Dict[str, Any] = {
                     "source": "scan_results",
-                    "sensing_mode": "unassociated_scan",
+                    "sensing_mode": sensing_mode,
                     "ambient_bssids": list(self._last_ambient_rows),
                     "scan_fresh": False,
-                }, None
+                }
+                if self._last_bssid_stats is not None:
+                    cached["bssid_stats"] = dict(self._last_bssid_stats)
+                return cached, None
             return None, "SCAN_INTERVAL_WAIT"
 
-        # Trigger active SCAN at most once per scan_interval_s to avoid starving rf_collector.py
-        _ok, scan_err = self.wpa_client.trigger_scan()
-        if scan_err in ("WPA_SOCKET_MOUNT_MISSING", "WPA_CTRL_UNRESPONSIVE", "WPA_CTRL_TRUNCATED"):
+        # Trigger active SCAN at most once per interval to avoid starving rf_collector.py
+        ok, scan_err = self.wpa_client.trigger_scan()
+        if scan_err in FATAL_WPA_SCAN_ERRORS:
             self._last_ambient_rows = None
+            self._last_bssid_stats = None
             return None, scan_err
 
         self._last_scan_mono = now
+        if fail_on_scan_error:
+            if scan_err is not None:
+                return None, scan_err
+            if not ok:
+                return None, "WPA_SCAN_FAIL"
+
+        if settle > 0.0:
+            sleep_fn(settle)
+
         rows, res_err = self.wpa_client.query_scan_results()
         if res_err is not None or rows is None:
             self._last_ambient_rows = None
+            self._last_bssid_stats = None
             return None, res_err or "WPA_SCAN_RESULTS_UNAVAILABLE"
 
         self._last_ambient_rows = rows
-        return {
+        reading: Dict[str, Any] = {
             "source": "scan_results",
-            "sensing_mode": "unassociated_scan",
+            "sensing_mode": sensing_mode,
             "ambient_bssids": rows,
             "scan_fresh": True,
-        }, None
+        }
+        if self.rolling_stats is not None and update_rolling_stats:
+            stats = self.rolling_stats.update(rows, now_mono=float(self._monotonic()))
+            self._last_bssid_stats = stats
+            reading["bssid_stats"] = stats
+        return reading, None
+
+    def _sample_unassociated_scan(self) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        return self.sample_multi_bssid(sensing_mode="unassociated_scan")
 
     def sample(self) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         wpa_reason: Optional[str] = None
