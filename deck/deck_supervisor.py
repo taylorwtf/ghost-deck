@@ -7,6 +7,14 @@
 import json, math, os, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, time
 import urllib.request
 
+_SUP_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SUP_DIR not in sys.path:
+    sys.path.insert(0, _SUP_DIR)
+try:
+    import kiosk_ctl
+except ImportError:  # pragma: no cover - package import path
+    from deck import kiosk_ctl
+
 DECK = os.environ.get("DECK_DIR", "/root/deck")
 LOG_DIR = os.environ.get("DECK_LOG_DIR", os.path.join(DECK, "logs"))
 LOG = os.environ.get("DECK_LOG_FILE", os.path.join(LOG_DIR, "deck.log"))
@@ -1052,29 +1060,11 @@ def _clear_refusal(key, refusal_state):
 
 def _android_cmd_env(base_env=None):
     """Return a subprocess environment with /system/bin on PATH for Android wrappers."""
-    env = dict(os.environ if base_env is None else base_env)
-    path_val = env.get("PATH", "")
-    path_parts = [p for p in path_val.split(os.pathsep) if p]
-    if ANDROID_SYSTEM_BIN not in path_parts:
-        env["PATH"] = (
-            ANDROID_SYSTEM_BIN + os.pathsep + path_val
-            if path_val
-            else ANDROID_SYSTEM_BIN
-        )
-    return env
+    return kiosk_ctl.android_cmd_env(base_env=base_env, system_bin=ANDROID_SYSTEM_BIN)
 
 
 def _format_stderr_snippet(raw, max_chars=ANDROID_CMD_MAX_STDERR):
-    if not raw:
-        return ""
-    if isinstance(raw, bytes):
-        text = raw.decode("utf-8", "replace")
-    else:
-        text = str(raw)
-    collapsed = " ".join(text.split())
-    if len(collapsed) > max_chars:
-        return collapsed[: max(0, max_chars - 3)] + "..."
-    return collapsed
+    return kiosk_ctl.format_stderr_snippet(raw, max_chars=max_chars)
 
 
 def _run_android_cmd(cmd, timeout=None, env=None, max_stderr=ANDROID_CMD_MAX_STDERR):
@@ -1083,43 +1073,14 @@ def _run_android_cmd(cmd, timeout=None, env=None, max_stderr=ANDROID_CMD_MAX_STD
     Returns (ok, returncode, err_text).
     """
     cmd_timeout = ANDROID_CMD_TIMEOUT if timeout is None else timeout
-    cmd_env = _android_cmd_env(env)
-    err_fh = None
-    try:
-        try:
-            err_fh = tempfile.TemporaryFile()
-        except OSError:
-            err_fh = None
-        stderr_target = err_fh if err_fh is not None else subprocess.DEVNULL
-        rc = subprocess.call(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=stderr_target,
-            stdin=subprocess.DEVNULL,
-            env=cmd_env,
-            timeout=cmd_timeout,
-        )
-        err_text = ""
-        if err_fh is not None:
-            try:
-                err_fh.seek(0)
-                raw = err_fh.read(max(1024, max_stderr * 4))
-                err_text = _format_stderr_snippet(raw, max_chars=max_stderr)
-            except OSError:
-                err_text = ""
-        if rc == 0:
-            return True, 0, ""
-        if err_text:
-            return False, rc, "exit %d: %s" % (rc, err_text)
-        return False, rc, "exit %d" % rc
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return False, None, str(exc)
-    finally:
-        if err_fh is not None:
-            try:
-                err_fh.close()
-            except OSError:
-                pass
+    res = kiosk_ctl.run_android_call(
+        cmd,
+        timeout=cmd_timeout,
+        env=env,
+        system_bin=ANDROID_SYSTEM_BIN,
+        max_stderr=max_stderr,
+    )
+    return res.ok, res.returncode, res.err
 
 
 def _spawn_daemon(cmd, log_path, kmsg_path, expected_uid):

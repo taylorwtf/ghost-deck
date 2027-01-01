@@ -65,6 +65,10 @@ try:
     from rf_collector import freq_to_chan, is_valid_wifi_row
 except ImportError:  # pragma: no cover - package import path
     from deck.rf_collector import freq_to_chan, is_valid_wifi_row
+try:
+    import kiosk_ctl
+except ImportError:  # pragma: no cover - package import path
+    from deck import kiosk_ctl
 GUARD_SCRIPT = os.path.join(DECK_DIR, "lab", "power_profile", "battery_guard.py")
 GUARD_EXTRA_ARGS = ()
 GUARD_READY_TIMEOUT = 1.5
@@ -3227,24 +3231,18 @@ def do_action(p, auth_token=None):
             return {"ok": False, "err": str(e)}
     if a == "reload_kiosk":
         try:
-            env = _android_cmd_env()
-            try:
-                subprocess.run(
-                    ["/system/bin/am", "force-stop", "com.local.deckkiosk"],
-                    env=env,
-                    timeout=5,
-                )
-            except Exception:
-                pass
-            subprocess.Popen(
-                ["sh", "-c", "sleep 2; /system/bin/am start -n com.local.deckkiosk/.MainActivity"],
-                env=env,
-                start_new_session=True,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+            res = kiosk_ctl.reload_kiosk(
+                stop_timeout=5.0,
+                start_timeout=KIOSK_CMD_TIMEOUT,
+                sleep_s=2.0,
+                sleep_fn=time.sleep,
             )
-            evt("CTRL", "kiosk reloaded"); return {"ok": True}
+            if not res.get("ok"):
+                return {"ok": False, "err": res.get("err", "kiosk reload failed")}
+            LAST_KIOSK_TS[0] = time.time()
+            LAST_KIOSK_MONO[0] = time.monotonic()
+            evt("CTRL", "kiosk reloaded")
+            return {"ok": True}
         except Exception as e:
             return {"ok": False, "err": str(e)}
     if a == "baseline":
@@ -8086,12 +8084,16 @@ def is_display_awake(env=None, timeout=KIOSK_CMD_TIMEOUT, backlight_path=None):
 
 
 def _run_kiosk_cmd(cmd, env, timeout=KIOSK_CMD_TIMEOUT):
-    try:
-        return subprocess.run(cmd, env=env, timeout=timeout)
-    except subprocess.TimeoutExpired as e:
+    res = kiosk_ctl.run_kiosk_cmd(cmd, env=env, timeout=timeout)
+    if res.timed_out:
         evt("KIOSK", f"cmd timeout ({timeout}s): {' '.join(cmd)}")
-        LOGGER.warning("kiosk command timed out after %ss: %s (%s)", timeout, cmd, e)
+        LOGGER.warning("kiosk command timed out after %ss: %s (%s)", timeout, cmd, res.err)
         return None
+    if not res.ok:
+        evt("KIOSK", f"cmd err: {' '.join(cmd)}: {res.err}")
+        LOGGER.warning("kiosk command failed: %s (%s)", cmd, res.err)
+        return None
+    return res
 
 
 def kiosk_watch_step(
@@ -8216,14 +8218,7 @@ def kiosk_watch_step(
 
 def _android_cmd_env(base_env=None):
     """Build subprocess environment with /system/bin on PATH for Android wrappers."""
-    env = dict(os.environ if base_env is None else base_env)
-    path_val = env.get("PATH", "")
-    path_parts = [p for p in path_val.split(os.pathsep) if p]
-    if "/system/bin" not in path_parts:
-        env["PATH"] = (
-            "/system/bin" + os.pathsep + path_val if path_val else "/system/bin"
-        )
-    return env
+    return kiosk_ctl.android_cmd_env(base_env=base_env)
 
 
 def kiosk_watch_loop():

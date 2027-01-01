@@ -1082,7 +1082,7 @@ _s2_launch_py() {
     _s2_log "[STAGE2] WARNING: deck log untrusted (${TRUST_ERR:-untrusted log}); launching $_lp_name without log file"
     _lp_log="/dev/null"
   fi
-  setsid sh -c 'chroot "$1" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin; exec /usr/bin/python3 -u $2" >> "$3" 2>&1' _ "$CH" "$_lp_rel" "$_lp_log" </dev/null >/dev/null 2>&1 &
+  setsid sh -c 'chroot "$1" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin:/system/bin; exec /usr/bin/python3 -u $2" >> "$3" 2>&1' _ "$CH" "$_lp_rel" "$_lp_log" </dev/null >/dev/null 2>&1 &
   if [ "$_lp_echo_pid" = "1" ]; then
     stage2_log "$_lp_name launched pid=$!"
   fi
@@ -1396,10 +1396,10 @@ stage2_main() {
       if [ ! -e "$STAGE2_DECK_LOG" ] && [ ! -L "$STAGE2_DECK_LOG" ]; then
         ( umask 077 && : >> "$STAGE2_DECK_LOG" 2>/dev/null ) || true
       fi
-      chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin; exec /bin/sh /root/deck/launch_keep.sh'
+      chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin:/system/bin; exec /bin/sh /root/deck/launch_keep.sh'
     else
       _s2_log "[STAGE2] WARNING: deck log untrusted (${TRUST_ERR:-untrusted log}); launching launch_keep.sh without log file"
-      chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin DECK_KEEP_LOG=/dev/null; exec /bin/sh /root/deck/launch_keep.sh'
+      chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin:/system/bin DECK_KEEP_LOG=/dev/null; exec /bin/sh /root/deck/launch_keep.sh'
     fi
   fi
   pgrep -f com.local.deckkiosk >/dev/null 2>&1 || am start -n com.local.deckkiosk/.MainActivity

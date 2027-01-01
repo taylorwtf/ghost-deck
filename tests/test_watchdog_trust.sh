@@ -1301,5 +1301,77 @@ else
 fi
 rm -rf "$WD_OWN_LOCK" "$WD_DECOY_OWNER"
 
+# 18. Chroot PATH centralization and deck_watchdog.sh kiosk relaunch error logging
+for _pfile in \
+  "$REPO_ROOT/boot/99-deck.sh" \
+  "$REPO_ROOT/boot/stage2-service.sh" \
+  "$REPO_ROOT/deck/launch_keep.sh"; do
+  if grep -q 'PATH=/usr/bin:/bin:/usr/sbin:/sbin:/system/bin' "$_pfile" && \
+     ! grep -Eq 'PATH=/usr/bin:/bin:/usr/sbin:/sbin([^:/A-Za-z0-9_]|$)' "$_pfile"; then
+    PASS=$((PASS + 1))
+    printf 'PASS: %s exports chroot PATH with :/system/bin appended at end\n' "$(basename "$_pfile")"
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL: %s missing :/system/bin at end of chroot PATH export\n' "$(basename "$_pfile")" >&2
+  fi
+done
+
+WD_KIOSK_DIR="$TMPDIR_ROOT/wd_kiosk"
+mkdir -p "$WD_KIOSK_DIR/sysbin"
+chmod 700 "$WD_KIOSK_DIR" "$WD_KIOSK_DIR/sysbin"
+WD_KIOSK_LOG="$WD_KIOSK_DIR/deck.log"
+: > "$WD_KIOSK_LOG"
+chmod 600 "$WD_KIOSK_LOG"
+cat > "$WD_KIOSK_DIR/sysbin/fake_am_fail" <<'EOF'
+#!/bin/sh
+printf 'binder error: activity missing\n' >&2
+exit 127
+EOF
+chmod 755 "$WD_KIOSK_DIR/sysbin/fake_am_fail"
+cat > "$WD_KIOSK_DIR/sysbin/fake_am_ok" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$PATH" > "$WD_AM_PATH_OUT"
+exit 0
+EOF
+chmod 755 "$WD_KIOSK_DIR/sysbin/fake_am_ok"
+
+_wd_path_out="$WD_KIOSK_DIR/am_path.txt"
+if ! env PATH="/usr/bin:/bin:/usr/sbin:/sbin" \
+    DECK="$WD_KIOSK_DIR" LOG_DIR="$WD_KIOSK_DIR" LOG="$WD_KIOSK_LOG" KMSG="$WD_KIOSK_LOG" \
+    ANDROID_SYSTEM_BIN="$WD_KIOSK_DIR/sysbin" AM_BIN="$WD_KIOSK_DIR/sysbin/fake_am_fail" \
+    sh -c 'DECK_WATCHDOG_LIB_ONLY=1; . "$1"; relaunch_kiosk 0' _ "$REPO_ROOT/deck/deck_watchdog.sh"; then
+  if grep -q 'WARN: kiosk relaunch failed (rc=127): binder error: activity missing' "$WD_KIOSK_LOG" && \
+     ! grep -q 'kiosk check relaunch pid=' "$WD_KIOSK_LOG"; then
+    PASS=$((PASS + 1))
+    printf 'PASS: deck_watchdog relaunch_kiosk logs non-zero exit status and stderr on failure\n'
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL: deck_watchdog relaunch_kiosk failure log mismatch: %s\n' "$(cat "$WD_KIOSK_LOG")" >&2
+  fi
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: deck_watchdog relaunch_kiosk unexpectedly returned 0 on failing am\n' >&2
+fi
+
+: > "$WD_KIOSK_LOG"
+if env PATH="/usr/bin:/bin:/usr/sbin:/sbin" \
+    DECK="$WD_KIOSK_DIR" LOG_DIR="$WD_KIOSK_DIR" LOG="$WD_KIOSK_LOG" KMSG="$WD_KIOSK_LOG" \
+    ANDROID_SYSTEM_BIN="$WD_KIOSK_DIR/sysbin" AM_BIN="$WD_KIOSK_DIR/sysbin/fake_am_ok" \
+    WD_AM_PATH_OUT="$_wd_path_out" \
+    sh -c 'DECK_WATCHDOG_LIB_ONLY=1; . "$1"; relaunch_kiosk 0' _ "$REPO_ROOT/deck/deck_watchdog.sh"; then
+  _seen_wd_path=$(cat "$_wd_path_out" 2>/dev/null || true)
+  if [ "$_seen_wd_path" = "/usr/bin:/bin:/usr/sbin:/sbin:$WD_KIOSK_DIR/sysbin" ] && \
+     grep -q 'kiosk check relaunch pid=' "$WD_KIOSK_LOG"; then
+    PASS=$((PASS + 1))
+    printf 'PASS: deck_watchdog relaunch_kiosk appends Android bin to PATH and logs relaunch on exit 0\n'
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL: deck_watchdog relaunch_kiosk PATH or log mismatch (PATH=%s)\n' "$_seen_wd_path" >&2
+  fi
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: deck_watchdog relaunch_kiosk failed on exit 0 am\n' >&2
+fi
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

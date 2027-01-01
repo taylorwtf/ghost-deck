@@ -86,53 +86,146 @@ class TestDoActionHardening(unittest.TestCase):
         self.assertNotIn("chroot-up.sh", src)
         self.assertNotIn("pkill -f deck_server", src)
 
-    def test_reload_kiosk_force_stop_timeout_tolerated_and_start_detached(self):
-        with mock.patch.object(
-            deck_server.subprocess,
-            "run",
-            side_effect=subprocess.TimeoutExpired(cmd=["am"], timeout=5),
-        ) as mock_run, mock.patch.object(deck_server.subprocess, "Popen") as mock_popen:
-            res = deck_server.do_action({"action": "reload_kiosk"}, auth_token=self.token)
-        self.assertEqual(res, {"ok": True})
-        mock_run.assert_called_once()
-        _, run_kwargs = mock_run.call_args
-        self.assertIsNotNone(run_kwargs.get("timeout"))
-        self.assertIn("/system/bin", run_kwargs.get("env", {}).get("PATH", "").split(os.pathsep))
-        mock_popen.assert_called_once()
-        _, popen_kwargs = mock_popen.call_args
-        self.assertIn("/system/bin", popen_kwargs.get("env", {}).get("PATH", "").split(os.pathsep))
-        self.assertTrue(popen_kwargs.get("start_new_session"))
-        self.assertEqual(popen_kwargs.get("stdin"), subprocess.DEVNULL)
-        self.assertEqual(popen_kwargs.get("stdout"), subprocess.DEVNULL)
-        self.assertEqual(popen_kwargs.get("stderr"), subprocess.DEVNULL)
+    def test_reload_kiosk_returns_error_on_force_stop_timeout_nonzero_or_oserror(self):
+        orig_ts = deck_server.LAST_KIOSK_TS[0]
+        orig_mono = deck_server.LAST_KIOSK_MONO[0]
+        try:
+            # 1. force-stop timeout -> returns ok:False, does not start kiosk or update LAST_KIOSK_TS
+            deck_server.LAST_KIOSK_TS[0] = 1234.0
+            deck_server.LAST_KIOSK_MONO[0] = 56.0
+            with mock.patch.object(
+                deck_server.subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired(cmd=["/system/bin/am"], timeout=5),
+            ) as mock_run, mock.patch.object(deck_server.time, "sleep") as mock_sleep, \
+                 mock.patch.object(deck_server, "evt") as mock_evt:
+                res = deck_server.do_action({"action": "reload_kiosk"}, auth_token=self.token)
+            self.assertFalse(res["ok"])
+            self.assertIn("force-stop failed", res["err"])
+            self.assertIn("timeout", res["err"])
+            mock_run.assert_called_once()
+            self.assertEqual(mock_run.call_args.kwargs.get("timeout"), 5.0)
+            self.assertIn(
+                "/system/bin",
+                mock_run.call_args.kwargs.get("env", {}).get("PATH", "").split(os.pathsep),
+            )
+            mock_sleep.assert_not_called()
+            mock_evt.assert_not_called()
+            self.assertEqual(deck_server.LAST_KIOSK_TS[0], 1234.0)
+            self.assertEqual(deck_server.LAST_KIOSK_MONO[0], 56.0)
 
-    def test_reload_kiosk_injects_system_bin_on_path_without_duplication(self):
-        chroot_path = "/usr/bin:/bin:/usr/sbin:/sbin"
-        with mock.patch.dict(os.environ, {"PATH": chroot_path}, clear=False), \
-             mock.patch.object(deck_server.subprocess, "run") as mock_run, \
-             mock.patch.object(deck_server.subprocess, "Popen") as mock_popen:
-            res = deck_server.do_action({"action": "reload_kiosk"}, auth_token=self.token)
-        self.assertEqual(res, {"ok": True})
-        mock_run.assert_called_once()
-        mock_popen.assert_called_once()
-        run_path = mock_run.call_args.kwargs.get("env", {}).get("PATH", "")
-        popen_path = mock_popen.call_args.kwargs.get("env", {}).get("PATH", "")
-        self.assertEqual(run_path, "/system/bin:" + chroot_path)
-        self.assertEqual(popen_path, "/system/bin:" + chroot_path)
+            # 2. force-stop non-zero exit -> returns ok:False with stderr detail
+            fail_stop = subprocess.CompletedProcess(
+                args=["/system/bin/am", "force-stop", "com.local.deckkiosk"],
+                returncode=127,
+                stdout="",
+                stderr="/system/bin/am: app_process: not found\n",
+            )
+            with mock.patch.object(deck_server.subprocess, "run", return_value=fail_stop) as mock_run, \
+                 mock.patch.object(deck_server.time, "sleep") as mock_sleep, \
+                 mock.patch.object(deck_server, "evt") as mock_evt:
+                res = deck_server.do_action({"action": "reload_kiosk"}, auth_token=self.token)
+            self.assertFalse(res["ok"])
+            self.assertIn("exit 127", res["err"])
+            self.assertIn("app_process: not found", res["err"])
+            mock_run.assert_called_once()
+            mock_sleep.assert_not_called()
+            mock_evt.assert_not_called()
+            self.assertEqual(deck_server.LAST_KIOSK_TS[0], 1234.0)
 
-        with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/system/bin:/bin"}, clear=False), \
-             mock.patch.object(deck_server.subprocess, "run") as mock_run, \
-             mock.patch.object(deck_server.subprocess, "Popen") as mock_popen:
-            res = deck_server.do_action({"action": "reload_kiosk"}, auth_token=self.token)
-        self.assertEqual(res, {"ok": True})
-        self.assertEqual(
-            mock_run.call_args.kwargs["env"]["PATH"].split(os.pathsep).count("/system/bin"),
-            1,
-        )
-        self.assertEqual(
-            mock_popen.call_args.kwargs["env"]["PATH"].split(os.pathsep).count("/system/bin"),
-            1,
-        )
+            # 3. force-stop ok, am start non-zero exit -> returns ok:False, LAST_KIOSK_TS unchanged
+            ok_stop = subprocess.CompletedProcess(
+                args=["/system/bin/am", "force-stop", "com.local.deckkiosk"],
+                returncode=0,
+                stdout="",
+                stderr="",
+            )
+            fail_start = subprocess.CompletedProcess(
+                args=["/system/bin/am", "start", "-n", "com.local.deckkiosk/.MainActivity"],
+                returncode=1,
+                stdout="",
+                stderr="Error: Activity class does not exist\n",
+            )
+            with mock.patch.object(deck_server.subprocess, "run", side_effect=[ok_stop, fail_start]) as mock_run, \
+                 mock.patch.object(deck_server.time, "sleep") as mock_sleep, \
+                 mock.patch.object(deck_server, "evt") as mock_evt:
+                res = deck_server.do_action({"action": "reload_kiosk"}, auth_token=self.token)
+            self.assertFalse(res["ok"])
+            self.assertIn("am start failed", res["err"])
+            self.assertIn("exit 1", res["err"])
+            self.assertIn("Activity class does not exist", res["err"])
+            self.assertEqual(mock_run.call_count, 2)
+            mock_sleep.assert_called_once_with(2.0)
+            mock_evt.assert_not_called()
+            self.assertEqual(deck_server.LAST_KIOSK_TS[0], 1234.0)
+
+            # 4. am start OSError -> returns ok:False, LAST_KIOSK_TS unchanged
+            with mock.patch.object(
+                deck_server.subprocess,
+                "run",
+                side_effect=[ok_stop, FileNotFoundError("no /system/bin/am")],
+            ) as mock_run, mock.patch.object(deck_server.time, "sleep"), \
+                 mock.patch.object(deck_server, "evt") as mock_evt:
+                res = deck_server.do_action({"action": "reload_kiosk"}, auth_token=self.token)
+            self.assertFalse(res["ok"])
+            self.assertIn("am start failed", res["err"])
+            self.assertIn("no /system/bin/am", res["err"])
+            mock_evt.assert_not_called()
+            self.assertEqual(deck_server.LAST_KIOSK_TS[0], 1234.0)
+        finally:
+            deck_server.LAST_KIOSK_TS[0] = orig_ts
+            deck_server.LAST_KIOSK_MONO[0] = orig_mono
+
+    def test_reload_kiosk_verified_success_updates_ts_and_preserves_android_path(self):
+        orig_ts = deck_server.LAST_KIOSK_TS[0]
+        orig_mono = deck_server.LAST_KIOSK_MONO[0]
+        ok_proc = subprocess.CompletedProcess(args=["/system/bin/am"], returncode=0, stdout="", stderr="")
+        try:
+            # 1. Missing /system/bin on PATH -> defense-in-depth injects /system/bin
+            chroot_without_android = "/usr/bin:/bin:/usr/sbin:/sbin"
+            deck_server.LAST_KIOSK_TS[0] = 100.0
+            deck_server.LAST_KIOSK_MONO[0] = 10.0
+            with mock.patch.dict(os.environ, {"PATH": chroot_without_android}, clear=False), \
+                 mock.patch.object(deck_server.subprocess, "run", return_value=ok_proc) as mock_run, \
+                 mock.patch.object(deck_server.time, "sleep") as mock_sleep, \
+                 mock.patch.object(deck_server, "evt") as mock_evt:
+                res = deck_server.do_action({"action": "reload_kiosk"}, auth_token=self.token)
+            self.assertEqual(res, {"ok": True})
+            self.assertEqual(mock_run.call_count, 2)
+            self.assertEqual(
+                mock_run.call_args_list[0].args[0],
+                ["/system/bin/am", "force-stop", "com.local.deckkiosk"],
+            )
+            self.assertEqual(
+                mock_run.call_args_list[1].args[0],
+                ["/system/bin/am", "start", "-n", "com.local.deckkiosk/.MainActivity"],
+            )
+            for call_args in mock_run.call_args_list:
+                self.assertIn(
+                    "/system/bin",
+                    call_args.kwargs.get("env", {}).get("PATH", "").split(os.pathsep),
+                )
+            mock_sleep.assert_called_once_with(2.0)
+            mock_evt.assert_called_once_with("CTRL", "kiosk reloaded")
+            self.assertGreater(deck_server.LAST_KIOSK_TS[0], 100.0)
+            self.assertGreater(deck_server.LAST_KIOSK_MONO[0], 10.0)
+
+            # 2. Chroot PATH with :/system/bin at end -> preserved without duplication or reordering
+            chroot_with_android = "/usr/bin:/bin:/usr/sbin:/sbin:/system/bin"
+            with mock.patch.dict(os.environ, {"PATH": chroot_with_android}, clear=False), \
+                 mock.patch.object(deck_server.subprocess, "run", return_value=ok_proc) as mock_run, \
+                 mock.patch.object(deck_server.time, "sleep"):
+                res = deck_server.do_action({"action": "reload_kiosk"}, auth_token=self.token)
+            self.assertEqual(res, {"ok": True})
+            for call_args in mock_run.call_args_list:
+                self.assertEqual(call_args.kwargs["env"]["PATH"], chroot_with_android)
+                self.assertEqual(
+                    call_args.kwargs["env"]["PATH"].split(os.pathsep).count("/system/bin"),
+                    1,
+                )
+        finally:
+            deck_server.LAST_KIOSK_TS[0] = orig_ts
+            deck_server.LAST_KIOSK_MONO[0] = orig_mono
 
     def test_guard_toggle_on_uses_detached_popen(self):
         fake_proc = mock.Mock(pid=5432)
@@ -930,6 +1023,40 @@ class TestDoPostSafety(unittest.TestCase):
         self.assertEqual(recs[1]["action"], "decode")
         self.assertFalse(recs[1]["result"]["ok"])
         self.assertTrue(recs[1]["result"]["busy"])
+
+    def test_api_action_reload_kiosk_logs_ok_and_error_to_actlog(self):
+        fail_stop = subprocess.CompletedProcess(
+            args=["/system/bin/am", "force-stop", "com.local.deckkiosk"],
+            returncode=127,
+            stdout="",
+            stderr="app_process: not found\n",
+        )
+        ok_proc = subprocess.CompletedProcess(
+            args=["/system/bin/am"],
+            returncode=0,
+            stdout="",
+            stderr="",
+        )
+        with mock.patch.object(deck_server.subprocess, "run", side_effect=[fail_stop, ok_proc, ok_proc]), \
+             mock.patch.object(deck_server.time, "sleep"):
+            code1, body1 = self._post_json("/api/action", {"action": "reload_kiosk"})
+            code2, body2 = self._post_json("/api/action", {"action": "reload_kiosk"})
+
+        self.assertEqual(code1, 200)
+        self.assertFalse(body1["ok"])
+        self.assertIn("exit 127", body1["err"])
+
+        self.assertEqual(code2, 200)
+        self.assertEqual(body2, {"ok": True})
+
+        with open(self.actlog_file, "r", encoding="utf-8") as f:
+            recs = [json.loads(ln) for ln in f.read().splitlines() if ln.strip()]
+        self.assertEqual(len(recs), 2)
+        self.assertEqual(recs[0]["action"], "reload_kiosk")
+        self.assertFalse(recs[0]["result"]["ok"])
+        self.assertIn("exit 127", recs[0]["result"]["err"])
+        self.assertEqual(recs[1]["action"], "reload_kiosk")
+        self.assertTrue(recs[1]["result"]["ok"])
 
 
 if __name__ == "__main__":

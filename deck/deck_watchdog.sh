@@ -11,6 +11,10 @@ LOG_ROTATE_LOCK_STALE_SECS="${LOG_ROTATE_LOCK_STALE_SECS:-30}"
 LOG_ROTATE_LOCK_WAIT_SECS="${LOG_ROTATE_LOCK_WAIT_SECS:-5}"
 INPUT_DEVICES="${INPUT_DEVICES:-/proc/bus/input/devices}"
 INPUT_DEV_DIR="${INPUT_DEV_DIR:-/dev/input}"
+ANDROID_SYSTEM_BIN="${ANDROID_SYSTEM_BIN:-/system/bin}"
+AM_BIN="${AM_BIN:-/system/bin/am}"
+KIOSK_PKG="${KIOSK_PKG:-com.local.deckkiosk}"
+KIOSK_ACTIVITY="${KIOSK_ACTIVITY:-com.local.deckkiosk/.MainActivity}"
 FILES="deck_server rf_collector rf_watchdog lte/lte_watch lte_decode usb_pull modem_log gnss_log talk_ptt"
 TRUST_ERR=""
 
@@ -689,13 +693,47 @@ main_loop() {
       fi
     fi
 
-    if ! pgrep -f com.local.deckkiosk >/dev/null 2>&1; then
-      /system/bin/am start -n com.local.deckkiosk/.MainActivity >/dev/null 2>&1
-      sleep 2
-      log_msg "[SUP] kiosk check relaunch pid=$(pgrep -f com.local.deckkiosk | head -1)"
+    if ! pgrep -f "$KIOSK_PKG" >/dev/null 2>&1; then
+      relaunch_kiosk 2
     fi
     sleep 20
   done
+}
+
+ensure_android_path() {
+  _eap_sys="${1:-$ANDROID_SYSTEM_BIN}"
+  case ":${PATH:-}:" in
+    *":$_eap_sys:"*) ;;
+    *)
+      if [ -n "${PATH:-}" ]; then
+        PATH="${PATH}:$_eap_sys"
+      else
+        PATH="$_eap_sys"
+      fi
+      export PATH
+      ;;
+  esac
+}
+
+relaunch_kiosk() {
+  _rk_sleep="${1:-2}"
+  ensure_android_path "$ANDROID_SYSTEM_BIN"
+  _rk_err=$("$AM_BIN" start -n "$KIOSK_ACTIVITY" 2>&1 >/dev/null)
+  _rk_rc=$?
+  if [ "$_rk_rc" -ne 0 ]; then
+    _rk_err=$(printf '%s' "$_rk_err" | tr '\r\n' '  ' | cut -c1-200)
+    if [ -n "$_rk_err" ]; then
+      log_msg "[SUP] WARN: kiosk relaunch failed (rc=$_rk_rc): $_rk_err"
+    else
+      log_msg "[SUP] WARN: kiosk relaunch failed (rc=$_rk_rc)"
+    fi
+    return "$_rk_rc"
+  fi
+  if [ "$_rk_sleep" -gt 0 ] 2>/dev/null; then
+    sleep "$_rk_sleep"
+  fi
+  log_msg "[SUP] kiosk check relaunch pid=$(pgrep -f "$KIOSK_PKG" | head -1)"
+  return 0
 }
 
 if [ "${DECK_WATCHDOG_LIB_ONLY:-0}" != "1" ]; then

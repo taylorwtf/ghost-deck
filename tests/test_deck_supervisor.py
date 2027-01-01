@@ -1969,6 +1969,24 @@ class TestDeckSupervisorSensorDaemon(unittest.TestCase):
         self.assertFalse(shed_state["shed_daemons"])
         self.assertIn(["/usr/bin/python3", "-u", self.sensor_script], spawned)
 
+    def test_kiosk_ctl_preserves_chroot_appended_system_bin_path(self):
+        chroot_path = "/usr/bin:/bin:/usr/sbin:/sbin:/system/bin"
+        self._populate_procs(include_kiosk=False)
+        refusal_state = {}
+        shed_state = {}
+        with mock.patch.dict(os.environ, {"PATH": chroot_path}, clear=False), \
+             mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen, \
+             mock.patch.object(deck_supervisor.subprocess, "call", return_value=0) as m_call:
+            self._run_once(refusal_state, shed_state=shed_state)
+        self.assertEqual(m_popen.call_count, 0)
+        m_call.assert_called_once()
+        seen_path = m_call.call_args.kwargs["env"]["PATH"]
+        self.assertEqual(seen_path, chroot_path)
+        parts = seen_path.split(os.pathsep)
+        self.assertEqual(parts[0], "/usr/bin")
+        self.assertEqual(parts[-1], "/system/bin")
+        self.assertEqual(parts.count("/system/bin"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

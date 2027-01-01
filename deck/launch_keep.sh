@@ -1,5 +1,5 @@
 #!/bin/sh
-export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin:/system/bin
 
 _lk_get_uid() {
   _out=$(stat -c '%u' "$1" 2>/dev/null) || _out=$(stat -f '%u' "$1" 2>/dev/null) || return 1
