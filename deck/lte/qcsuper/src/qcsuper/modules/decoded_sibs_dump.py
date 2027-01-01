@@ -4,8 +4,11 @@ from pycrate_core.utils import pack_val, TYPE_UINT
 from collections import defaultdict, namedtuple
 from pycrate_asn1dir import RRC3G
 from ..protocol.log_types import *
+from ..protocol.frame_parsers import (
+    FrameParseError,
+    parse_wcdma_signalling_message,
+)
 from traceback import format_exc
-from struct import pack, unpack
 from logging import warning
 from time import time
 
@@ -260,54 +263,18 @@ class DecodedSibsDumper(EnableLogMixin):
     def on_log(self, log_type, log_payload, log_header, timestamp=0):
 
         if log_type == WCDMA_SIGNALLING_MESSAGE:  # 0x412f
-            if len(log_payload) < 4:
-                warning(
-                    'Truncated WCDMA_SIGNALLING_MESSAGE header (%d bytes)'
-                    % len(log_payload)
-                )
+            try:
+                frame = parse_wcdma_signalling_message(log_payload)
+            except FrameParseError as exc:
+                warning(str(exc))
                 return
 
-            (channel_type, radio_bearer, length), signalling_message = (
-                unpack('<BBH', log_payload[:4]),
-                log_payload[4:],
-            )
-
-            if channel_type in (
-                254,
-                255,
-                0x89,
-                0xF0,
-                RRCLOG_EXTENSION_SIB,
-                RRCLOG_SIB_CONTAINER,
-            ):
+            if frame is None:
                 return  # Frames containing only a MIB, extension SIB, or unimplemented container
 
-            if (
-                channel_type >= 0x80
-            ):  # We are in presence of an explicit ARFCN/PSC
-                if len(signalling_message) < 4:
-                    warning(
-                        'Truncated WCDMA_SIGNALLING_MESSAGE ARFCN/PSC header (%d bytes)'
-                        % len(log_payload)
-                    )
-                    return
-                channel_type -= 0x80
-                signalling_message = signalling_message[4:]
-
-            if channel_type in (
-                RRCLOG_EXTENSION_SIB,
-                RRCLOG_SIB_CONTAINER,
-            ):
-                return
-
-            if len(signalling_message) < length:
-                warning(
-                    'Truncated WCDMA_SIGNALLING_MESSAGE payload (declared %d bytes, got %d)'
-                    % (length, len(signalling_message))
-                )
-                return
-
-            packet = signalling_message[:length]
+            radio_bearer = frame.radio_bearer
+            channel_type = frame.channel_type
+            packet = frame.payload
 
             pycrate_class = {
                 RRCLOG_SIG_UL_CCCH: RRC3G.Class_definitions.UL_CCCH_Message,
