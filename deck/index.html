@@ -3111,6 +3111,7 @@ function refreshStaleEndpoints(v){
   if(_isStale("ins",60000))fetchINS();
  }else if(v==="graph"){
   if(HISTS_MINS<1440||_isStale("fm",30000))fm(v);
+  if(_isStale("ins",60000))fetchINS();
  }
 }
 function setView(v){VIEW=v;var i,tabs=document.querySelectorAll(".tab"),tabsBar=$("tabs"),activeTab=null;
@@ -3490,7 +3491,7 @@ function _etagStore(u,et){if(!et)return;if(!_API_ETAGS)_API_ETAGS={};if(!Object.
 function _etagFetch(u,allowCond){var et=(allowCond&&_API_ETAGS&&Object.prototype.hasOwnProperty.call(_API_ETAGS,u))?_API_ETAGS[u]:"";return et?fetch(u,{headers:{"If-None-Match":et}}):fetch(u);}
 var INS=null;
 function fetchINS(){_LAST_FETCH.ins=Date.now();var u="/api/insights";_etagFetch(u,!!(INS&&INS.contacts)).then(function(r){var et=_etagRead(r);if(r.status===304){_etagStore(u,et);return null;}if(!r.ok)throw new Error(r.status);return r.json().then(function(d){return {d:d,et:et};});}).then(function(res){
- if(!res)return;var d=res.d;if(d&&d.contacts){_etagStore(u,res.et);INS=d;try{localStorage.setItem("deck_swr_ins_v1",JSON.stringify(d));}catch(e){}narr();if(VIEW==="pres"){loadPres();drawPresLedger();}if(M)render();}}).catch(function(){});}
+ if(!res)return;var d=res.d;if(d&&d.contacts){_etagStore(u,res.et);INS=d;try{localStorage.setItem("deck_swr_ins_v1",JSON.stringify(d));}catch(e){}narr();if(VIEW==="pres"){loadPres();drawPresLedger();}if(VIEW==="graph"){if(typeof drawGraph==="function")drawGraph();if(typeof drawSigLab==="function")drawSigLab(true);}if(M)render();}}).catch(function(){});}
 var TREND_SLOPE_MIN=0.4,TREND_SLOPE_MAX=20;
 function trendBadge(slope){
  if(typeof slope!=="number"||!isFinite(slope))return null;
@@ -3558,6 +3559,7 @@ function fm(){_LAST_FETCH.fm=Date.now();
    if(typeof buildField==="function")buildField();
    if(VIEW==="field"&&typeof startFieldLoop==="function")startFieldLoop();
   }
+  if(VIEW==="graph"&&typeof drawGraph==="function")drawGraph();
   if(DRAWK&&!DRAW_PENDING&&$("drawer")&&$("drawer").style.display==="block")openDrawer(DRAWK,{refresh:true});
   if(M)render();}).catch(function(){});
  var _hEt=(typeof HISTS_MINS==="number"&&HISTS_MINS===reqMins&&typeof _API_ETAGS==="object"&&_API_ETAGS&&Object.prototype.hasOwnProperty.call(_API_ETAGS,hUrl))?_API_ETAGS[hUrl]:"";
@@ -3571,7 +3573,7 @@ function fm(){_LAST_FETCH.fm=Date.now();
   if(VIEW==="graph"){if(typeof loadGraph==="function")loadGraph();drawSigLab(false);}
   if(M)render();}).catch(function(){});
  if(v==="fx")fetchPresenceHeat();}
-setTimeout(function(){if(!document.hidden&&(VIEW==="hud"||VIEW==="pres"))fetchINS();},2200);
+setTimeout(function(){if(!document.hidden&&(VIEW==="hud"||VIEW==="pres"||VIEW==="graph"))fetchINS();},2200);
 function fetchEST(){_LAST_FETCH.est=Date.now();fetch("/api/estate").then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(function(d){
  if(!d||d.ok===false||d.err)return;
  var bOk=typeof d.battery_pct==="number"&&isFinite(d.battery_pct)&&d.battery_pct>=0&&d.battery_pct<=100;
@@ -4076,7 +4078,7 @@ function drawFPProv(){_LAST_FETCH.fpProv=Date.now();fetch("/api/field_prov").the
  if(typeof syncFieldSize==="function")syncFieldSize();
 }).catch(function(){_fpProvErr(0);})}
 setInterval(function(){if(!document.hidden&&VIEW==="field")drawFPProv();},60000);setTimeout(function(){if(!document.hidden&&VIEW==="field")drawFPProv();},3000);
-setInterval(function(){if(!document.hidden&&(VIEW==="hud"||VIEW==="fx"||VIEW==="graph"))fm();},30000);if(!document.hidden&&(VIEW==="hud"||VIEW==="fx"||VIEW==="graph"))fm();setInterval(function(){if(!document.hidden&&(VIEW==="hud"||VIEW==="pres"))fetchINS();},60000);
+setInterval(function(){if(!document.hidden&&(VIEW==="hud"||VIEW==="fx"||VIEW==="graph"))fm();},30000);if(!document.hidden&&(VIEW==="hud"||VIEW==="fx"||VIEW==="graph"))fm();setInterval(function(){if(!document.hidden&&(VIEW==="hud"||VIEW==="pres"||VIEW==="graph"))fetchINS();},60000);
 var HUD_CONS=[],HUD_HOVER=null,HUD_PINNED_LOCK=null,HUD_OVERFLOW_CURSOR=-1,HUD_OVERFLOW_PILL=null,HUD_PEAKS=[],HUD_WF=null,HUD_WF_TS=(typeof performance!=="undefined"&&performance&&typeof performance.now==="function")?performance.now():Date.now(),HUD_RAF=0;
 var HUD_WF_DIRTY=false;
 function hudIsPlottableContact(c){
@@ -7512,8 +7514,17 @@ function loadGraph(){var force=!!arguments[0];
  var gw=gsz.W,gh=gsz.H,cx=gw/2,cy=gh/2;
  var ks=Object.keys(src||{}),i,j;
  var hRev=(typeof HISTS_REV==="number")?HISTS_REV:0;
+ var metaSig="0";
+ if(typeof M==="object"&&M){
+  var mw=M.wifi||[],mp=[];
+  for(i=0;i<mw.length;i++){
+   if(mw[i]&&mw[i].bssid&&mw[i].ssid&&mw[i].ssid!=="?"){
+    var mss=String(mw[i].ssid).trim();
+    if(mss&&mss!=="?"&&mss!=="<hidden>")mp.push(mw[i].bssid+"\x1f"+mss);}}
+  mp.sort();
+  metaSig="1:"+mp.join("\x1e");}
  var tmQ=tmActive?(hasTmCutoff?Math.floor(tmCutoff):"invalid"):"live";
- var revKey=hRev+"|"+(tmActive?1:0)+"|"+(tmLoading?1:0)+"|"+(tmHasDeep?1:0)+"|"+tmQ+"|"+gw+"x"+gh+"|"+ks.length;
+ var revKey=hRev+"|"+(tmActive?1:0)+"|"+(tmLoading?1:0)+"|"+(tmHasDeep?1:0)+"|"+tmQ+"|"+gw+"x"+gh+"|"+ks.length+"|"+metaSig;
  if(!force&&GN&&GN.revKey===revKey&&GN.srcRef===src)return;
  var buck={},top=[],bmin=9e15,bmax=0,hasAnyAtT={};
  for(i=0;i<ks.length;i++){var k0=ks[i],pts=src[k0]||[],bt={},pcnt=0;
@@ -7716,8 +7727,10 @@ function drawGraph(){if(!GN)return;var c=$("graphC");if(!c)return;
   }else{
    title=rawN===0?"NO RF HISTORY YET":"CONTACTS BELOW GRAPH THRESHOLDS";
    sub=rawN===0
-    ?"Waiting for RF contact samples from the collector. Nodes appear as activity is recorded."
-    :(rawN+" contact"+(rawN===1?"":"s")+" tracked in history with 0 qualifying samples (need >=6 transient or >=15 anchor; >=1 sparse).");
+    ?((typeof HISTS_REV==="number"&&HISTS_REV===0)
+     ?"STANDBY · Awaiting initial RF history snapshot from the collector."
+     :"STANDBY · Waiting for RF contact samples from the collector. Nodes appear as activity is recorded.")
+    :("STANDBY · "+rawN+" contact"+(rawN===1?"":"s")+" tracked in history with 0 qualifying samples (need >=6 transient or >=15 anchor; >=1 sparse).");
   }
   x.font=(W<440)?"bold 12px monospace":"bold 16px monospace";
   var tw1=x.measureText(title).width||title.length*8.5;
