@@ -48,11 +48,22 @@ from deck.lab.gnss_probe.nmea_capture import (
     PosixSerialReader,
     SelfHealingGnssCapture,
     SerialDisconnectError,
+    UBX_CFG_KEY_MSGOUT_NAV_SAT_UART1,
+    UBX_CFG_KEY_MSGOUT_NAV_SAT_USB,
+    UBX_CFG_VALSET_LAYER_RAM,
+    UBX_CLASS_ACK,
+    UBX_CLASS_CFG,
     UBX_CLASS_NAV,
+    UBX_ID_ACK_ACK,
+    UBX_ID_ACK_NAK,
+    UBX_ID_CFG_MSG,
+    UBX_ID_CFG_VALSET,
     UBX_ID_NAV_PVT,
     UBX_ID_NAV_SAT,
     UBX_ID_NAV_SVINFO,
     UBX_NAV_PVT_LEN,
+    build_ubx_cfg_msg,
+    build_ubx_cfg_valset_u1,
     build_ubx_frame,
     compute_nmea_checksum,
     demux_gnss_stream,
@@ -60,9 +71,11 @@ from deck.lab.gnss_probe.nmea_capture import (
     parse_gga,
     parse_gsv,
     parse_rmc,
+    parse_ubx_ack,
     parse_ubx_nav_pvt,
     parse_ubx_nav_sat,
     parse_ubx_nav_svinfo,
+    ubx_checksum,
     verify_nmea_checksum,
 )
 from deck.lab.gnss_probe.probe import run_hardware_preflight, run_probe
@@ -135,6 +148,11 @@ def make_ubx_nav_svinfo_bytes(cn0_list: List[int], itow: int = 123456) -> bytes:
         payload[base + 3] = 0x07  # quality
         payload[base + 4] = cno & 0xFF  # cno (dB-Hz)
     return build_ubx_frame(UBX_CLASS_NAV, UBX_ID_NAV_SVINFO, bytes(payload))
+
+
+def make_ubx_ack_bytes(cls_id: int, msg_id: int, ack: bool = True) -> bytes:
+    ack_id = UBX_ID_ACK_ACK if ack else UBX_ID_ACK_NAK
+    return build_ubx_frame(UBX_CLASS_ACK, ack_id, bytes([cls_id & 0xFF, msg_id & 0xFF]))
 
 
 class TestNmeaAndUbxParsing(unittest.TestCase):
@@ -423,6 +441,64 @@ class TestNmeaAndUbxParsing(unittest.TestCase):
             # 3rd fix: UBX NAV-PVT with NAV-SVINFO mean (37+41)/2 = 39.0
             self.assertEqual(emitted[2]["state"], STATE_LIVE_USB_UBX)
             self.assertAlmostEqual(emitted[2]["cn0"], 39.0, places=2)
+
+    def test_ubx_ack_and_cfg_frame_builders_and_ram_only_guard(self) -> None:
+        ack_raw = make_ubx_ack_bytes(UBX_CLASS_CFG, UBX_ID_CFG_MSG, ack=True)
+        nak_raw = make_ubx_ack_bytes(UBX_CLASS_CFG, UBX_ID_CFG_VALSET, ack=False)
+
+        p_ack = parse_ubx_ack(ack_raw)
+        self.assertIsNotNone(p_ack)
+        self.assertTrue(p_ack["ack"])
+        self.assertEqual(p_ack["protocol"], "UBX_ACK_ACK")
+        self.assertEqual(p_ack["cls_id"], UBX_CLASS_CFG)
+        self.assertEqual(p_ack["msg_id"], UBX_ID_CFG_MSG)
+
+        p_nak = parse_ubx_ack(nak_raw)
+        self.assertIsNotNone(p_nak)
+        self.assertFalse(p_nak["ack"])
+        self.assertEqual(p_nak["protocol"], "UBX_ACK_NAK")
+        self.assertEqual(p_nak["cls_id"], UBX_CLASS_CFG)
+        self.assertEqual(p_nak["msg_id"], UBX_ID_CFG_VALSET)
+
+        # Corrupt checksum rejected
+        bad_ack = bytearray(ack_raw)
+        bad_ack[-1] ^= 0xFF
+        self.assertIsNone(parse_ubx_ack(bytes(bad_ack)))
+
+        # demux_gnss_stream surfaces ACK/NAK cleanly
+        buf = bytearray(ack_raw + nak_raw)
+        events = demux_gnss_stream(buf)
+        self.assertEqual(len(buf), 0)
+        self.assertEqual([k for k, _ in events], ["ubx_ack_ack", "ubx_ack_nak"])
+
+        # UBX-CFG-MSG builder
+        cfg_msg = build_ubx_cfg_msg(UBX_CLASS_NAV, UBX_ID_NAV_SAT, rate=1)
+        self.assertEqual(len(cfg_msg), 11)
+        self.assertEqual(cfg_msg[:2], b"\xB5\x62")
+        self.assertEqual(struct.unpack_from("<BBH", cfg_msg, 2), (UBX_CLASS_CFG, UBX_ID_CFG_MSG, 3))
+        self.assertEqual(cfg_msg[6:9], bytes([UBX_CLASS_NAV, UBX_ID_NAV_SAT, 1]))
+        self.assertEqual(tuple(cfg_msg[9:11]), ubx_checksum(cfg_msg[2:9]))
+
+        # UBX-CFG-VALSET RAM-only builder
+        cfg_valset = build_ubx_cfg_valset_u1([(UBX_CFG_KEY_MSGOUT_NAV_SAT_USB, 1)])
+        self.assertEqual(cfg_valset[:2], b"\xB5\x62")
+        self.assertEqual(
+            struct.unpack_from("<BBH", cfg_valset, 2),
+            (UBX_CLASS_CFG, UBX_ID_CFG_VALSET, 9),
+        )
+        # version=0, layers=0x01 (RAM only), reserved=0x0000
+        self.assertEqual(cfg_valset[6:10], bytes([0x00, UBX_CFG_VALSET_LAYER_RAM, 0x00, 0x00]))
+        key_id, rate = struct.unpack_from("<IB", cfg_valset, 10)
+        self.assertEqual(key_id, UBX_CFG_KEY_MSGOUT_NAV_SAT_USB)
+        self.assertEqual(rate, 1)
+        self.assertEqual(tuple(cfg_valset[15:17]), ubx_checksum(cfg_valset[2:15]))
+
+        # Non-RAM persistence layers (BBR=0x02, Flash=0x04, RAM+BBR=0x03) are strictly rejected
+        for bad_layer in (0x00, 0x02, 0x03, 0x04, 0x07):
+            with self.assertRaises(ValueError):
+                build_ubx_cfg_valset_u1([(UBX_CFG_KEY_MSGOUT_NAV_SAT_USB, 1)], layers=bad_layer)
+        with self.assertRaises(ValueError):
+            build_ubx_cfg_valset_u1([])
 
 
 class TestOptInLockAndPreflight(unittest.TestCase):
@@ -1875,6 +1951,441 @@ class TestSelfHealingRecoveryAndGates(unittest.TestCase):
                         cap.backoff_history,
                         [1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 1.0, 2.0],
                     )
+
+    def test_posix_serial_reader_rdwr_write_bytes_and_rdonly_fallback(self) -> None:
+        # 1. Normal PTY open uses O_RDWR and supports write_bytes
+        master_fd, slave_fd = pty.openpty()
+        slave_name = os.ttyname(slave_fd)
+        reader = PosixSerialReader(slave_name, baud=9600)
+        try:
+            reader.open()
+            self.assertIsNotNone(reader.fd)
+            self.assertTrue(reader.writable)
+            self.assertFalse(reader.read_only_fallback)
+            tx_frame = build_ubx_cfg_msg(UBX_CLASS_NAV, UBX_ID_NAV_SAT, rate=1)
+            written = reader.write_bytes(tx_frame, timeout=1.0)
+            self.assertEqual(written, len(tx_frame))
+            echoed = os.read(master_fd, 64)
+            self.assertEqual(echoed, tx_frame)
+        finally:
+            reader.close()
+            self.assertFalse(reader.writable)
+            self.assertFalse(reader.read_only_fallback)
+            for fd in (master_fd, slave_fd):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+        # 2. PermissionError on O_RDWR falls back cleanly to O_RDONLY and completes passive capture
+        master_fd2, slave_fd2 = pty.openpty()
+        slave_name2 = os.ttyname(slave_fd2)
+        real_open = os.open
+        open_flags_seen: List[int] = []
+
+        def _fake_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            if path == slave_name2:
+                open_flags_seen.append(flags)
+                if flags & os.O_RDWR:
+                    raise PermissionError(errno.EACCES, "read-only serial device", path)
+            return real_open(path, flags, *args, **kwargs)
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                out_dir = Path(tmp) / "out"
+                ro_reader = PosixSerialReader(slave_name2, baud=9600)
+
+                with mock.patch("deck.lab.gnss_probe.nmea_capture.os.open", side_effect=_fake_open):
+                    ro_reader.open()
+                    self.assertTrue(any(f & os.O_RDWR for f in open_flags_seen))
+                    self.assertTrue(any((f & os.O_RDWR) == 0 for f in open_flags_seen))
+                    self.assertFalse(ro_reader.writable)
+                    self.assertTrue(ro_reader.read_only_fallback)
+                    self.assertEqual(ro_reader.write_bytes(b"\xB5\x62"), 0)
+
+                    # Feed a passive UBX NAV-SAT + NAV-PVT burst over PTY and capture cleanly
+                    payload = make_ubx_nav_sat_bytes([41, 39, 43]) + make_ubx_nav_pvt_bytes(
+                        num_sv=10, hmsl_m=19.5
+                    )
+                    os.write(master_fd2, payload)
+
+                    ro_reader.close()
+                    open_flags_seen.clear()
+
+                    cap = SelfHealingGnssCapture(
+                        out_dir=out_dir,
+                        device_finder=lambda: (slave_name2, "USB_SERIAL_READY"),
+                        reader_factory=lambda dev, b: PosixSerialReader(dev, b),
+                        sleep_fn=lambda _s: None,
+                        ubx_provision_grace_s=0.0,
+                    )
+                    snap = cap.run(duration_seconds=0.0)
+
+                self.assertEqual(cap.fix_count, 1)
+                self.assertEqual(snap["state"], STATE_LIVE_USB_UBX)
+                self.assertAlmostEqual(snap["cn0"], 41.0, places=2)
+                events = [
+                    json.loads(line)
+                    for line in (out_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+                self.assertTrue(any(e.get("event") == "serial_read_only_fallback" for e in events))
+                self.assertFalse(any(e.get("event") == "ubx_provision_tx" for e in events))
+        finally:
+            for fd in (master_fd2, slave_fd2):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    def test_active_ubx_cn0_provisioning_nav_sat_and_gates_1_and_3(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            now = [100.0]
+
+            def _fake_monotonic() -> float:
+                return now[0]
+
+            class _ProvisioningUbxReader:
+                """Mock u-blox receiver emitting only NAV-PVT until provisioned for NAV-SAT."""
+
+                def __init__(self, start_sec: int, total_fixes_after_tx: int) -> None:
+                    self._start_sec = start_sec
+                    self._remaining_after_tx = total_fixes_after_tx
+                    self._initial_pvt_sent = 0
+                    self.writable = True
+                    self.closed = False
+                    self.tx_chunks: List[bytes] = []
+                    self._pending_rx: List[bytes] = []
+
+                def open(self) -> None:
+                    self.closed = False
+
+                def write_bytes(self, data: bytes, timeout: float = 0.2) -> int:
+                    self.tx_chunks.append(bytes(data))
+                    # Simulate u-blox 9/10 ACK for CFG-VALSET + immediate NAV-SAT output
+                    self._pending_rx.append(
+                        make_ubx_ack_bytes(UBX_CLASS_CFG, UBX_ID_CFG_VALSET, ack=True)
+                        + make_ubx_nav_sat_bytes([42, 40, 38, 44, 0])
+                    )
+                    return len(data)
+
+                def read_chunk(self, timeout: float = 0.5, max_bytes: int = 4096) -> bytes:
+                    if self._pending_rx:
+                        return self._pending_rx.pop(0)
+                    if not self.tx_chunks:
+                        # Emit 2 NAV-PVT frames without C/N0 spaced across the 2.0s grace window
+                        self._initial_pvt_sent += 1
+                        if self._initial_pvt_sent == 1:
+                            # First PVT starts grace window at t=100.0 (no TX yet)
+                            return make_ubx_nav_pvt_bytes(sec=1, num_sv=10, hmsl_m=16.0)
+                        now[0] += 2.5
+                        return make_ubx_nav_pvt_bytes(sec=2, num_sv=10, hmsl_m=16.0)
+                    if self._remaining_after_tx > 0:
+                        idx = self._remaining_after_tx
+                        self._remaining_after_tx -= 1
+                        now[0] += 1.0
+                        return make_ubx_nav_pvt_bytes(
+                            sec=self._start_sec + (10 - idx),
+                            num_sv=10,
+                            lat_deg=37.7749,
+                            lon_deg=-122.4194,
+                            hmsl_m=16.0,
+                        )
+                    raise SerialDisconnectError(errno.EIO, "USB receiver unplugged")
+
+                def close(self) -> None:
+                    self.closed = True
+
+            device_sequence: List[Tuple[Optional[str], str]] = [
+                ("/dev/ttyACM0", "USB_SERIAL_READY"),
+                (None, STATE_STANDBY_NO_USB_SERIAL),
+                ("/dev/ttyACM0", "USB_SERIAL_READY"),
+            ]
+            readers: List[_ProvisioningUbxReader] = []
+
+            def _finder() -> Tuple[Optional[str], str]:
+                if device_sequence:
+                    return device_sequence.pop(0)
+                return None, STATE_STANDBY_NO_USB_SERIAL
+
+            def _factory(_dev: str, _baud: int) -> _ProvisioningUbxReader:
+                idx = len(readers)
+                r = _ProvisioningUbxReader(
+                    start_sec=10 if idx == 0 else 30,
+                    total_fixes_after_tx=5,
+                )
+                readers.append(r)
+                return r
+
+            cap = SelfHealingGnssCapture(
+                out_dir=out_dir,
+                device_finder=_finder,
+                reader_factory=_factory,
+                initial_backoff_s=1.0,
+                max_backoff_s=4.0,
+                sleep_fn=lambda _s: None,
+                ubx_provision_grace_s=2.0,
+            )
+
+            with mock.patch(
+                "deck.lab.gnss_probe.nmea_capture.time.monotonic",
+                side_effect=_fake_monotonic,
+            ):
+                cap.run(max_cycles=3)
+
+            # Provisioned exactly once per connection (2 connections -> 1 TX burst each)
+            self.assertEqual(len(readers), 2)
+            expected_cfg_msg = build_ubx_cfg_msg(UBX_CLASS_NAV, UBX_ID_NAV_SAT, rate=1)
+            expected_cfg_valset = build_ubx_cfg_valset_u1([(UBX_CFG_KEY_MSGOUT_NAV_SAT_USB, 1)])
+            for r in readers:
+                self.assertEqual(len(r.tx_chunks), 1)
+                self.assertEqual(r.tx_chunks[0], expected_cfg_msg + expected_cfg_valset)
+                # Never sends UBX-CFG-CFG (0x06 0x09) persistence command
+                self.assertNotIn(b"\xB5\x62\x06\x09", r.tx_chunks[0])
+
+            # Write read-only modem audit and verify Gates 1 & 3 PASS
+            audit = run_modem_audit(
+                diag_path=str(Path(tmp) / "missing_diag"),
+                dev_root=tmp,
+                proc_root=tmp,
+                qmux_paths=(),
+            )
+            write_json_atomic(out_dir / "modem_audit.json", audit)
+
+            records = [
+                json.loads(line)
+                for line in (out_dir / "gnss_lab.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            # Both connections emit provisioned fixes with real C/N0 > 0
+            self.assertGreaterEqual(sum(1 for r in records if r["cn0"] is not None), 10)
+
+            events = [
+                json.loads(line)
+                for line in (out_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            tx_events = [e for e in events if e.get("event") == "ubx_provision_tx"]
+            ack_events = [e for e in events if e.get("event") == "ubx_provision_ack"]
+            self.assertEqual(len(tx_events), 2)
+            self.assertEqual(len(ack_events), 2)
+
+    def test_active_ubx_cn0_provisioning_single_connection_passes_gates_1_and_3(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            now = [500.0]
+
+            class _UbxNavPvtOnlyReader:
+                def __init__(self, fixes_after_tx: int) -> None:
+                    self._fixes_after_tx = fixes_after_tx
+                    self._sent_pre = False
+                    self.writable = True
+                    self.tx_chunks: List[bytes] = []
+                    self._rx: List[bytes] = []
+
+                def open(self) -> None:
+                    pass
+
+                def write_bytes(self, data: bytes, timeout: float = 0.2) -> int:
+                    self.tx_chunks.append(bytes(data))
+                    self._rx.append(
+                        make_ubx_ack_bytes(UBX_CLASS_CFG, UBX_ID_CFG_MSG, ack=True)
+                        + make_ubx_nav_sat_bytes([43, 41, 39, 37])
+                    )
+                    return len(data)
+
+                def read_chunk(self, timeout: float = 0.5, max_bytes: int = 4096) -> bytes:
+                    if self._rx:
+                        return self._rx.pop(0)
+                    if not self._sent_pre:
+                        self._sent_pre = True
+                        return make_ubx_nav_pvt_bytes(sec=1, num_sv=10, hmsl_m=20.0)
+                    if not self.tx_chunks:
+                        now[0] += 3.0
+                        return b""
+                    if self._fixes_after_tx > 0:
+                        self._fixes_after_tx -= 1
+                        now[0] += 1.0
+                        return make_ubx_nav_pvt_bytes(
+                            sec=10 + self._fixes_after_tx,
+                            num_sv=10,
+                            lat_deg=37.7749,
+                            lon_deg=-122.4194,
+                            hmsl_m=20.0,
+                        )
+                    raise SerialDisconnectError(errno.EIO, "unplugged")
+
+                def close(self) -> None:
+                    pass
+
+            device_sequence: List[Tuple[Optional[str], str]] = [
+                ("/dev/ttyUSB0", "USB_SERIAL_READY"),
+                (None, STATE_STANDBY_NO_USB_SERIAL),
+                ("/dev/ttyUSB0", "USB_SERIAL_READY"),
+            ]
+            readers: List[_UbxNavPvtOnlyReader] = []
+
+            def _finder() -> Tuple[Optional[str], str]:
+                if device_sequence:
+                    return device_sequence.pop(0)
+                return None, STATE_STANDBY_NO_USB_SERIAL
+
+            def _factory(_dev: str, _baud: int) -> _UbxNavPvtOnlyReader:
+                r = _UbxNavPvtOnlyReader(fixes_after_tx=10 if len(readers) == 0 else 2)
+                readers.append(r)
+                return r
+
+            cap = SelfHealingGnssCapture(
+                out_dir=out_dir,
+                device_finder=_finder,
+                reader_factory=_factory,
+                sleep_fn=lambda _s: None,
+                ubx_provision_grace_s=2.0,
+            )
+            with mock.patch(
+                "deck.lab.gnss_probe.nmea_capture.time.monotonic",
+                side_effect=lambda: now[0],
+            ):
+                cap.run(max_cycles=3)
+
+            # ttyUSB0 selects UART1 VALSET key
+            expected_valset = build_ubx_cfg_valset_u1([(UBX_CFG_KEY_MSGOUT_NAV_SAT_UART1, 1)])
+            self.assertIn(expected_valset, readers[0].tx_chunks[0])
+
+            audit = run_modem_audit(
+                diag_path=str(Path(tmp) / "missing_diag"),
+                dev_root=tmp,
+                proc_root=tmp,
+                qmux_paths=(),
+            )
+            write_json_atomic(out_dir / "modem_audit.json", audit)
+
+            ver = verify_run(out_dir=out_dir, min_consecutive_fixes=10, require_recovery=True)
+            self.assertTrue(ver["passed"], msg=json.dumps(ver, indent=2))
+            gates = evaluate_all_gates(out_dir)
+            by_gate = {g["gate"]: g for g in gates["gates"]}
+            self.assertEqual(by_gate[1]["status"], "PASS")
+            self.assertEqual(by_gate[3]["status"], "PASS")
+
+    def test_active_ubx_cn0_provisioning_nak_triggers_bounded_svinfo_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+
+            class _LegacyUbloxReader:
+                """Mock u-blox 6/7 receiver that NAKs NAV-SAT and accepts NAV-SVINFO."""
+
+                def __init__(self) -> None:
+                    self.writable = True
+                    self.tx_chunks: List[bytes] = []
+                    self._stage = 0
+
+                def open(self) -> None:
+                    pass
+
+                def write_bytes(self, data: bytes, timeout: float = 0.2) -> int:
+                    self.tx_chunks.append(bytes(data))
+                    return len(data)
+
+                def read_chunk(self, timeout: float = 0.5, max_bytes: int = 4096) -> bytes:
+                    self._stage += 1
+                    if self._stage == 1:
+                        return make_ubx_nav_pvt_bytes(sec=1, num_sv=8, hmsl_m=15.0)
+                    if self._stage == 2:
+                        # NAK both CFG-MSG(NAV-SAT) and CFG-VALSET
+                        return (
+                            make_ubx_ack_bytes(UBX_CLASS_CFG, UBX_ID_CFG_MSG, ack=False)
+                            + make_ubx_ack_bytes(UBX_CLASS_CFG, UBX_ID_CFG_VALSET, ack=False)
+                        )
+                    if self._stage == 3:
+                        # ACK fallback CFG-MSG(NAV-SVINFO) and emit NAV-SVINFO + NAV-PVT
+                        return (
+                            make_ubx_ack_bytes(UBX_CLASS_CFG, UBX_ID_CFG_MSG, ack=True)
+                            + make_ubx_nav_svinfo_bytes([36, 40, 44, 0])
+                            + make_ubx_nav_pvt_bytes(sec=2, num_sv=8, hmsl_m=15.0)
+                        )
+                    if self._stage == 4:
+                        # Additional PVT must not trigger any more TX
+                        return make_ubx_nav_pvt_bytes(sec=3, num_sv=8, hmsl_m=15.0)
+                    raise SerialDisconnectError(errno.EIO, "done")
+
+                def close(self) -> None:
+                    pass
+
+            reader = _LegacyUbloxReader()
+            cap = SelfHealingGnssCapture(
+                out_dir=out_dir,
+                device_finder=lambda: ("/dev/ttyACM0", "USB_SERIAL_READY"),
+                reader_factory=lambda _d, _b: reader,
+                sleep_fn=lambda _s: None,
+                ubx_provision_grace_s=0.0,
+            )
+            cap.run(max_cycles=1)
+
+            # Exactly 2 TX calls: primary (CFG-MSG NAV-SAT + CFG-VALSET), then fallback (CFG-MSG NAV-SVINFO)
+            self.assertEqual(len(reader.tx_chunks), 2)
+            self.assertEqual(
+                reader.tx_chunks[1],
+                build_ubx_cfg_msg(UBX_CLASS_NAV, UBX_ID_NAV_SVINFO, rate=1),
+            )
+
+            records = [
+                json.loads(line)
+                for line in (out_dir / "gnss_lab.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(len(records), 3)
+            self.assertIsNone(records[0]["cn0"])
+            self.assertAlmostEqual(records[1]["cn0"], 40.0, places=2)
+            self.assertAlmostEqual(records[2]["cn0"], 40.0, places=2)
+
+            events = [
+                json.loads(line)
+                for line in (out_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertTrue(any(e.get("event") == "ubx_provision_nak" for e in events))
+            self.assertTrue(
+                any(
+                    e.get("event") == "ubx_provision_tx" and e.get("target") == "UBX_NAV_SVINFO"
+                    for e in events
+                )
+            )
+
+    def test_ubx_provisioning_never_transmits_on_nmea_only_or_existing_cn0(self) -> None:
+        nmea_only = (
+            make_nmea("GNRMC,123519,A,3746.4940,N,12225.1640,W,0.1,90.0,181226,,,A")
+            + "\r\n"
+            + make_nmea("GNGGA,123519,3746.4940,N,12225.1640,W,1,08,0.9,15.4,M,-30.0,M,,")
+            + "\r\n"
+        ).encode("ascii")
+        ubx_with_sat = make_ubx_nav_pvt_bytes(sec=1, num_sv=9) + make_ubx_nav_sat_bytes([40, 42])
+
+        for label, chunks in (
+            ("nmea_only_no_gsv", [nmea_only, nmea_only]),
+            ("ubx_with_nav_sat", [ubx_with_sat, make_ubx_nav_pvt_bytes(sec=2, num_sv=9)]),
+        ):
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    out_dir = Path(tmp) / "out"
+                    tx_calls: List[bytes] = []
+
+                    class _SpyReader(_ScriptedSerialReader):
+                        writable = True
+
+                        def write_bytes(self, data: bytes, timeout: float = 0.2) -> int:
+                            tx_calls.append(bytes(data))
+                            return len(data)
+
+                    cap = SelfHealingGnssCapture(
+                        out_dir=out_dir,
+                        device_finder=lambda: ("/dev/ttyACM0", "USB_SERIAL_READY"),
+                        reader_factory=lambda _d, _b: _SpyReader(list(chunks)),
+                        sleep_fn=lambda _s: None,
+                        ubx_provision_grace_s=0.0,
+                    )
+                    cap.run(max_cycles=1)
+                    self.assertEqual(tx_calls, [])
 
 
 if __name__ == "__main__":

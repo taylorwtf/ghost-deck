@@ -61,13 +61,22 @@ BAUD_MAP: Dict[int, int] = {
     115200: termios.B115200,
 }
 
-# UBX protocol constants (NAV-PVT, NAV-SAT, NAV-SVINFO)
+# UBX protocol constants (NAV-PVT, NAV-SAT, NAV-SVINFO, ACK, CFG)
 UBX_SYNC_1 = 0xB5
 UBX_SYNC_2 = 0x62
 UBX_CLASS_NAV = 0x01
 UBX_ID_NAV_PVT = 0x07
 UBX_ID_NAV_SVINFO = 0x30
 UBX_ID_NAV_SAT = 0x35
+UBX_CLASS_ACK = 0x05
+UBX_ID_ACK_NAK = 0x00
+UBX_ID_ACK_ACK = 0x01
+UBX_CLASS_CFG = 0x06
+UBX_ID_CFG_MSG = 0x01
+UBX_ID_CFG_VALSET = 0x8A
+UBX_CFG_VALSET_LAYER_RAM = 0x01
+UBX_CFG_KEY_MSGOUT_NAV_SAT_UART1 = 0x20910016
+UBX_CFG_KEY_MSGOUT_NAV_SAT_USB = 0x20910018
 UBX_NAV_PVT_LEN = 92
 UBX_MAX_PAYLOAD_LEN = 4096
 NMEA_MAX_LINE_LEN = 512
@@ -497,6 +506,54 @@ def parse_ubx_nav_svinfo(frame: bytes) -> Optional[Dict[str, Any]]:
     }
 
 
+def parse_ubx_ack(frame: bytes) -> Optional[Dict[str, Any]]:
+    """Verify and decode a complete UBX ``ACK-ACK`` (0x05 0x01) or ``ACK-NAK`` (0x05 0x00) frame."""
+    if len(frame) < 10:
+        return None
+    if frame[0] != UBX_SYNC_1 or frame[1] != UBX_SYNC_2:
+        return None
+    msg_class, msg_id, payload_len = struct.unpack_from("<BBH", frame, 2)
+    if msg_class != UBX_CLASS_ACK or msg_id not in (UBX_ID_ACK_ACK, UBX_ID_ACK_NAK):
+        return None
+    if payload_len != 2:
+        return None
+    payload = _verify_ubx_frame(frame, UBX_CLASS_ACK, msg_id)
+    if payload is None or len(payload) != 2:
+        return None
+    is_ack = msg_id == UBX_ID_ACK_ACK
+    return {
+        "protocol": "UBX_ACK_ACK" if is_ack else "UBX_ACK_NAK",
+        "ack": is_ack,
+        "cls_id": int(payload[0]),
+        "msg_id": int(payload[1]),
+    }
+
+
+def build_ubx_cfg_msg(msg_class: int, msg_id: int, rate: int = 1) -> bytes:
+    """Build a RAM-only ``UBX-CFG-MSG`` (0x06 0x01) frame for the current port (u-blox 6/7/8)."""
+    payload = struct.pack("<BBB", msg_class & 0xFF, msg_id & 0xFF, rate & 0xFF)
+    return build_ubx_frame(UBX_CLASS_CFG, UBX_ID_CFG_MSG, payload)
+
+
+def build_ubx_cfg_valset_u1(
+    items: Sequence[Tuple[int, int]],
+    layers: int = UBX_CFG_VALSET_LAYER_RAM,
+) -> bytes:
+    """Build a RAM-only ``UBX-CFG-VALSET`` (0x06 0x8A) frame for 1-byte keys (u-blox 9/10).
+
+    Strictly enforces RAM-only configuration (``layers == 0x01``) so receiver
+    defaults always restore on power cycle.
+    """
+    if layers != UBX_CFG_VALSET_LAYER_RAM:
+        raise ValueError("Only RAM layer (0x01) is permitted for UBX-CFG-VALSET")
+    if not items:
+        raise ValueError("UBX-CFG-VALSET requires at least one (key_id, value) item")
+    payload = bytearray(struct.pack("<BBH", 0x00, UBX_CFG_VALSET_LAYER_RAM, 0x0000))
+    for key_id, val in items:
+        payload.extend(struct.pack("<IB", key_id & 0xFFFFFFFF, val & 0xFF))
+    return build_ubx_frame(UBX_CLASS_CFG, UBX_ID_CFG_VALSET, bytes(payload))
+
+
 def extract_ubx_nav_pvt_frames(buf: bytearray) -> List[Dict[str, Any]]:
     """Scan and consume any complete UBX ``NAV-PVT`` frames from ``buf``."""
     decoded: List[Dict[str, Any]] = []
@@ -536,6 +593,8 @@ def demux_gnss_stream(buf: bytearray) -> List[Tuple[str, Any]]:
     - ``"ubx_nav_pvt"``: decoded ``parse_ubx_nav_pvt`` dict
     - ``"ubx_nav_sat"``: decoded ``parse_ubx_nav_sat`` dict
     - ``"ubx_nav_svinfo"``: decoded ``parse_ubx_nav_svinfo`` dict
+    - ``"ubx_ack_ack"``: decoded ``parse_ubx_ack`` dict (ACK)
+    - ``"ubx_ack_nak"``: decoded ``parse_ubx_ack`` dict (NAK)
     - ``"nmea_line"``: ASCII NMEA sentence string starting with ``$``
     """
     events: List[Tuple[str, Any]] = []
@@ -586,6 +645,11 @@ def demux_gnss_stream(buf: bytearray) -> List[Tuple[str, Any]]:
                     parsed = parse_ubx_nav_svinfo(frame)
                     if parsed is not None:
                         events.append(("ubx_nav_svinfo", parsed))
+            elif msg_class == UBX_CLASS_ACK and msg_id in (UBX_ID_ACK_ACK, UBX_ID_ACK_NAK):
+                parsed = parse_ubx_ack(frame)
+                if parsed is not None:
+                    kind = "ubx_ack_ack" if msg_id == UBX_ID_ACK_ACK else "ubx_ack_nak"
+                    events.append((kind, parsed))
             continue
 
         # 2. Potential ASCII NMEA sentence starting with '$' at index 0
@@ -835,22 +899,33 @@ class SerialDisconnectError(OSError):
 
 
 class PosixSerialReader:
-    """Stdlib POSIX ``termios`` + ``select`` raw 8N1 serial reader."""
+    """Stdlib POSIX ``termios`` + ``select`` raw 8N1 serial reader with optional TX."""
 
     def __init__(self, device: str, baud: int = 9600) -> None:
         self.device = device
         self.baud = baud
         self.fd: Optional[int] = None
+        self.writable: bool = False
+        self.read_only_fallback: bool = False
 
     def open(self) -> None:
         if self.fd is not None:
             return
-        flags = os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK
-        fd = os.open(self.device, flags)
+        self.writable = False
+        self.read_only_fallback = False
+        try:
+            fd = os.open(self.device, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+            self.writable = True
+        except PermissionError:
+            fd = os.open(self.device, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+            self.writable = False
+            self.read_only_fallback = True
         try:
             self._configure_termios(fd, self.baud)
         except Exception:
             os.close(fd)
+            self.writable = False
+            self.read_only_fallback = False
             raise
         self.fd = fd
 
@@ -911,7 +986,44 @@ class PosixSerialReader:
             raise SerialDisconnectError(errno.ENODEV, "EOF on serial device (unplugged)")
         return chunk
 
+    def write_bytes(self, data: bytes, timeout: float = 0.2) -> int:
+        """Write raw bytes without blocking indefinitely.
+
+        Returns the number of bytes written, or ``0`` if closed or read-only.
+        """
+        if self.fd is None or not self.writable or not data:
+            return 0
+        view = memoryview(data)
+        total = 0
+        deadline = time.monotonic() + max(0.0, timeout)
+        while total < len(view):
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                _, writable, errored = select.select([], [self.fd], [self.fd], remaining)
+            except (OSError, ValueError) as exc:
+                raise SerialDisconnectError(errno.EIO, f"select write failed: {exc}") from exc
+            if errored:
+                raise SerialDisconnectError(errno.EIO, "serial fd reported error condition on write")
+            if not writable:
+                break
+            try:
+                written = os.write(self.fd, view[total:])
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    if time.monotonic() >= deadline:
+                        break
+                    continue
+                if exc.errno in DISCONNECT_ERRNOS:
+                    raise SerialDisconnectError(exc.errno or errno.EIO, str(exc)) from exc
+                raise
+            if written <= 0:
+                break
+            total += written
+        return total
+
     def close(self) -> None:
+        self.writable = False
+        self.read_only_fallback = False
         if self.fd is not None:
             fd = self.fd
             self.fd = None
@@ -919,6 +1031,125 @@ class PosixSerialReader:
                 os.close(fd)
             except OSError:
                 pass
+
+
+# ---------------------------------------------------------------------------
+# Bounded RAM-only UBX C/N0 provisioning state machine
+# ---------------------------------------------------------------------------
+
+
+class UbxCn0Provisioner:
+    """Bounded per-connection UBX C/N0 provisioning state machine.
+
+    Waits until valid UBX ``NAV-PVT`` frames arrive with ``cn0 is None`` for a
+    configurable grace window before transmitting RAM-only ``UBX-CFG-MSG``
+    (u-blox 6/7/8) and ``UBX-CFG-VALSET`` (u-blox 9/10) frames once per
+    connection to enable ``UBX-NAV-SAT`` at 1 Hz. If ``UBX-ACK-NAK`` is received
+    for ``UBX-CFG-MSG`` without ``NAV-SAT`` acknowledgement, sends a single
+    bounded fallback ``UBX-CFG-MSG`` for ``UBX-NAV-SVINFO`` at 1 Hz.
+    """
+
+    STATE_IDLE = "IDLE"
+    STATE_OBSERVING = "OBSERVING"
+    STATE_SAT_SENT = "SAT_SENT"
+    STATE_SVINFO_FALLBACK_SENT = "SVINFO_FALLBACK_SENT"
+    STATE_DONE = "DONE"
+
+    def __init__(
+        self,
+        device: str = "",
+        grace_window_s: float = 2.0,
+        enabled: bool = True,
+    ) -> None:
+        self.device = device
+        self.grace_window_s = max(0.0, float(grace_window_s))
+        self.enabled = bool(enabled)
+        self.state: str = self.STATE_IDLE if self.enabled else self.STATE_DONE
+        self.first_pvt_no_cn0_ts: Optional[float] = None
+        self.primary_sent: bool = False
+        self.fallback_sent: bool = False
+        self.nav_sat_acked: bool = False
+        self.cfg_msg_nacked: bool = False
+        self.ack_events: List[Dict[str, Any]] = []
+        self.nak_events: List[Dict[str, Any]] = []
+
+    def _valset_key_for_device(self) -> int:
+        if "ttyUSB" in os.path.basename(self.device):
+            return UBX_CFG_KEY_MSGOUT_NAV_SAT_UART1
+        return UBX_CFG_KEY_MSGOUT_NAV_SAT_USB
+
+    def on_cn0_received(self) -> None:
+        """Mark C/N0 telemetry present so no further provisioning TX is needed."""
+        self.state = self.STATE_DONE
+
+    def on_nav_pvt(self, cn0: Optional[float], now_mono: Optional[float] = None) -> None:
+        """Record arrival of a checksum-verified UBX ``NAV-PVT`` frame."""
+        if not self.enabled or self.state == self.STATE_DONE:
+            return
+        if cn0 is not None and cn0 > 0:
+            self.state = self.STATE_DONE
+            return
+        if self.state == self.STATE_IDLE:
+            self.state = self.STATE_OBSERVING
+            self.first_pvt_no_cn0_ts = time.monotonic() if now_mono is None else now_mono
+
+    def on_ack(self, ack_msg: Dict[str, Any]) -> None:
+        """Track ``UBX-ACK-ACK`` and ``UBX-ACK-NAK`` responses to provisioning frames."""
+        is_ack = bool(ack_msg.get("ack"))
+        cls_id = ack_msg.get("cls_id")
+        msg_id = ack_msg.get("msg_id")
+        if is_ack:
+            self.ack_events.append(dict(ack_msg))
+            if cls_id == UBX_CLASS_CFG and msg_id in (UBX_ID_CFG_MSG, UBX_ID_CFG_VALSET):
+                if self.state == self.STATE_SAT_SENT:
+                    self.nav_sat_acked = True
+                    self.state = self.STATE_DONE
+                elif self.state == self.STATE_SVINFO_FALLBACK_SENT and msg_id == UBX_ID_CFG_MSG:
+                    self.state = self.STATE_DONE
+        else:
+            self.nak_events.append(dict(ack_msg))
+            if cls_id == UBX_CLASS_CFG and msg_id == UBX_ID_CFG_MSG:
+                if self.state == self.STATE_SAT_SENT:
+                    self.cfg_msg_nacked = True
+                elif self.state == self.STATE_SVINFO_FALLBACK_SENT:
+                    self.state = self.STATE_DONE
+
+    def pop_pending_tx(
+        self,
+        cn0: Optional[float],
+        now_mono: Optional[float] = None,
+    ) -> Optional[Tuple[str, List[str], bytes]]:
+        """Return ``(target, frame_names, payload_bytes)`` if a bounded TX is due, else ``None``."""
+        if not self.enabled or self.state == self.STATE_DONE:
+            return None
+        if cn0 is not None and cn0 > 0:
+            self.state = self.STATE_DONE
+            return None
+
+        now = time.monotonic() if now_mono is None else now_mono
+
+        if self.state == self.STATE_OBSERVING and not self.primary_sent:
+            if self.first_pvt_no_cn0_ts is not None and (
+                now - self.first_pvt_no_cn0_ts >= self.grace_window_s
+            ):
+                cfg_msg = build_ubx_cfg_msg(UBX_CLASS_NAV, UBX_ID_NAV_SAT, rate=1)
+                cfg_valset = build_ubx_cfg_valset_u1([(self._valset_key_for_device(), 1)])
+                self.primary_sent = True
+                self.state = self.STATE_SAT_SENT
+                return ("UBX_NAV_SAT", ["UBX_CFG_MSG", "UBX_CFG_VALSET"], cfg_msg + cfg_valset)
+
+        if (
+            self.state == self.STATE_SAT_SENT
+            and self.cfg_msg_nacked
+            and not self.nav_sat_acked
+            and not self.fallback_sent
+        ):
+            cfg_svinfo = build_ubx_cfg_msg(UBX_CLASS_NAV, UBX_ID_NAV_SVINFO, rate=1)
+            self.fallback_sent = True
+            self.state = self.STATE_SVINFO_FALLBACK_SENT
+            return ("UBX_NAV_SVINFO", ["UBX_CFG_MSG"], cfg_svinfo)
+
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -970,6 +1201,8 @@ class SelfHealingGnssCapture:
         read_timeout_s: float = 0.5,
         modem_audit_summary: Optional[Dict[str, Any]] = None,
         sleep_fn: Callable[[float], None] = time.sleep,
+        ubx_provision_grace_s: float = 2.0,
+        ubx_provision_enabled: bool = True,
     ) -> None:
         self.out_dir = Path(out_dir)
         self.status_path = self.out_dir / DEFAULT_STATUS_PATH.name
@@ -983,6 +1216,8 @@ class SelfHealingGnssCapture:
         self.read_timeout_s = read_timeout_s
         self.modem_audit_summary = modem_audit_summary
         self.sleep_fn = sleep_fn
+        self.ubx_provision_grace_s = max(0.0, float(ubx_provision_grace_s))
+        self.ubx_provision_enabled = bool(ubx_provision_enabled)
 
         self._stop_event = threading.Event()
         self._active_reader: Optional[Any] = None
@@ -1060,19 +1295,39 @@ class SelfHealingGnssCapture:
         raw_buf: bytearray,
         aggregator: GnssFixAggregator,
         device: str,
+        provisioner: Optional[UbxCn0Provisioner] = None,
     ) -> List[Dict[str, Any]]:
         emitted: List[Dict[str, Any]] = []
+        now_mono = time.monotonic()
         # Single-pass stream demultiplexer for UBX binary frames and ASCII NMEA lines
         for kind, payload in demux_gnss_stream(raw_buf):
             if kind == "ubx_nav_sat":
                 aggregator.feed_ubx_nav_sat(payload)
+                if provisioner is not None and aggregator.cn0_mean is not None:
+                    provisioner.on_cn0_received()
             elif kind == "ubx_nav_svinfo":
                 aggregator.feed_ubx_nav_svinfo(payload)
+                if provisioner is not None and aggregator.cn0_mean is not None:
+                    provisioner.on_cn0_received()
             elif kind == "ubx_nav_pvt":
                 rec = aggregator.feed_ubx_nav_pvt(payload)
                 emitted.append(rec)
+                if provisioner is not None:
+                    provisioner.on_nav_pvt(rec.get("cn0"), now_mono=now_mono)
+            elif kind in ("ubx_ack_ack", "ubx_ack_nak"):
+                if provisioner is not None:
+                    provisioner.on_ack(payload)
+                self._log_event(
+                    "ubx_provision_ack" if payload.get("ack") else "ubx_provision_nak",
+                    state=self.last_state,
+                    device=device,
+                    cls_id=payload.get("cls_id"),
+                    msg_id=payload.get("msg_id"),
+                )
             elif kind == "nmea_line":
                 rec = aggregator.feed_nmea_line(payload)
+                if provisioner is not None and aggregator.cn0_mean is not None:
+                    provisioner.on_cn0_received()
                 if rec is not None:
                     emitted.append(rec)
 
@@ -1098,6 +1353,47 @@ class SelfHealingGnssCapture:
                     record=rec,
                 )
         return emitted
+
+    def _maybe_send_ubx_provision(
+        self,
+        reader: Any,
+        aggregator: GnssFixAggregator,
+        provisioner: UbxCn0Provisioner,
+        device: str,
+    ) -> int:
+        """Send bounded RAM-only UBX provisioning frames if due and the reader supports TX."""
+        write_fn = getattr(reader, "write_bytes", None)
+        if not callable(write_fn):
+            return 0
+        if not getattr(reader, "writable", True):
+            return 0
+        pending = provisioner.pop_pending_tx(aggregator.cn0_mean)
+        if pending is None:
+            return 0
+        target, frame_names, tx_bytes = pending
+        try:
+            sent = int(write_fn(tx_bytes))
+        except SerialDisconnectError:
+            raise
+        except OSError as exc:
+            provisioner.state = UbxCn0Provisioner.STATE_DONE
+            self._log_event(
+                "ubx_provision_tx_error",
+                state=self.last_state,
+                device=device,
+                target=target,
+                error=str(exc),
+            )
+            return 0
+        self._log_event(
+            "ubx_provision_tx",
+            state=self.last_state,
+            device=device,
+            target=target,
+            frames=frame_names,
+            bytes_sent=sent,
+        )
+        return sent
 
     def run(
         self,
@@ -1189,11 +1485,23 @@ class SelfHealingGnssCapture:
                     continue
 
                 # Successfully opened receiver — report initial STANDBY_NO_FIX
+                if getattr(reader, "read_only_fallback", False):
+                    self._log_event(
+                        "serial_read_only_fallback",
+                        state=STATE_STANDBY_NO_FIX,
+                        device=dev_path,
+                        reason="rdwr_permission_denied_using_rdonly",
+                    )
                 self._log_event("device_connected", state=STATE_STANDBY_NO_FIX, device=dev_path)
                 last_snap = self._emit_status(
                     state=STATE_STANDBY_NO_FIX,
                     reason="serial_opened_awaiting_fix",
                     device=dev_path,
+                )
+                provisioner = UbxCn0Provisioner(
+                    device=dev_path,
+                    grace_window_s=self.ubx_provision_grace_s,
+                    enabled=self.ubx_provision_enabled and getattr(reader, "writable", True),
                 )
 
                 try:
@@ -1207,7 +1515,9 @@ class SelfHealingGnssCapture:
                         chunk = reader.read_chunk(timeout=read_timeout)
                         if chunk:
                             raw_buf.extend(chunk)
-                            emitted = self._process_buffer(raw_buf, aggregator, dev_path)
+                            emitted = self._process_buffer(
+                                raw_buf, aggregator, dev_path, provisioner=provisioner
+                            )
                             if emitted:
                                 backoff = self.initial_backoff_s
                                 last_snap = build_status_snapshot(
@@ -1218,6 +1528,7 @@ class SelfHealingGnssCapture:
                                     fix_count=self.fix_count,
                                     modem_audit_summary=self.modem_audit_summary,
                                 )
+                        self._maybe_send_ubx_provision(reader, aggregator, provisioner, dev_path)
                         if duration_seconds == 0:
                             break
                 except (SerialDisconnectError, OSError) as exc:
