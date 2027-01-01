@@ -1979,5 +1979,747 @@ class TestFeasibilityMatrixAndIsolation(unittest.TestCase):
                 )
 
 
+class _FakeClock:
+    def __init__(self, start: float = 100.0) -> None:
+        self.now = start
+        self.sleeps: list[float] = []
+
+    def __call__(self) -> float:
+        return self.now
+
+    def sleep(self, dt: float) -> None:
+        self.sleeps.append(dt)
+        self.now += max(dt, 0.0)
+
+
+class TestTwoStageVerificationPipeline(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="mainline_verify_pipeline_")
+        self.runtime_root = os.path.join(self.tmpdir, "lab_runtime")
+        self.lk2nd_path = Path(self.tmpdir) / "lk2nd-msm8953.img"
+        self.lk2nd_bytes = b"ANDROID!lk2nd-23.1-msm8953-stage1"
+        self.lk2nd_path.write_bytes(self.lk2nd_bytes)
+        self.lk2nd_sha256 = hashlib.sha256(self.lk2nd_bytes).hexdigest()
+
+        self.kernel_path = Path(self.tmpdir) / "linux-7.3.0-boot.img"
+        self.kernel_bytes = b"ANDROID!linux-7.3.0-msm8953-stage2"
+        self.kernel_path.write_bytes(self.kernel_bytes)
+        self.kernel_sha256 = hashlib.sha256(self.kernel_bytes).hexdigest()
+
+        self.shared_manifest = Path(self.tmpdir) / "images.sha256"
+        self.shared_manifest.write_text(
+            f"{self.lk2nd_sha256}  {self.lk2nd_path.name}\n"
+            f"{self.kernel_sha256}  {self.kernel_path.name}\n",
+            encoding="utf-8",
+        )
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_ancestor_symlink_rejected_for_images_and_manifests_before_fastboot(self) -> None:
+        real_dir = Path(self.tmpdir) / "real_dir"
+        real_dir.mkdir()
+        real_img = real_dir / "lk2nd-msm8953.img"
+        real_img.write_bytes(self.lk2nd_bytes)
+        real_manifest = real_dir / "images.sha256"
+        real_manifest.write_text(f"{self.lk2nd_sha256}  {real_img.name}\n", encoding="utf-8")
+
+        sym_parent = Path(self.tmpdir) / "sym_parent"
+        os.symlink(real_dir, sym_parent)
+
+        img_via_sym_parent = sym_parent / "lk2nd-msm8953.img"
+        manifest_via_sym_parent = sym_parent / "images.sha256"
+
+        mock_runner = mock.MagicMock()
+
+        # Single-stage ram-boot rejects symlinked parent of image
+        res_ram_img = ram_boot.run_ram_boot(
+            image_path=img_via_sym_parent,
+            expected_sha256=self.lk2nd_sha256,
+            runner=mock_runner,
+        )
+        self.assertEqual(res_ram_img["status"], pkg.STATUS_FAIL)
+        self.assertEqual(res_ram_img["reason"], pkg.FAIL_UNSAFE_IMAGE_PATH)
+
+        # Single-stage ram-boot rejects symlinked parent of manifest
+        res_ram_man = ram_boot.run_ram_boot(
+            image_path=real_img,
+            manifest_path=manifest_via_sym_parent,
+            runner=mock_runner,
+        )
+        self.assertEqual(res_ram_man["status"], pkg.STATUS_FAIL)
+        self.assertEqual(res_ram_man["reason"], pkg.FAIL_UNSAFE_IMAGE_PATH)
+
+        # Two-stage pipeline rejects symlinked parent on stage-2 image before any fastboot call
+        res_pipe = ram_boot.run_verify_mainline_pipeline(
+            lk2nd_image_path=self.lk2nd_path,
+            lk2nd_expected_sha256=self.lk2nd_sha256,
+            kernel_image_path=img_via_sym_parent,
+            kernel_expected_sha256=self.lk2nd_sha256,
+            runner=mock_runner,
+        )
+        self.assertEqual(res_pipe["status"], pkg.STATUS_FAIL)
+        self.assertEqual(res_pipe["reason"], pkg.FAIL_UNSAFE_IMAGE_PATH)
+        self.assertEqual(res_pipe["halted_stage"], "preflight")
+        mock_runner.assert_not_called()
+
+        # Path traversal through symlinked parent (sym_parent/../lk2nd-msm8953.img) is also rejected
+        traversal_path = os.path.join(str(sym_parent), "..", self.lk2nd_path.name)
+        res_trav = ram_boot.verify_image_sha256(
+            traversal_path, expected_sha256=self.lk2nd_sha256
+        )
+        self.assertEqual(res_trav["status"], pkg.STATUS_FAIL)
+        self.assertEqual(res_trav["reason"], pkg.FAIL_UNSAFE_IMAGE_PATH)
+
+    def test_missing_target_serial_returns_standby_before_fastboot_boot(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_other_device(argv, **_kwargs):
+            calls.append(list(argv))
+            return subprocess.CompletedProcess(
+                argv, 0, stdout="other_serial_999\tfastboot\n", stderr=""
+            )
+
+        with mock.patch("shutil.which", return_value="/usr/bin/fastboot"):
+            dev_res = ram_boot.detect_fastboot_devices(
+                serial="29c95dba", runner=fake_other_device
+            )
+            self.assertEqual(dev_res["status"], pkg.STATUS_STANDBY)
+            self.assertEqual(dev_res["reason"], pkg.STANDBY_NO_DEVICE)
+            self.assertEqual(dev_res["devices"], [])
+
+            ram_res = ram_boot.run_ram_boot(
+                image_path=self.lk2nd_path,
+                expected_sha256=self.lk2nd_sha256,
+                serial="29c95dba",
+                runner=fake_other_device,
+            )
+            self.assertEqual(ram_res["status"], pkg.STATUS_STANDBY)
+            self.assertEqual(ram_res["reason"], pkg.STANDBY_NO_DEVICE)
+            self.assertFalse(ram_res["executed"])
+
+            pipe_res = ram_boot.run_verify_mainline_pipeline(
+                lk2nd_image_path=self.lk2nd_path,
+                lk2nd_expected_sha256=self.lk2nd_sha256,
+                kernel_image_path=self.kernel_path,
+                kernel_expected_sha256=self.kernel_sha256,
+                serial="29c95dba",
+                runner=fake_other_device,
+            )
+            self.assertEqual(pipe_res["status"], pkg.STATUS_STANDBY)
+            self.assertEqual(pipe_res["reason"], pkg.STANDBY_NO_DEVICE)
+            self.assertEqual(pipe_res["halted_stage"], "stage1_lk2nd")
+
+        # Only 'fastboot devices' was invoked; zero 'fastboot boot' calls occurred
+        self.assertTrue(all(c[1] == "devices" for c in calls))
+
+    def test_stage2_checksum_mismatch_aborts_before_stage1_boots(self) -> None:
+        mock_runner = mock.MagicMock()
+        res = ram_boot.run_verify_mainline_pipeline(
+            lk2nd_image_path=self.lk2nd_path,
+            lk2nd_expected_sha256=self.lk2nd_sha256,
+            kernel_image_path=self.kernel_path,
+            kernel_expected_sha256="f" * 64,
+            serial="29c95dba",
+            runner=mock_runner,
+        )
+        self.assertEqual(res["status"], pkg.STATUS_FAIL)
+        self.assertEqual(res["reason"], pkg.FAIL_CHECKSUM_MISMATCH)
+        self.assertEqual(res["halted_stage"], "preflight")
+        self.assertTrue(res["preflight"]["lk2nd"]["verified"])
+        self.assertFalse(res["preflight"]["mainline_kernel"]["verified"])
+        self.assertEqual(res["completed_stages"], [])
+        mock_runner.assert_not_called()
+
+    def test_dry_run_validates_both_images_and_commands_without_subprocess(self) -> None:
+        mock_runner = mock.MagicMock()
+        res = ram_boot.run_verify_mainline_pipeline(
+            lk2nd_image_path=self.lk2nd_path,
+            kernel_image_path=self.kernel_path,
+            manifest_path=self.shared_manifest,
+            serial="29c95dba",
+            dry_run=True,
+            runner=mock_runner,
+        )
+        self.assertEqual(res["status"], pkg.STATUS_OK)
+        self.assertEqual(res["reason"], "DRY_RUN_VERIFIED")
+        self.assertTrue(res["dry_run"])
+        self.assertEqual(res["completed_stages"], ["preflight"])
+        self.assertEqual(
+            res["preflight"]["commands"]["stage1_boot"],
+            ["fastboot", "-s", "29c95dba", "boot", str(self.lk2nd_path.resolve())],
+        )
+        self.assertEqual(
+            res["preflight"]["commands"]["stage1_getvar"],
+            ["fastboot", "-s", "29c95dba", "getvar", "version-bootloader"],
+        )
+        self.assertEqual(
+            res["preflight"]["commands"]["stage2_boot"],
+            ["fastboot", "-s", "29c95dba", "boot", str(self.kernel_path.resolve())],
+        )
+        mock_runner.assert_not_called()
+
+    def test_validate_adb_argv_allows_only_readonly_probes(self) -> None:
+        allowed = [
+            ["adb", "devices"],
+            ["adb", "devices", "-l"],
+            ["adb", "-s", "29c95dba", "shell", "uname", "-r"],
+            ["adb", "-s", "29c95dba", "shell", "dmesg"],
+            ["adb", "shell", "getprop", "ro.lineage.version"],
+            ["adb", "-s", "29c95dba", "shell", "pgrep", "-f", "deck_watchdog.sh"],
+            ["adb", "-s", "29c95dba", "shell", "ls", "-l", "/dev/diag"],
+            ["adb", "-s", "29c95dba", "shell", "ss", "-ltn"],
+            ["adb", "-s", "29c95dba", "shell", "netstat", "-ltn"],
+        ]
+        for argv in allowed:
+            ok, reason = ram_boot.validate_adb_argv(argv)
+            self.assertTrue(ok, msg=f"Expected allow for {argv}, got {reason}")
+
+        rejected = [
+            ["adb", "push", "a", "/data/local/tmp/a"],
+            ["adb", "install", "app.apk"],
+            ["adb", "reboot", "bootloader"],
+            ["adb", "root"],
+            ["adb", "remount"],
+            ["adb", "-s", "29c95dba", "shell", "rm", "-rf", "/data"],
+            ["adb", "-s", "-bad", "devices"],
+        ]
+        for argv in rejected:
+            ok, reason = ram_boot.validate_adb_argv(argv)
+            self.assertFalse(ok, msg=f"Expected rejection for {argv}, got OK ({reason})")
+
+    def test_full_state_machine_happy_path_with_fake_clock(self) -> None:
+        clock = _FakeClock()
+        calls: list[list[str]] = []
+        state = {"fb_dev_calls": 0, "adb_dev_calls": 0, "getprop_calls": 0}
+
+        def fake_runner(argv, **_kwargs):
+            calls.append(list(argv))
+            exe = os.path.basename(argv[0])
+            if exe == "fastboot":
+                if argv[1] == "devices":
+                    state["fb_dev_calls"] += 1
+                    # Call 1: initial pre-boot check -> online
+                    # Call 2: first post-stage1 re-enum poll -> absent
+                    # Call 3: second post-stage1 re-enum poll -> lk2nd online
+                    if state["fb_dev_calls"] == 2:
+                        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+                    return subprocess.CompletedProcess(
+                        argv, 0, stdout="29c95dba\tfastboot\n", stderr=""
+                    )
+                if "boot" in argv:
+                    return subprocess.CompletedProcess(
+                        argv, 0, stdout="Booting... OKAY\n", stderr=""
+                    )
+                if "getvar" in argv:
+                    return subprocess.CompletedProcess(
+                        argv,
+                        0,
+                        stdout="",
+                        stderr="version-bootloader: lk2nd-23.1-msm8953\nFinished.\n",
+                    )
+            if exe == "adb":
+                if argv[1] == "devices":
+                    state["adb_dev_calls"] += 1
+                    # Miss once during Stage-2 boot before coming online
+                    if state["adb_dev_calls"] == 1:
+                        return subprocess.CompletedProcess(
+                            argv, 0, stdout="List of devices attached\n\n", stderr=""
+                        )
+                    return subprocess.CompletedProcess(
+                        argv,
+                        0,
+                        stdout="List of devices attached\n29c95dba\tdevice\n",
+                        stderr="",
+                    )
+                if "shell" in argv:
+                    shell_cmd = argv[argv.index("shell") + 1 :]
+                    if shell_cmd == ["uname", "-r"]:
+                        return subprocess.CompletedProcess(
+                            argv, 0, stdout="7.3.0-msm8953-mainline\n", stderr=""
+                        )
+                    if shell_cmd == ["dmesg"]:
+                        dmesg = (
+                            "[    0.000000] Linux version 7.3.0-msm8953-mainline\n"
+                            "[    1.100000] pm8953-pon: probed\n"
+                            "[    1.250000] goodix-ts 3-005d: Goodix GT9110 probed\n"
+                            "[    1.400000] msm_drm: bound dsi panel nt51021b\n"
+                            "[    1.800000] wcn36xx: firmware loaded\n"
+                        )
+                        return subprocess.CompletedProcess(argv, 0, stdout=dmesg, stderr="")
+                    if shell_cmd == ["getprop", "ro.lineage.version"]:
+                        state["getprop_calls"] += 1
+                        # First Stage-3 poll still sees mainline (empty prop); second sees 18.1
+                        if state["getprop_calls"] == 1:
+                            return subprocess.CompletedProcess(argv, 0, stdout="\n", stderr="")
+                        return subprocess.CompletedProcess(
+                            argv, 0, stdout="18.1-20261201-UNOFFICIAL-X704V\n", stderr=""
+                        )
+                    if shell_cmd == ["pgrep", "-f", "deck_watchdog.sh"]:
+                        return subprocess.CompletedProcess(argv, 0, stdout="412\n", stderr="")
+                    if shell_cmd == ["ls", "-l", "/dev/diag"]:
+                        return subprocess.CompletedProcess(
+                            argv, 0, stdout="crw-rw---- 1 system diag /dev/diag\n", stderr=""
+                        )
+                    if shell_cmd == ["ss", "-ltn"]:
+                        # Simulate ss unavailable to also exercise netstat fallback
+                        return subprocess.CompletedProcess(argv, 127, stdout="", stderr="ss: not found")
+                    if shell_cmd == ["netstat", "-ltn"]:
+                        return subprocess.CompletedProcess(
+                            argv,
+                            0,
+                            stdout="tcp 0 0 127.0.0.1:8400 0.0.0.0:* LISTEN\n",
+                            stderr="",
+                        )
+            raise AssertionError(f"Unexpected command: {argv}")
+
+        def fake_which(name: str) -> str:
+            return f"/usr/bin/{name}"
+
+        with mock.patch("shutil.which", side_effect=fake_which):
+            res = ram_boot.run_verify_mainline_pipeline(
+                lk2nd_image_path=self.lk2nd_path,
+                kernel_image_path=self.kernel_path,
+                manifest_path=self.shared_manifest,
+                serial="29c95dba",
+                stage1_timeout_s=10.0,
+                stage2_timeout_s=10.0,
+                stage3_timeout_s=10.0,
+                poll_interval_s=1.0,
+                runner=fake_runner,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+
+        self.assertEqual(res["status"], pkg.STATUS_OK)
+        self.assertEqual(res["reason"], "MAINLINE_VERIFICATION_PASSED")
+        self.assertIsNone(res["halted_stage"])
+        self.assertEqual(
+            res["completed_stages"],
+            ["preflight", "stage1_lk2nd", "stage2_mainline_linux", "stage3_lineageos_rollback"],
+        )
+
+        s1 = res["stages"]["stage1_lk2nd"]
+        self.assertEqual(s1["status"], pkg.STATUS_OK)
+        self.assertTrue(s1["lk2nd_confirmed"])
+        self.assertEqual(s1["reenumeration_attempts"], 2)
+        self.assertIn("lk2nd-23.1", s1["banner"])
+
+        s2 = res["stages"]["stage2_mainline_linux"]
+        self.assertEqual(s2["status"], pkg.STATUS_OK)
+        self.assertEqual(s2["transport"], "adb")
+        self.assertEqual(s2["uname_r"], "7.3.0-msm8953-mainline")
+        self.assertTrue(s2["kernel_version_ok"])
+        self.assertEqual(s2["missing_subsystems"], [])
+        self.assertTrue(all(s2["subsystem_checks"].values()))
+
+        s3 = res["stages"]["stage3_lineageos_rollback"]
+        self.assertEqual(s3["status"], pkg.STATUS_OK)
+        self.assertEqual(s3["poll_attempts"], 2)
+        self.assertIn("18.1", s3["lineageos_version"])
+        self.assertEqual(s3["failed_checks"], [])
+        self.assertTrue(all(s3["checks"].values()))
+
+    def test_stage1_reenumeration_timeout_emits_partial_bundle(self) -> None:
+        clock = _FakeClock()
+        fb_calls = {"devices": 0}
+
+        def fake_runner(argv, **_kwargs):
+            if argv[1] == "devices":
+                fb_calls["devices"] += 1
+                if fb_calls["devices"] == 1:
+                    return subprocess.CompletedProcess(
+                        argv, 0, stdout="29c95dba\tfastboot\n", stderr=""
+                    )
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout="OKAY\n", stderr="")
+
+        with mock.patch("shutil.which", return_value="/usr/bin/fastboot"):
+            res = ram_boot.run_verify_mainline_pipeline(
+                lk2nd_image_path=self.lk2nd_path,
+                lk2nd_expected_sha256=self.lk2nd_sha256,
+                kernel_image_path=self.kernel_path,
+                kernel_expected_sha256=self.kernel_sha256,
+                serial="29c95dba",
+                stage1_timeout_s=3.0,
+                poll_interval_s=1.0,
+                runner=fake_runner,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+
+        self.assertEqual(res["status"], pkg.STATUS_FAIL)
+        self.assertEqual(res["reason"], pkg.FAIL_STAGE1_REENUM_TIMEOUT)
+        self.assertEqual(res["halted_stage"], "stage1_lk2nd")
+        self.assertEqual(res["completed_stages"], ["preflight"])
+        self.assertEqual(res["stages"]["stage1_lk2nd"]["reason"], pkg.FAIL_STAGE1_REENUM_TIMEOUT)
+        self.assertEqual(
+            res["stages"]["stage2_mainline_linux"]["reason"], pkg.STANDBY_PRIOR_STAGE_HALTED
+        )
+        self.assertEqual(
+            res["stages"]["stage3_lineageos_rollback"]["reason"], pkg.STANDBY_PRIOR_STAGE_HALTED
+        )
+
+    def test_stage2_capture_timeout_and_missing_adb_preserve_stage1(self) -> None:
+        def fb_and_empty_adb(argv, **_kwargs):
+            exe = os.path.basename(argv[0])
+            if exe == "fastboot":
+                if argv[1] == "devices":
+                    return subprocess.CompletedProcess(
+                        argv, 0, stdout="29c95dba\tfastboot\n", stderr=""
+                    )
+                if "getvar" in argv:
+                    return subprocess.CompletedProcess(
+                        argv, 0, stdout="", stderr="version-bootloader: lk2nd-23.1\n"
+                    )
+                return subprocess.CompletedProcess(argv, 0, stdout="OKAY\n", stderr="")
+            # adb devices never sees device
+            return subprocess.CompletedProcess(
+                argv, 0, stdout="List of devices attached\n", stderr=""
+            )
+
+        clock = _FakeClock()
+        with mock.patch("shutil.which", side_effect=lambda b: f"/usr/bin/{b}"):
+            res_timeout = ram_boot.run_verify_mainline_pipeline(
+                lk2nd_image_path=self.lk2nd_path,
+                lk2nd_expected_sha256=self.lk2nd_sha256,
+                kernel_image_path=self.kernel_path,
+                kernel_expected_sha256=self.kernel_sha256,
+                serial="29c95dba",
+                stage1_timeout_s=5.0,
+                stage2_timeout_s=3.0,
+                poll_interval_s=1.0,
+                runner=fb_and_empty_adb,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+
+        self.assertEqual(res_timeout["status"], pkg.STATUS_FAIL)
+        self.assertEqual(res_timeout["reason"], pkg.FAIL_STAGE2_CAPTURE_TIMEOUT)
+        self.assertEqual(res_timeout["halted_stage"], "stage2_mainline_linux")
+        self.assertEqual(res_timeout["completed_stages"], ["preflight", "stage1_lk2nd"])
+        self.assertEqual(res_timeout["stages"]["stage1_lk2nd"]["status"], pkg.STATUS_OK)
+        self.assertEqual(
+            res_timeout["stages"]["stage3_lineageos_rollback"]["reason"],
+            pkg.STANDBY_PRIOR_STAGE_HALTED,
+        )
+
+        # Missing adb binary yields STANDBY_ADB_MISSING without fabricating logs
+        with mock.patch(
+            "shutil.which",
+            side_effect=lambda b: "/usr/bin/fastboot" if b == "fastboot" else None,
+        ):
+            res_no_adb = ram_boot.run_verify_mainline_pipeline(
+                lk2nd_image_path=self.lk2nd_path,
+                lk2nd_expected_sha256=self.lk2nd_sha256,
+                kernel_image_path=self.kernel_path,
+                kernel_expected_sha256=self.kernel_sha256,
+                serial="29c95dba",
+                runner=fb_and_empty_adb,
+                clock=_FakeClock(),
+                sleep=lambda _dt: None,
+            )
+        self.assertEqual(res_no_adb["status"], pkg.STATUS_STANDBY)
+        self.assertEqual(res_no_adb["reason"], pkg.STANDBY_ADB_MISSING)
+        self.assertEqual(res_no_adb["halted_stage"], "stage2_mainline_linux")
+        self.assertEqual(res_no_adb["stages"]["stage1_lk2nd"]["status"], pkg.STATUS_OK)
+
+    def test_stage3_rollback_timeout_preserves_stages_1_and_2(self) -> None:
+        clock = _FakeClock()
+
+        def runner_stage3_timeout(argv, **_kwargs):
+            exe = os.path.basename(argv[0])
+            if exe == "fastboot":
+                if argv[1] == "devices":
+                    return subprocess.CompletedProcess(
+                        argv, 0, stdout="29c95dba\tfastboot\n", stderr=""
+                    )
+                if "getvar" in argv:
+                    return subprocess.CompletedProcess(
+                        argv, 0, stdout="", stderr="version-bootloader: lk2nd-23.1\n"
+                    )
+                return subprocess.CompletedProcess(argv, 0, stdout="OKAY\n", stderr="")
+            if exe == "adb":
+                if argv[1] == "devices":
+                    return subprocess.CompletedProcess(
+                        argv, 0, stdout="List of devices attached\n29c95dba\tdevice\n", stderr=""
+                    )
+                shell_cmd = argv[argv.index("shell") + 1 :]
+                if shell_cmd == ["uname", "-r"]:
+                    return subprocess.CompletedProcess(argv, 0, stdout="7.3.0-mainline\n", stderr="")
+                if shell_cmd == ["dmesg"]:
+                    return subprocess.CompletedProcess(
+                        argv, 0, stdout="pm8953 goodix msm wcn36xx\n", stderr=""
+                    )
+                if shell_cmd == ["getprop", "ro.lineage.version"]:
+                    # Device never returns to LineageOS 18.1
+                    return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+            raise AssertionError(f"Unexpected command: {argv}")
+
+        with mock.patch("shutil.which", side_effect=lambda b: f"/usr/bin/{b}"):
+            res = ram_boot.run_verify_mainline_pipeline(
+                lk2nd_image_path=self.lk2nd_path,
+                lk2nd_expected_sha256=self.lk2nd_sha256,
+                kernel_image_path=self.kernel_path,
+                kernel_expected_sha256=self.kernel_sha256,
+                serial="29c95dba",
+                stage3_timeout_s=3.0,
+                poll_interval_s=1.0,
+                runner=runner_stage3_timeout,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+
+        self.assertEqual(res["status"], pkg.STATUS_FAIL)
+        self.assertEqual(res["reason"], pkg.FAIL_STAGE3_ROLLBACK_TIMEOUT)
+        self.assertEqual(res["halted_stage"], "stage3_lineageos_rollback")
+        self.assertEqual(
+            res["completed_stages"], ["preflight", "stage1_lk2nd", "stage2_mainline_linux"]
+        )
+        self.assertEqual(res["stages"]["stage1_lk2nd"]["status"], pkg.STATUS_OK)
+        self.assertEqual(res["stages"]["stage2_mainline_linux"]["status"], pkg.STATUS_OK)
+
+    def test_stage2_serial_console_capture_and_dmesg_cap(self) -> None:
+        clock = _FakeClock()
+
+        def fb_only_runner(argv, **_kwargs):
+            if argv[1] == "devices":
+                return subprocess.CompletedProcess(argv, 0, stdout="29c95dba\tfastboot\n", stderr="")
+            if "getvar" in argv:
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout="", stderr="version-bootloader: lk2nd-23.1\n"
+                )
+            return subprocess.CompletedProcess(argv, 0, stdout="OKAY\n", stderr="")
+
+        serial_payload = (
+            b"[0.0] Linux version 7.3.0-mainline pm8953 goodix msm wcn36xx\n"
+            + (b"X" * 512)
+        )
+
+        with mock.patch(
+            "shutil.which",
+            side_effect=lambda b: "/usr/bin/fastboot" if b == "fastboot" else None,
+        ):
+            res = ram_boot.run_verify_mainline_pipeline(
+                lk2nd_image_path=self.lk2nd_path,
+                lk2nd_expected_sha256=self.lk2nd_sha256,
+                kernel_image_path=self.kernel_path,
+                kernel_expected_sha256=self.kernel_sha256,
+                serial="29c95dba",
+                serial_console_path="/dev/ttyUSB0",
+                serial_reader=lambda _p, max_b: serial_payload[:max_b],
+                max_dmesg_bytes=128,
+                runner=fb_only_runner,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+
+        # Stage 2 succeeds via serial console with bounded capture, then Stage 3 enters STANDBY_ADB_MISSING
+        self.assertEqual(res["stages"]["stage1_lk2nd"]["status"], pkg.STATUS_OK)
+        s2 = res["stages"]["stage2_mainline_linux"]
+        self.assertEqual(s2["status"], pkg.STATUS_OK)
+        self.assertEqual(s2["transport"], "serial_console")
+        self.assertLessEqual(s2["dmesg_bytes"], 128)
+        self.assertEqual(res["status"], pkg.STATUS_STANDBY)
+        self.assertEqual(res["reason"], pkg.STANDBY_ADB_MISSING)
+        self.assertEqual(res["halted_stage"], "stage3_lineageos_rollback")
+
+    def test_cli_verify_mainline_opt_in_dry_run_and_bundle_write(self) -> None:
+        # Without opt-in -> STANDBY with zero side effects
+        buf_no = io.StringIO()
+        with redirect_stdout(buf_no):
+            rc_no = probe.main(
+                ["verify-mainline", "--dry-run"],
+                env={ENV_RUNTIME_ROOT: self.runtime_root},
+            )
+        self.assertEqual(rc_no, 0)
+        data_no = json.loads(buf_no.getvalue())
+        self.assertEqual(data_no["status"], pkg.STATUS_STANDBY)
+        self.assertEqual(data_no["reason"], pkg.STANDBY_OPT_IN_REQUIRED)
+        self.assertFalse(os.path.exists(self.runtime_root))
+
+        # With opt-in, --dry-run, and explicit --bundle-out
+        bundle_out = Path(self.tmpdir) / "bundle.json"
+        env = {pkg.ENV_OPT_IN: "1", ENV_RUNTIME_ROOT: self.runtime_root}
+        buf_ok = io.StringIO()
+        with redirect_stdout(buf_ok):
+            rc_ok = probe.main(
+                [
+                    "verify-mainline",
+                    "--lk2nd-image",
+                    str(self.lk2nd_path),
+                    "--kernel-image",
+                    str(self.kernel_path),
+                    "--sha256-manifest",
+                    str(self.shared_manifest),
+                    "--serial",
+                    "29c95dba",
+                    "--bundle-out",
+                    str(bundle_out),
+                    "--dry-run",
+                ],
+                env=env,
+            )
+        self.assertEqual(rc_ok, 0)
+        data_ok = json.loads(buf_ok.getvalue())
+        self.assertEqual(data_ok["status"], pkg.STATUS_OK)
+        self.assertEqual(data_ok["reason"], "DRY_RUN_VERIFIED")
+        self.assertTrue(bundle_out.is_file())
+        written_bundle = json.loads(bundle_out.read_text(encoding="utf-8"))
+        self.assertEqual(written_bundle["pipeline"], "verify-mainline")
+        self.assertEqual(written_bundle["reason"], "DRY_RUN_VERIFIED")
+
+        # Symlinked parent on --bundle-out fails closed
+        real_out_dir = Path(self.tmpdir) / "real_out"
+        real_out_dir.mkdir()
+        sym_out_dir = Path(self.tmpdir) / "sym_out"
+        os.symlink(real_out_dir, sym_out_dir)
+        buf_sym = io.StringIO()
+        with redirect_stdout(buf_sym):
+            rc_sym = probe.main(
+                [
+                    "verify-mainline",
+                    "--lk2nd-image",
+                    str(self.lk2nd_path),
+                    "--kernel-image",
+                    str(self.kernel_path),
+                    "--sha256-manifest",
+                    str(self.shared_manifest),
+                    "--bundle-out",
+                    str(sym_out_dir / "bundle.json"),
+                    "--dry-run",
+                ],
+                env=env,
+            )
+        self.assertEqual(rc_sym, 1)
+        data_sym = json.loads(buf_sym.getvalue())
+        self.assertEqual(data_sym["status"], pkg.STATUS_FAIL)
+        self.assertEqual(data_sym["reason"], pkg.FAIL_BUNDLE_WRITE_ERROR)
+
+    def test_banner_missing_signal_incomplete_and_rollback_unhealthy_paths(self) -> None:
+        # 1. Stage-1 getvar succeeds without 'lk2nd' banner -> FAIL_LK2ND_BANNER_MISSING
+        def runner_no_banner(argv, **_kwargs):
+            if argv[1] == "devices":
+                return subprocess.CompletedProcess(argv, 0, stdout="29c95dba\tfastboot\n", stderr="")
+            if "getvar" in argv:
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout="", stderr="version-bootloader: stock-aboot-1.0\n"
+                )
+            return subprocess.CompletedProcess(argv, 0, stdout="OKAY\n", stderr="")
+
+        with mock.patch("shutil.which", return_value="/usr/bin/fastboot"):
+            res_nb = ram_boot.run_verify_mainline_pipeline(
+                lk2nd_image_path=self.lk2nd_path,
+                lk2nd_expected_sha256=self.lk2nd_sha256,
+                kernel_image_path=self.kernel_path,
+                kernel_expected_sha256=self.kernel_sha256,
+                serial="29c95dba",
+                runner=runner_no_banner,
+                clock=_FakeClock(),
+                sleep=lambda _dt: None,
+            )
+        self.assertEqual(res_nb["status"], pkg.STATUS_FAIL)
+        self.assertEqual(res_nb["reason"], pkg.FAIL_LK2ND_BANNER_MISSING)
+        self.assertEqual(res_nb["halted_stage"], "stage1_lk2nd")
+
+        # 2. Stage-2 missing wcn36xx in dmesg -> FAIL_STAGE2_SIGNAL_INCOMPLETE
+        def runner_incomplete_s2(argv, **_kwargs):
+            exe = os.path.basename(argv[0])
+            if exe == "fastboot":
+                if argv[1] == "devices":
+                    return subprocess.CompletedProcess(argv, 0, stdout="29c95dba\tfastboot\n", stderr="")
+                if "getvar" in argv:
+                    return subprocess.CompletedProcess(
+                        argv, 0, stdout="", stderr="version-bootloader: lk2nd-23.1\n"
+                    )
+                return subprocess.CompletedProcess(argv, 0, stdout="OKAY\n", stderr="")
+            if argv[1] == "devices":
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout="List of devices attached\n29c95dba\tdevice\n", stderr=""
+                )
+            shell_cmd = argv[argv.index("shell") + 1 :]
+            if shell_cmd == ["uname", "-r"]:
+                return subprocess.CompletedProcess(argv, 0, stdout="7.3.0-mainline\n", stderr="")
+            if shell_cmd == ["dmesg"]:
+                return subprocess.CompletedProcess(argv, 0, stdout="pm8953 goodix msm\n", stderr="")
+            raise AssertionError(f"Unexpected command: {argv}")
+
+        with mock.patch("shutil.which", side_effect=lambda b: f"/usr/bin/{b}"):
+            res_inc = ram_boot.run_verify_mainline_pipeline(
+                lk2nd_image_path=self.lk2nd_path,
+                lk2nd_expected_sha256=self.lk2nd_sha256,
+                kernel_image_path=self.kernel_path,
+                kernel_expected_sha256=self.kernel_sha256,
+                serial="29c95dba",
+                runner=runner_incomplete_s2,
+                clock=_FakeClock(),
+                sleep=lambda _dt: None,
+            )
+        self.assertEqual(res_inc["status"], pkg.STATUS_FAIL)
+        self.assertEqual(res_inc["reason"], pkg.FAIL_STAGE2_SIGNAL_INCOMPLETE)
+        self.assertEqual(
+            res_inc["stages"]["stage2_mainline_linux"]["missing_subsystems"], ["wcn36xx"]
+        )
+
+        # 3. Stage-3 unhealthy (:8400 missing) via execute_probe writes default verification_bundle.json
+        def runner_unhealthy_s3(argv, **_kwargs):
+            exe = os.path.basename(argv[0])
+            if exe == "fastboot":
+                if argv[1] == "devices":
+                    return subprocess.CompletedProcess(argv, 0, stdout="29c95dba\tfastboot\n", stderr="")
+                if "getvar" in argv:
+                    return subprocess.CompletedProcess(
+                        argv, 0, stdout="", stderr="version-bootloader: lk2nd-23.1\n"
+                    )
+                return subprocess.CompletedProcess(argv, 0, stdout="OKAY\n", stderr="")
+            if argv[1] == "devices":
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout="List of devices attached\n29c95dba\tdevice\n", stderr=""
+                )
+            shell_cmd = argv[argv.index("shell") + 1 :]
+            if shell_cmd == ["uname", "-r"]:
+                return subprocess.CompletedProcess(argv, 0, stdout="7.3.0-mainline\n", stderr="")
+            if shell_cmd == ["dmesg"]:
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout="pm8953 goodix msm wcn36xx\n", stderr=""
+                )
+            if shell_cmd == ["getprop", "ro.lineage.version"]:
+                return subprocess.CompletedProcess(argv, 0, stdout="18.1-20261201\n", stderr="")
+            if shell_cmd == ["pgrep", "-f", "deck_watchdog.sh"]:
+                return subprocess.CompletedProcess(argv, 0, stdout="512\n", stderr="")
+            if shell_cmd == ["ls", "-l", "/dev/diag"]:
+                return subprocess.CompletedProcess(argv, 0, stdout="crw-rw---- /dev/diag\n", stderr="")
+            if shell_cmd == ["ss", "-ltn"]:
+                return subprocess.CompletedProcess(argv, 0, stdout="LISTEN 0 128 127.0.0.1:9999\n", stderr="")
+            raise AssertionError(f"Unexpected command: {argv}")
+
+        env = {pkg.ENV_OPT_IN: "1", ENV_RUNTIME_ROOT: self.runtime_root}
+        with mock.patch("shutil.which", side_effect=lambda b: f"/usr/bin/{b}"):
+            res_s3 = probe.execute_probe(
+                "verify-mainline",
+                env=env,
+                lk2nd_image_path=str(self.lk2nd_path),
+                lk2nd_expected_sha256=self.lk2nd_sha256,
+                kernel_image_path=str(self.kernel_path),
+                kernel_expected_sha256=self.kernel_sha256,
+                serial="29c95dba",
+                runner=runner_unhealthy_s3,
+                clock=_FakeClock(),
+                sleep=lambda _dt: None,
+            )
+        self.assertEqual(res_s3["status"], pkg.STATUS_FAIL)
+        self.assertEqual(res_s3["reason"], pkg.FAIL_STAGE3_ROLLBACK_UNHEALTHY)
+        self.assertEqual(
+            res_s3["verification_bundle"]["stages"]["stage3_lineageos_rollback"]["failed_checks"],
+            ["port_8400"],
+        )
+        default_bundle = Path(self.runtime_root) / pkg.MODULE_NAME / "verification_bundle.json"
+        self.assertTrue(default_bundle.is_file())
+        saved = json.loads(default_bundle.read_text(encoding="utf-8"))
+        self.assertEqual(saved["reason"], pkg.FAIL_STAGE3_ROLLBACK_UNHEALTHY)
+        self.assertEqual(saved["stages"]["stage1_lk2nd"]["status"], pkg.STATUS_OK)
+        self.assertEqual(saved["stages"]["stage2_mainline_linux"]["status"], pkg.STATUS_OK)
+
+
 if __name__ == "__main__":
     unittest.main()
