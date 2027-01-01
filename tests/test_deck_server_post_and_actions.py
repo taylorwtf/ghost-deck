@@ -149,7 +149,7 @@ class TestDoActionHardening(unittest.TestCase):
              mock.patch.object(deck_server.subprocess, "run") as mock_run, \
              mock.patch.object(deck_server, "_is_guard_pid_alive", return_value=True):
             res = deck_server.do_action({"action": "guard_toggle", "value": "on"}, auth_token=self.token)
-        self.assertEqual(res, {"ok": True, "pid": 5432})
+        self.assertEqual(res, {"ok": True, "pid": 5432, "msg": "guard ON (pid 5432)"})
         mock_run.assert_not_called()
         mock_popen.assert_called_once()
         args, kwargs = mock_popen.call_args
@@ -172,7 +172,7 @@ class TestDoActionHardening(unittest.TestCase):
              mock.patch.object(deck_server.os, "kill") as mock_kill, \
              mock.patch.object(deck_server.subprocess, "Popen") as mock_popen:
             res = deck_server.do_action({"action": "guard_toggle", "value": "off"}, auth_token=self.token)
-        self.assertEqual(res, {"ok": True})
+        self.assertEqual(res, {"ok": True, "msg": "guard OFF"})
         mock_kill.assert_called_once_with(4321, signal.SIGTERM)
         mock_popen.assert_not_called()
         with open(pidf, "r", encoding="utf-8") as f:
@@ -207,11 +207,72 @@ class TestDoActionHardening(unittest.TestCase):
              mock.patch.object(deck_server, "evt") as mock_evt:
             res_ok = deck_server.do_action({"action": "guard_toggle", "value": "off"}, auth_token=self.token)
 
-        self.assertEqual(res_ok, {"ok": True})
+        self.assertEqual(res_ok, {"ok": True, "msg": "guard OFF"})
         mock_restore_ok.assert_called_once()
         mock_evt.assert_called_once_with("CTRL", "guard OFF")
         with open(statef, "r", encoding="utf-8") as f:
             self.assertEqual(f.read().split()[0], "off")
+
+    def test_guard_toggle_valueless_stops_live_pid_and_starts_when_stopped_or_stale(self):
+        pidf = os.path.join(self.tmpdir, "guard-daemon.pid")
+        with open(pidf, "w", encoding="utf-8") as f:
+            f.write("4321\n")
+
+        # 1. Valueless toggle with live PID -> stops daemon
+        with mock.patch.object(deck_server, "_is_guard_pid_alive", side_effect=[True, False]), \
+             mock.patch.object(deck_server.os, "kill") as mock_kill, \
+             mock.patch.object(deck_server.subprocess, "Popen") as mock_popen:
+            res_stop = deck_server.do_action({"action": "guard_toggle"}, auth_token=self.token)
+        self.assertEqual(res_stop, {"ok": True, "msg": "guard OFF"})
+        mock_kill.assert_called_once_with(4321, signal.SIGTERM)
+        mock_popen.assert_not_called()
+        with open(pidf, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "")
+
+        # 2. Valueless toggle when stopped -> starts daemon
+        fake_proc = mock.Mock(pid=6789)
+        fake_proc.poll.return_value = None
+
+        def _fake_popen(cmd, **kwargs):
+            if "--ready-file" in cmd:
+                ready_path = cmd[cmd.index("--ready-file") + 1]
+                with open(ready_path, "w", encoding="utf-8") as fh:
+                    json.dump({"status": "ok", "reason": None, "mode": "charging", "pid": 6789}, fh)
+            return fake_proc
+
+        with mock.patch.object(deck_server.subprocess, "Popen", side_effect=_fake_popen) as mock_popen, \
+             mock.patch.object(deck_server, "_is_guard_pid_alive", return_value=True):
+            res_start = deck_server.do_action({"action": "guard_toggle"}, auth_token=self.token)
+        self.assertEqual(res_start, {"ok": True, "pid": 6789, "msg": "guard ON (pid 6789)"})
+        mock_popen.assert_called_once()
+        with open(pidf, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read().strip(), "6789")
+
+        # 3. Valueless toggle with stale/dead PID -> starts daemon instead of stopping
+        with open(pidf, "w", encoding="utf-8") as f:
+            f.write("99999\n")
+        fake_proc2 = mock.Mock(pid=7890)
+        fake_proc2.poll.return_value = None
+
+        def _fake_popen2(cmd, **kwargs):
+            if "--ready-file" in cmd:
+                ready_path = cmd[cmd.index("--ready-file") + 1]
+                with open(ready_path, "w", encoding="utf-8") as fh:
+                    json.dump({"status": "ok", "reason": None, "mode": "charging", "pid": 7890}, fh)
+            return fake_proc2
+
+        with mock.patch.object(deck_server.subprocess, "Popen", side_effect=_fake_popen2) as mock_popen2, \
+             mock.patch.object(deck_server, "_is_guard_pid_alive", side_effect=[False, True]):
+            res_stale = deck_server.do_action({"action": "guard_toggle"}, auth_token=self.token)
+        self.assertEqual(res_stale, {"ok": True, "pid": 7890, "msg": "guard ON (pid 7890)"})
+        mock_popen2.assert_called_once()
+
+    def test_guard_toggle_invalid_value_returns_err(self):
+        for bad_val in ("invalid", "", 123, True):
+            with mock.patch.object(deck_server.subprocess, "Popen") as mock_popen:
+                res = deck_server.do_action({"action": "guard_toggle", "value": bad_val}, auth_token=self.token)
+            self.assertEqual(res, {"ok": False, "err": "invalid_guard_value"})
+            mock_popen.assert_not_called()
 
     def test_governor_writes_with_context_manager_and_handles_os_error(self):
         gov_file = os.path.join(self.tmpdir, "scaling_governor")
@@ -220,7 +281,7 @@ class TestDoActionHardening(unittest.TestCase):
         with mock.patch.object(deck_server.glob, "glob", return_value=[gov_file]), \
              mock.patch.object(deck_server, "evt") as mock_evt:
             res = deck_server.do_action({"action": "governor", "value": "powersave"}, auth_token=self.token)
-        self.assertEqual(res, {"ok": True, "gov": "powersave", "updated": 1})
+        self.assertEqual(res, {"ok": True, "gov": "powersave", "updated": 1, "msg": "governor -> powersave"})
         mock_evt.assert_called_once_with("CTRL", "governor -> powersave")
         with open(gov_file, "r", encoding="utf-8") as f:
             self.assertEqual(f.read(), "powersave")
@@ -242,12 +303,50 @@ class TestDoActionHardening(unittest.TestCase):
         mock_evt.assert_not_called()
 
     def test_governor_invalid_value_rejects_before_touching_sysfs(self):
-        with mock.patch.object(deck_server.glob, "glob") as mock_glob, \
-             mock.patch.object(deck_server, "evt") as mock_evt:
-            res = deck_server.do_action({"action": "governor", "value": "invalid"}, auth_token=self.token)
-        self.assertEqual(res, {"ok": False})
-        mock_glob.assert_not_called()
-        mock_evt.assert_not_called()
+        for bad_val in ("invalid", None, "", 42):
+            with mock.patch.object(deck_server.glob, "glob") as mock_glob, \
+                 mock.patch.object(deck_server, "evt") as mock_evt:
+                res = deck_server.do_action({"action": "governor", "value": bad_val}, auth_token=self.token)
+            self.assertEqual(res, {"ok": False, "err": "invalid_governor"})
+            mock_glob.assert_not_called()
+            mock_evt.assert_not_called()
+
+    def test_governor_valueless_cycles_presets_and_handles_unknown_or_missing_sysfs(self):
+        cpu0 = os.path.join(self.tmpdir, "cpu0_scaling_governor")
+        cpu1 = os.path.join(self.tmpdir, "cpu1_scaling_governor")
+        for path in (cpu0, cpu1):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("powersave\n")
+
+        real_rd = deck_server.rd
+
+        def _fake_rd(path, default=None):
+            if path == "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor":
+                return real_rd(cpu0, default)
+            return real_rd(path, default)
+
+        expected = ["interactive", "performance", "powersave", "interactive"]
+        with mock.patch.object(deck_server.glob, "glob", return_value=[cpu0, cpu1]), \
+             mock.patch.object(deck_server, "rd", side_effect=_fake_rd):
+            for exp in expected:
+                res = deck_server.do_action({"action": "governor"}, auth_token=self.token)
+                self.assertEqual(res, {"ok": True, "gov": exp, "updated": 2, "msg": f"governor -> {exp}"})
+                for path in (cpu0, cpu1):
+                    with open(path, "r", encoding="utf-8") as f:
+                        self.assertEqual(f.read(), exp)
+
+        # Unknown current governor falls back to first preset ("powersave")
+        with open(cpu0, "w", encoding="utf-8") as f:
+            f.write("schedutil\n")
+        with mock.patch.object(deck_server.glob, "glob", return_value=[cpu0, cpu1]), \
+             mock.patch.object(deck_server, "rd", side_effect=_fake_rd):
+            res = deck_server.do_action({"action": "governor"}, auth_token=self.token)
+        self.assertEqual(res, {"ok": True, "gov": "powersave", "updated": 2, "msg": "governor -> powersave"})
+
+        # Missing sysfs nodes returns descriptive err without raising
+        with mock.patch.object(deck_server.glob, "glob", return_value=[]):
+            res = deck_server.do_action({"action": "governor"}, auth_token=self.token)
+        self.assertEqual(res, {"ok": False, "err": "no cpufreq scaling_governor nodes found"})
 
     def test_governor_multi_node_success_reports_updated_count(self):
         cpu0 = os.path.join(self.tmpdir, "cpu0_scaling_governor")
@@ -259,7 +358,7 @@ class TestDoActionHardening(unittest.TestCase):
         with mock.patch.object(deck_server.glob, "glob", return_value=[cpu2, cpu0, cpu1]), \
              mock.patch.object(deck_server, "evt") as mock_evt:
             res = deck_server.do_action({"action": "governor", "value": "performance"}, auth_token=self.token)
-        self.assertEqual(res, {"ok": True, "gov": "performance", "updated": 3})
+        self.assertEqual(res, {"ok": True, "gov": "performance", "updated": 3, "msg": "governor -> performance"})
         mock_evt.assert_called_once_with("CTRL", "governor -> performance")
         for path in (cpu0, cpu1, cpu2):
             with open(path, "r", encoding="utf-8") as f:
@@ -368,9 +467,58 @@ class TestDoActionHardening(unittest.TestCase):
         with mock.patch.object(deck_server, "rd", return_value="200"), \
              mock.patch("builtins.open", side_effect=_fake_open):
             res = deck_server.do_action({"action": "brightness", "value": 999}, auth_token=self.token)
-        self.assertEqual(res, {"ok": True, "v": 200})
+        self.assertEqual(res, {"ok": True, "v": 200, "msg": "brightness -> 200/200"})
         with open(bright_file, "r", encoding="utf-8") as f:
             self.assertEqual(f.read(), "200")
+
+    def test_brightness_valueless_steps_up_and_wraps_cleanly(self):
+        bright_file = os.path.join(self.tmpdir, "brightness")
+        max_file = os.path.join(self.tmpdir, "max_brightness")
+        with open(bright_file, "w", encoding="utf-8") as f:
+            f.write("200\n")
+        with open(max_file, "w", encoding="utf-8") as f:
+            f.write("255\n")
+
+        real_open = open
+        real_rd = deck_server.rd
+
+        def _fake_open(path, *args, **kwargs):
+            if path == "/sys/class/leds/lcd-backlight/brightness":
+                return real_open(bright_file, *args, **kwargs)
+            return real_open(path, *args, **kwargs)
+
+        def _fake_rd(path, default=None):
+            if path == "/sys/class/leds/lcd-backlight/brightness":
+                return real_rd(bright_file, default)
+            if path == "/sys/class/leds/lcd-backlight/max_brightness":
+                return real_rd(max_file, default)
+            return real_rd(path, default)
+
+        # From 200/255 -> 255/255 -> wraps to 51/255 -> 102 -> 153 -> 204 -> 255 -> 51
+        expected = [255, 51, 102, 153, 204, 255, 51]
+        with mock.patch.object(deck_server, "rd", side_effect=_fake_rd), \
+             mock.patch("builtins.open", side_effect=_fake_open):
+            for exp in expected:
+                res = deck_server.do_action({"action": "brightness"}, auth_token=self.token)
+                self.assertEqual(res, {"ok": True, "v": exp, "msg": f"brightness -> {exp}/255"})
+                with open(bright_file, "r", encoding="utf-8") as f:
+                    self.assertEqual(f.read(), str(exp))
+
+        # Unreadable current and max brightness values fall back cleanly to floor/255
+        with open(bright_file, "w", encoding="utf-8") as f:
+            f.write("corrupt\n")
+        with open(max_file, "w", encoding="utf-8") as f:
+            f.write("notanint\n")
+        with mock.patch.object(deck_server, "rd", side_effect=_fake_rd), \
+             mock.patch("builtins.open", side_effect=_fake_open):
+            res = deck_server.do_action({"action": "brightness"}, auth_token=self.token)
+        self.assertEqual(res, {"ok": True, "v": 51, "msg": "brightness -> 51/255"})
+
+        # Missing sysfs write target returns error dict without raising
+        with mock.patch("builtins.open", side_effect=FileNotFoundError("no backlight")):
+            res = deck_server.do_action({"action": "brightness"}, auth_token=self.token)
+        self.assertFalse(res["ok"])
+        self.assertIn("no backlight", res["err"])
 
     def test_webhook_closes_response_and_handles_url_error(self):
         deck_server.WEBHOOK_URL = "http://127.0.0.1:1/hook"
@@ -930,6 +1078,53 @@ class TestDoPostSafety(unittest.TestCase):
         self.assertEqual(recs[1]["action"], "decode")
         self.assertFalse(recs[1]["result"]["ok"])
         self.assertTrue(recs[1]["result"]["busy"])
+
+    def test_api_action_valueless_act_controls_log_descriptive_receipts(self):
+        gov_file = os.path.join(self.tmpdir, "cpu0_scaling_governor")
+        bright_file = os.path.join(self.tmpdir, "brightness")
+        max_file = os.path.join(self.tmpdir, "max_brightness")
+        with open(gov_file, "w", encoding="utf-8") as f:
+            f.write("powersave\n")
+        with open(bright_file, "w", encoding="utf-8") as f:
+            f.write("200\n")
+        with open(max_file, "w", encoding="utf-8") as f:
+            f.write("255\n")
+
+        real_open = open
+        real_rd = deck_server.rd
+
+        def _fake_open(path, *args, **kwargs):
+            if path == "/sys/class/leds/lcd-backlight/brightness":
+                return real_open(bright_file, *args, **kwargs)
+            return real_open(path, *args, **kwargs)
+
+        def _fake_rd(path, default=None):
+            if path == "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor":
+                return real_rd(gov_file, default)
+            if path == "/sys/class/leds/lcd-backlight/brightness":
+                return real_rd(bright_file, default)
+            if path == "/sys/class/leds/lcd-backlight/max_brightness":
+                return real_rd(max_file, default)
+            return real_rd(path, default)
+
+        with mock.patch.object(deck_server.glob, "glob", return_value=[gov_file]), \
+             mock.patch.object(deck_server, "rd", side_effect=_fake_rd), \
+             mock.patch("builtins.open", side_effect=_fake_open):
+            code_g, body_g = self._post_json("/api/action", {"action": "governor"})
+            code_b, body_b = self._post_json("/api/action", {"action": "brightness"})
+
+        self.assertEqual(code_g, 200)
+        self.assertEqual(body_g, {"ok": True, "gov": "interactive", "updated": 1, "msg": "governor -> interactive"})
+        self.assertEqual(code_b, 200)
+        self.assertEqual(body_b, {"ok": True, "v": 255, "msg": "brightness -> 255/255"})
+
+        with open(self.actlog_file, "r", encoding="utf-8") as f:
+            recs = [json.loads(ln) for ln in f.read().splitlines() if ln.strip()]
+        self.assertEqual(len(recs), 2)
+        self.assertEqual(recs[0]["action"], "governor")
+        self.assertEqual(recs[0]["result"]["msg"], "governor -> interactive")
+        self.assertEqual(recs[1]["action"], "brightness")
+        self.assertEqual(recs[1]["result"]["msg"], "brightness -> 255/255")
 
 
 if __name__ == "__main__":

@@ -322,7 +322,7 @@ class TestGuardToggle(unittest.TestCase):
         res_off = deck_server.do_action(
             {"action": "guard_toggle", "value": "off"}, auth_token=self.token
         )
-        self.assertEqual(res_off, {"ok": True})
+        self.assertEqual(res_off, {"ok": True, "msg": "guard OFF"})
         self.assertEqual(pid_file.read_text(encoding="utf-8"), "")
         self.assertFalse(deck_server._is_guard_pid_alive(pid))
 
@@ -356,7 +356,7 @@ class TestGuardToggle(unittest.TestCase):
         res_off = deck_server.do_action(
             {"action": "guard_toggle", "value": "off"}, auth_token=self.token
         )
-        self.assertEqual(res_off, {"ok": True})
+        self.assertEqual(res_off, {"ok": True, "msg": "guard OFF"})
         self.assertFalse(deck_server._is_guard_pid_alive(pid1))
 
         res_on2 = deck_server.do_action(
@@ -390,7 +390,7 @@ class TestGuardToggle(unittest.TestCase):
         res_off2 = deck_server.do_action(
             {"action": "guard_toggle", "value": "off"}, auth_token=self.token
         )
-        self.assertEqual(res_off2, {"ok": True})
+        self.assertEqual(res_off2, {"ok": True, "msg": "guard OFF"})
         self.assertFalse(deck_server._is_guard_pid_alive(pid2))
         self.assertEqual(deck_server.battery()["guard"], "off")
         with SingleInstanceLock(lock_path):
@@ -418,7 +418,7 @@ class TestGuardToggle(unittest.TestCase):
             res_off = deck_server.do_action(
                 {"action": "guard_toggle", "value": "off"}, auth_token=self.token
             )
-            self.assertEqual(res_off, {"ok": True})
+            self.assertEqual(res_off, {"ok": True, "msg": "guard OFF"})
             self.assertIsNone(unrelated.poll())
             self.assertEqual(pid_file.read_text(encoding="utf-8"), "")
             self.assertEqual(state_file.read_text(encoding="utf-8").split()[0], "off")
@@ -439,7 +439,7 @@ class TestGuardToggle(unittest.TestCase):
             res_stop = deck_server.do_action(
                 {"action": "guard_toggle", "value": "off"}, auth_token=self.token
             )
-            self.assertEqual(res_stop, {"ok": True})
+            self.assertEqual(res_stop, {"ok": True, "msg": "guard OFF"})
             self.assertIsNone(unrelated.poll())
         finally:
             if unrelated.poll() is None:
@@ -495,7 +495,7 @@ class TestGuardToggle(unittest.TestCase):
             res_off = deck_server.do_action(
                 {"action": "guard_toggle", "value": "off"}, auth_token=self.token
             )
-            self.assertEqual(res_off, {"ok": True})
+            self.assertEqual(res_off, {"ok": True, "msg": "guard OFF"})
             self.assertEqual(pid_file.read_text(encoding="utf-8"), "")
             self.assertFalse(deck_server._is_guard_pid_alive(pid))
             self.assertEqual(state_file.read_text(encoding="utf-8").split()[0], "standby")
@@ -564,8 +564,8 @@ class TestGuardToggle(unittest.TestCase):
             t_on.join(timeout=5.0)
 
         self.assertEqual(events, ["off_wait_start", "off_wait_done", "on_popen"])
-        self.assertEqual(results["off"], {"ok": True})
-        self.assertEqual(results["on"], {"ok": True, "pid": 66666})
+        self.assertEqual(results["off"], {"ok": True, "msg": "guard OFF"})
+        self.assertEqual(results["on"], {"ok": True, "pid": 66666, "msg": "guard ON (pid 66666)"})
 
     def _get_dead_pid(self) -> str:
         dead_proc = subprocess.Popen([sys.executable, "-c", "pass"])
@@ -587,7 +587,7 @@ class TestGuardToggle(unittest.TestCase):
             {"action": "guard_toggle", "value": "off"}, auth_token=self.token
         )
 
-        self.assertEqual(res, {"ok": True})
+        self.assertEqual(res, {"ok": True, "msg": "guard OFF"})
         self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "1")
         self.assertEqual(pid_file.read_text(encoding="utf-8"), "")
         parts = state_file.read_text(encoding="utf-8").strip().split()
@@ -615,7 +615,7 @@ class TestGuardToggle(unittest.TestCase):
             {"action": "guard_toggle", "value": "off"}, auth_token=self.token
         )
 
-        self.assertEqual(res, {"ok": True})
+        self.assertEqual(res, {"ok": True, "msg": "guard OFF"})
         self.assertEqual(bat_suspend.read_text(encoding="utf-8").strip(), "0")
         self.assertEqual(usb_suspend.read_text(encoding="utf-8").strip(), "0")
         self.assertEqual(state_file.read_text(encoding="utf-8").strip().split()[0], "off")
@@ -687,7 +687,7 @@ class TestGuardToggle(unittest.TestCase):
         res_enabled = deck_server.do_action(
             {"action": "guard_toggle", "value": "off"}, auth_token=self.token
         )
-        self.assertEqual(res_enabled, {"ok": True})
+        self.assertEqual(res_enabled, {"ok": True, "msg": "guard OFF"})
         self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "1")
         self.assertEqual(state_file.read_text(encoding="utf-8").strip().split()[0], "off")
 
@@ -700,7 +700,7 @@ class TestGuardToggle(unittest.TestCase):
         res_missing = deck_server.do_action(
             {"action": "guard_toggle", "value": "off"}, auth_token=self.token
         )
-        self.assertEqual(res_missing, {"ok": True})
+        self.assertEqual(res_missing, {"ok": True, "msg": "guard OFF"})
         self.assertEqual(state_file.read_text(encoding="utf-8").strip().split()[0], "off")
         self.assertIn(("CTRL", "guard OFF"), self.events)
 
@@ -1065,6 +1065,40 @@ class TestGuardToggle(unittest.TestCase):
         state_file.write_text("off 80 1700000000\n", encoding="utf-8")
         pid_file.write_text("", encoding="utf-8")
         self.assertEqual(deck_server.battery()["guard"], "off")
+
+    def test_end_to_end_valueless_guard_toggle_starts_and_stops_daemon(self) -> None:
+        self._configure_real_guard_args()
+        pid_file = Path(self.sent_dir) / "guard-daemon.pid"
+        state_file = Path(self.sent_dir) / "guard.state"
+        ctrl_file = self.sys_root / "class" / "power_supply" / "battery" / "charging_enabled"
+
+        # Seed a stale dead PID; valueless toggle must start a fresh daemon
+        pid_file.write_text(f"{self._get_dead_pid()}\n", encoding="utf-8")
+        res_on = deck_server.do_action({"action": "guard_toggle"}, auth_token=self.token)
+        self.assertTrue(res_on["ok"])
+        pid = res_on["pid"]
+        self._spawned_pids.append(pid)
+        self.assertEqual(res_on["msg"], f"guard ON (pid {pid})")
+        self.assertTrue(deck_server._is_guard_pid_alive(pid))
+        self.assertEqual(int(pid_file.read_text(encoding="utf-8").strip()), pid)
+
+        # Next valueless toggle with live PID must stop the daemon
+        res_off = deck_server.do_action({"action": "guard_toggle"}, auth_token=self.token)
+        self.assertEqual(res_off, {"ok": True, "msg": "guard OFF"})
+        self.assertFalse(deck_server._is_guard_pid_alive(pid))
+        self.assertEqual(pid_file.read_text(encoding="utf-8"), "")
+        self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "1")
+        self.assertEqual(state_file.read_text(encoding="utf-8").strip().split()[0], "off")
+
+        # Subsequent valueless toggle must start a new daemon again
+        res_on2 = deck_server.do_action({"action": "guard_toggle"}, auth_token=self.token)
+        self.assertTrue(res_on2["ok"])
+        pid2 = res_on2["pid"]
+        self._spawned_pids.append(pid2)
+        self.assertNotEqual(pid2, pid)
+        self.assertEqual(res_on2["msg"], f"guard ON (pid {pid2})")
+        res_cleanup = deck_server.do_action({"action": "guard_toggle"}, auth_token=self.token)
+        self.assertEqual(res_cleanup, {"ok": True, "msg": "guard OFF"})
 
 
 if __name__ == "__main__":

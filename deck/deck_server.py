@@ -2889,14 +2889,18 @@ def _reap_failed_guard_proc(proc, *, grace_timeout=0.0, term_timeout=None, kill_
 
 
 def _handle_guard_toggle(value):
+    if value is not None and value not in ("on", "off"):
+        return {"ok": False, "err": "invalid_guard_value"}
     with _GUARD_TOGGLE_LOCK:
         pidf = f"{SENT}/guard-daemon.pid"
         statef = f"{SENT}/guard.state"
         pid = _parse_guard_pid(rd(pidf))
+        is_alive = pid is not None and _is_guard_pid_alive(pid)
+        want_off = (value == "off") or (value is None and is_alive)
 
-        if value == "off":
+        if want_off:
             stopped_live = False
-            if pid is not None and _is_guard_pid_alive(pid):
+            if is_alive:
                 try:
                     os.kill(pid, signal.SIGTERM)
                     stopped_live = True
@@ -2947,11 +2951,11 @@ def _handle_guard_toggle(value):
                 if not ok:
                     return {"ok": False, "err": err or "failed to write guard.state"}
             evt("CTRL", "guard OFF")
-            return {"ok": True}
+            return {"ok": True, "msg": "guard OFF"}
 
-        if pid is not None and _is_guard_pid_alive(pid):
+        if is_alive:
             evt("CTRL", f"guard already running (pid {pid})")
-            return {"ok": True, "pid": pid, "already_running": True}
+            return {"ok": True, "pid": pid, "already_running": True, "msg": f"guard ON (pid {pid})"}
 
         child_env = os.environ.copy()
         child_env["DECK_LAB_POWER_PROFILE"] = "1"
@@ -3012,7 +3016,7 @@ def _handle_guard_toggle(value):
                         LOGGER.warning("failed to record guard pid in %s: %s", pidf, exc)
                     handled_proc = True
                     evt("CTRL", f"guard ON (pid {proc.pid})")
-                    return {"ok": True, "pid": proc.pid}
+                    return {"ok": True, "pid": proc.pid, "msg": f"guard ON (pid {proc.pid})"}
                 rc = proc.poll()
                 _reap_failed_guard_proc(proc)
                 handled_proc = True
@@ -3167,14 +3171,22 @@ def do_action(p, auth_token=None):
         return {"ok": True}
     a = p.get("action")
     if a == "governor":
-        g = p.get("value")
-        if g not in ("powersave", "interactive", "performance"):
-            return {"ok": False}
+        presets = ("powersave", "interactive", "performance")
+        has_value = "value" in p
+        if has_value:
+            g = p.get("value")
+            if g not in presets:
+                return {"ok": False, "err": "invalid_governor"}
         written = []
         try:
             paths = sorted(glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"))
             if not paths:
                 return {"ok": False, "err": "no cpufreq scaling_governor nodes found"}
+            if not has_value:
+                cur = rd("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
+                if cur is None:
+                    cur = rd(paths[0])
+                g = presets[(presets.index(cur) + 1) % len(presets)] if cur in presets else presets[0]
             for c in paths:
                 prev = None
                 try:
@@ -3187,7 +3199,7 @@ def do_action(p, auth_token=None):
                 if prev:
                     written.append((c, prev))
             evt("CTRL", f"governor -> {g}")
-            return {"ok": True, "gov": g, "updated": len(paths)}
+            return {"ok": True, "gov": g, "updated": len(paths), "msg": f"governor -> {g}"}
         except OSError as e:
             rolled_back = 0
             for prev_path, prev_gov in reversed(written):
@@ -3197,23 +3209,47 @@ def do_action(p, auth_token=None):
                     rolled_back += 1
                 except OSError:
                     pass
-            return {"ok": False, "err": str(e), "rolled_back": rolled_back}
+            return {"ok": False, "err": str(e) or type(e).__name__, "rolled_back": rolled_back}
         except Exception as e:
-            return {"ok": False, "err": str(e)}
+            return {"ok": False, "err": str(e) or type(e).__name__}
     if a == "brightness":
         try:
-            raw_val = p.get("value", 128)
-            if isinstance(raw_val, bool):
-                raise ValueError("invalid brightness value")
-            v = int(raw_val)
-            mx = int(rd("/sys/class/leds/lcd-backlight/max_brightness", 255))
-            v = max(10, min(mx, v))
+            raw_mx = rd("/sys/class/leds/lcd-backlight/max_brightness", 255)
+            try:
+                mx = int(raw_mx)
+            except (TypeError, ValueError):
+                mx = 255
+            if mx <= 0:
+                mx = 255
+            if "value" in p:
+                raw_val = p["value"]
+                if isinstance(raw_val, bool):
+                    raise ValueError("invalid brightness value")
+                v = int(raw_val)
+                v = max(10, min(mx, v))
+            else:
+                step = max(1, round(mx * 0.2))
+                floor = min(mx, max(10, step))
+                raw_cur = rd("/sys/class/leds/lcd-backlight/brightness")
+                try:
+                    cur = int(raw_cur) if raw_cur is not None else None
+                except (TypeError, ValueError):
+                    cur = None
+                if cur is None:
+                    v = floor
+                elif cur >= mx:
+                    v = floor
+                else:
+                    v = cur + step
+                    if v >= mx or (mx - v) <= (step // 4):
+                        v = mx
+                    v = max(10, min(mx, v))
             with open("/sys/class/leds/lcd-backlight/brightness", "w") as f:
                 f.write(str(v))
             evt("CTRL", f"brightness -> {v}/{mx}")
-            return {"ok": True, "v": v}
+            return {"ok": True, "v": v, "msg": f"brightness -> {v}/{mx}"}
         except Exception as e:
-            return {"ok": False, "err": str(e)}
+            return {"ok": False, "err": str(e) or type(e).__name__}
     if a == "guard_toggle":
         return _handle_guard_toggle(p.get("value"))
     if a == "restart_chroot":
