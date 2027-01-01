@@ -44,6 +44,8 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 
 try:
     from deck.lab.prima_con_mode import (
+        ARPHRD_ETHER,
+        ARPHRD_IEEE80211_RADIOTAP,
         CON_MODE_MONITOR,
         CON_MODE_STA,
         CommandResult,
@@ -54,6 +56,7 @@ try:
         DEFAULT_USB_STATE_PATH,
         DEFAULT_WIFI_INTERFACE,
         ENV_RUNTIME_ROOT,
+        IfaceTypeSettleResult,
         REASON_UNSAFE_SYMLINK,
         REASON_USB_ADB_UNVERIFIED,
         REASON_WIFI_TRANSPORT_REFUSED,
@@ -64,8 +67,10 @@ try:
         default_con_mode_lockfile,
         read_con_mode,
         read_text_no_symlink,
+        restore_con_mode_and_interface,
         sysfs_iface_type_path,
         validate_interface_name,
+        wait_for_iface_type,
         write_con_mode,
     )
     from deck.lab.runtime import (
@@ -83,6 +88,8 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
     if _lab_dir not in sys.path:
         sys.path.insert(0, _lab_dir)
     from prima_con_mode import (  # type: ignore
+        ARPHRD_ETHER,
+        ARPHRD_IEEE80211_RADIOTAP,
         CON_MODE_MONITOR,
         CON_MODE_STA,
         CommandResult,
@@ -93,6 +100,7 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         DEFAULT_USB_STATE_PATH,
         DEFAULT_WIFI_INTERFACE,
         ENV_RUNTIME_ROOT,
+        IfaceTypeSettleResult,
         REASON_UNSAFE_SYMLINK,
         REASON_USB_ADB_UNVERIFIED,
         REASON_WIFI_TRANSPORT_REFUSED,
@@ -103,8 +111,10 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         default_con_mode_lockfile,
         read_con_mode,
         read_text_no_symlink,
+        restore_con_mode_and_interface,
         sysfs_iface_type_path,
         validate_interface_name,
+        wait_for_iface_type,
         write_con_mode,
     )
     from runtime import (  # type: ignore
@@ -129,8 +139,6 @@ DEFAULT_JSONL_MAX_BYTES = DEFAULT_MAX_JSONL_BYTES
 DEFAULT_JSONL_BACKUPS_COUNT = DEFAULT_JSONL_BACKUPS
 
 # Linux netdev / radiotap constants for monitor bring-up and STA restore
-ARPHRD_ETHER = 1
-ARPHRD_IEEE80211_RADIOTAP = 803
 SIOCGIFFLAGS = 0x8913
 SIOCSIFFLAGS = 0x8914
 IFF_UP = 0x0001
@@ -798,6 +806,21 @@ def _translate_sysfs_error(err: str) -> str:
     return err
 
 
+def _format_sta_settle_error(iface: str, res: Optional[IfaceTypeSettleResult]) -> str:
+    """Translate a failed ``IfaceTypeSettleResult`` into a ``wifi_monitor_probe`` detail token."""
+    if res is None:
+        return f"sta_settle_timeout:{iface}:last=unobserved"
+    if res.error_kind == "invalid_interface":
+        return f"invalid_interface:{iface!r}"
+    if res.error_kind == "unsafe_symlink":
+        return "unsafe_symlink"
+    if res.timed_out:
+        return f"sta_settle_timeout:{iface}:last={res.last_state}"
+    if res.raw_error:
+        return _translate_sysfs_error(res.raw_error)
+    return f"sta_settle_timeout:{iface}:last={res.last_state}"
+
+
 def _read_con_mode_value(path: str) -> Tuple[Optional[int], Optional[str]]:
     """Read integer value from sysfs con_mode file without following symlinks."""
     val, err = read_con_mode(path)
@@ -940,88 +963,20 @@ class ConModeController:
         deadline: float,
         poll_s: float,
     ) -> Tuple[bool, Optional[str]]:
-        """Poll ``<sys_net_dir>/<iface>/type`` until it reports ``ARPHRD_ETHER`` (1).
-
-        Fails closed immediately on symlinked paths. If the interface type file
-        is absent throughout the settle window (e.g. offline environments without
-        ``/sys/class/net/<iface>``), returns ``(True, None)`` once the deadline
-        elapses so the caller still attempts ``bring_interface_up()``.
-        """
-        try:
-            type_path = sysfs_iface_type_path(self.sys_net_dir, self.iface)
-        except ValueError:
-            return False, f"invalid_interface:{self.iface!r}"
-        last_state = "unobserved"
-        saw_iface_type = False
-
-        while True:
-            raw_text, read_err = read_text_no_symlink(type_path)
-            if read_err is not None:
-                if read_err.startswith("UNSAFE_SYMLINK:"):
-                    return False, "unsafe_symlink"
-                if read_err.startswith("MISSING_FILE:"):
-                    last_state = "missing"
-                else:
-                    err_no: Optional[int] = None
-                    for prefix in ("OPEN_ERROR:", "READ_ERROR:"):
-                        if read_err.startswith(prefix):
-                            try:
-                                err_no = int(read_err[len(prefix) :].split(":", 1)[0])
-                            except ValueError:
-                                err_no = None
-                            break
-                    if err_no == errno.ELOOP:
-                        return False, "unsafe_symlink"
-                    if err_no in (errno.ENOENT, errno.ENODEV, errno.EAGAIN):
-                        last_state = f"os_error:{err_no}"
-                    else:
-                        return False, _translate_sysfs_error(read_err)
-            else:
-                saw_iface_type = True
-                try:
-                    iface_type = int((raw_text or "").strip(), 0)
-                    if iface_type == ARPHRD_ETHER:
-                        return True, None
-                    last_state = f"type={iface_type}"
-                except ValueError:
-                    last_state = "invalid_type"
-
-            rem = deadline - time.monotonic()
-            if rem <= 0.0:
-                if not saw_iface_type and (
-                    last_state == "missing" or last_state.startswith("os_error:")
-                ):
-                    return True, None
-                return False, f"sta_settle_timeout:{self.iface}:last={last_state}"
-            time.sleep(min(poll_s, rem))
-
-    def _settle_and_bring_interface_up(
-        self,
-        *,
-        target_con_mode: int,
-    ) -> Tuple[bool, Optional[str]]:
-        """Wait for STA netdev settle (when restoring STA) and retry link-up."""
-        timeout_s = max(0.0, self.sta_settle_timeout_s)
-        poll_s = max(0.001, self.sta_settle_poll_s)
-
-        if target_con_mode == CON_MODE_STA:
-            settle_deadline = time.monotonic() + timeout_s
-            settled, settle_err = self._wait_for_sta_iface(
-                deadline=settle_deadline,
-                poll_s=poll_s,
-            )
-            if not settled:
-                return False, settle_err
-
-        link_up_ok, link_up_err = bring_interface_up(
+        """Poll ``<sys_net_dir>/<iface>/type`` until it reports ``ARPHRD_ETHER`` (1)."""
+        remaining_s = max(0.0, deadline - time.monotonic())
+        res = wait_for_iface_type(
             self.iface,
-            command_runner=self.command_runner,
-            retry_timeout_s=timeout_s,
-            retry_poll_s=poll_s,
+            ARPHRD_ETHER,
+            sys_net_root=self.sys_net_dir,
+            timeout_s=remaining_s,
+            poll_s=poll_s,
+            allow_unobserved_missing=True,
+            read_text_fn=read_text_no_symlink,
         )
-        if link_up_ok:
+        if res.settled:
             return True, None
-        return False, link_up_err or "iface_up_failed"
+        return False, _format_sta_settle_error(self.iface, res)
 
     def watchdog_restore(self) -> Dict[str, Any]:
         """Recover from a prior crashed run that left ``con_mode == 4``.
@@ -1079,8 +1034,24 @@ class ConModeController:
             state.get("original_con_mode") if state else None
         )
 
-        write_err = _write_con_mode_value(self.con_mode_path, target_restore)
-        if write_err is not None:
+        restore_res = restore_con_mode_and_interface(
+            self.con_mode_path,
+            self.iface,
+            target_con_mode=target_restore,
+            sys_net_root=self.sys_net_dir,
+            settle_sta=True,
+            settle_timeout_s=self.sta_settle_timeout_s,
+            settle_poll_s=self.sta_settle_poll_s,
+            allow_unobserved_missing=True,
+            command_runner=self.command_runner,
+            write_con_mode_fn=_write_con_mode_value,
+            read_con_mode_fn=_read_con_mode_value,
+            read_text_fn=read_text_no_symlink,
+            bring_interface_up_fn=bring_interface_up,
+        )
+
+        if restore_res.aborted_stage == "write":
+            write_err = restore_res.write_error or "write_failed"
             return {
                 "status": STATUS_STANDBY,
                 "reason": (
@@ -1094,23 +1065,28 @@ class ConModeController:
                 "con_mode_path": self.con_mode_path,
             }
 
-        link_up_ok, link_up_err = self._settle_and_bring_interface_up(
-            target_con_mode=target_restore,
-        )
-
-        after_val, read_err = _read_con_mode_value(self.con_mode_path)
-        if read_err is not None or after_val != target_restore or not link_up_ok:
-            if read_err is not None:
-                detail = f"readback_failed:{read_err}"
-            elif after_val != target_restore:
-                detail = f"readback_mismatch:expected={target_restore},actual={after_val}"
+        if not restore_res.restored:
+            link_up_err: Optional[str] = None
+            if restore_res.aborted_stage == "readback":
+                if restore_res.readback_error is not None:
+                    detail = f"readback_failed:{restore_res.readback_error}"
+                else:
+                    detail = (
+                        f"readback_mismatch:expected={target_restore},"
+                        f"actual={restore_res.con_mode_after}"
+                    )
+            elif restore_res.aborted_stage == "settle":
+                link_up_err = _format_sta_settle_error(self.iface, restore_res.settle_result)
+                detail = link_up_err
             else:
-                detail = link_up_err or "iface_up_failed"
+                link_up_err = restore_res.iface_up_error or "iface_up_failed"
+                detail = link_up_err
             return {
                 "status": STATUS_STANDBY,
                 "reason": (
                     REASON_UNSAFE_SYMLINK
-                    if read_err == "unsafe_symlink" or detail == "unsafe_symlink"
+                    if restore_res.readback_error == "unsafe_symlink"
+                    or detail == "unsafe_symlink"
                     else REASON_CON_MODE_UNAVAILABLE
                 ),
                 "detail": detail,
@@ -1118,9 +1094,9 @@ class ConModeController:
                 "recovery_attempted": True,
                 "previous_con_mode": cur_val,
                 "target_con_mode": target_restore,
-                "restored_con_mode": after_val,
+                "restored_con_mode": restore_res.con_mode_after,
                 "iface": self.iface,
-                "iface_up": link_up_ok,
+                "iface_up": False,
                 "iface_up_error": link_up_err,
                 "stale_pid": state.get("pid") if state else None,
                 "con_mode_path": self.con_mode_path,
@@ -1133,7 +1109,7 @@ class ConModeController:
             "restored": True,
             "recovery_attempted": True,
             "previous_con_mode": cur_val,
-            "restored_con_mode": after_val,
+            "restored_con_mode": restore_res.con_mode_after,
             "iface": self.iface,
             "iface_up": True,
             "iface_up_error": None,
@@ -1225,20 +1201,43 @@ class ConModeController:
             return {"restored": False, "target": None, "error": None}
 
         target = CON_MODE_STA if self._original_mode is None else self._original_mode
-        err = _write_con_mode_value(self.con_mode_path, target)
-        link_up_ok, link_up_err = self._settle_and_bring_interface_up(
+        restore_res = restore_con_mode_and_interface(
+            self.con_mode_path,
+            self.iface,
             target_con_mode=target,
+            sys_net_root=self.sys_net_dir,
+            settle_sta=True,
+            settle_timeout_s=self.sta_settle_timeout_s,
+            settle_poll_s=self.sta_settle_poll_s,
+            allow_unobserved_missing=True,
+            command_runner=self.command_runner,
+            write_con_mode_fn=_write_con_mode_value,
+            read_con_mode_fn=_read_con_mode_value,
+            read_text_fn=read_text_no_symlink,
+            bring_interface_up_fn=bring_interface_up,
         )
-        after_val, read_err = _read_con_mode_value(self.con_mode_path)
-        if err is None:
-            if read_err is not None:
-                err = f"readback_failed:{read_err}"
-            elif after_val != target:
-                err = f"readback_mismatch:expected={target},actual={after_val}"
-            elif not link_up_ok:
-                err = link_up_err or "iface_up_failed"
 
-        verified = err is None and after_val == target and link_up_ok
+        after_val = restore_res.con_mode_after
+        link_up_ok = restore_res.iface_up
+        link_up_err: Optional[str] = None
+        err: Optional[str] = None
+
+        if restore_res.aborted_stage == "write":
+            err = restore_res.write_error
+            after_val, _ = _read_con_mode_value(self.con_mode_path)
+        elif restore_res.aborted_stage == "readback":
+            if restore_res.readback_error is not None:
+                err = f"readback_failed:{restore_res.readback_error}"
+            else:
+                err = f"readback_mismatch:expected={target},actual={after_val}"
+        elif restore_res.aborted_stage == "settle":
+            link_up_err = _format_sta_settle_error(self.iface, restore_res.settle_result)
+            err = link_up_err
+        elif restore_res.aborted_stage == "iface_up":
+            link_up_err = restore_res.iface_up_error or "iface_up_failed"
+            err = link_up_err
+
+        verified = restore_res.restored
         if verified:
             self._in_monitor = False
             self._original_mode = None
@@ -1288,53 +1287,41 @@ class RawPacketSource:
             type_path = sysfs_iface_type_path(self.sys_net_dir, self.iface)
         except ValueError as exc:
             raise OSError(errno.EINVAL, str(exc)) from exc
-        deadline = time.monotonic() + max(0.0, self.settle_timeout_s)
-        poll_s = max(0.001, self.settle_poll_s)
-        last_state: str = "unobserved"
-
-        while True:
-            raw_text, read_err = read_text_no_symlink(type_path)
-            if read_err is not None:
-                if read_err.startswith("UNSAFE_SYMLINK:"):
-                    raise OSError(
-                        errno.ELOOP,
-                        f"Refusing symlinked interface type path: {type_path}",
-                    )
-                if read_err.startswith("MISSING_FILE:"):
-                    last_state = "missing"
-                else:
-                    err_no: Optional[int] = None
-                    for prefix in ("OPEN_ERROR:", "READ_ERROR:"):
-                        if read_err.startswith(prefix):
-                            try:
-                                err_no = int(read_err[len(prefix) :].split(":", 1)[0])
-                            except ValueError:
-                                err_no = None
-                            break
-                    if err_no in (errno.ENOENT, errno.ENODEV, errno.EAGAIN):
-                        last_state = f"os_error:{err_no}"
-                    elif err_no == errno.ELOOP:
-                        raise OSError(errno.ELOOP, f"Refusing symlinked interface type path: {type_path}")
-                    else:
-                        raise OSError(err_no if err_no is not None else errno.EIO, read_err)
-            else:
-                try:
-                    iface_type = int((raw_text or "").strip(), 0)
-                    if iface_type == ARPHRD_IEEE80211_RADIOTAP:
-                        return
-                    last_state = f"type={iface_type}"
-                except ValueError:
-                    last_state = "invalid_type"
-
-            rem = deadline - time.monotonic()
-            if rem <= 0.0:
-                raise OSError(
-                    errno.ETIMEDOUT,
-                    f"Interface {self.iface} did not reach radiotap type "
-                    f"{ARPHRD_IEEE80211_RADIOTAP} within {self.settle_timeout_s:.2f}s "
-                    f"(last={last_state})",
-                )
-            time.sleep(min(poll_s, rem))
+        res = wait_for_iface_type(
+            self.iface,
+            ARPHRD_IEEE80211_RADIOTAP,
+            sys_net_root=self.sys_net_dir,
+            timeout_s=self.settle_timeout_s,
+            poll_s=self.settle_poll_s,
+            allow_unobserved_missing=False,
+            read_text_fn=read_text_no_symlink,
+        )
+        if res.settled:
+            return
+        if res.error_kind == "invalid_interface":
+            raise OSError(errno.EINVAL, res.raw_error or f"Invalid interface: {self.iface!r}")
+        if res.error_kind == "unsafe_symlink":
+            raise OSError(
+                errno.ELOOP,
+                f"Refusing symlinked interface type path: {type_path}",
+            )
+        if res.timed_out:
+            raise OSError(
+                errno.ETIMEDOUT,
+                f"Interface {self.iface} did not reach radiotap type "
+                f"{ARPHRD_IEEE80211_RADIOTAP} within {self.settle_timeout_s:.2f}s "
+                f"(last={res.last_state})",
+            )
+        err_no: Optional[int] = None
+        if res.raw_error:
+            for prefix in ("OPEN_ERROR:", "READ_ERROR:"):
+                if res.raw_error.startswith(prefix):
+                    try:
+                        err_no = int(res.raw_error[len(prefix) :].split(":", 1)[0])
+                    except ValueError:
+                        err_no = None
+                    break
+        raise OSError(err_no if err_no is not None else errno.EIO, res.raw_error or res.last_state)
 
     def _ensure_iface_up(self, sock: socket.socket) -> None:
         """Ensure ``IFF_UP`` is set on ``self.iface`` via ``SIOCGIFFLAGS``/``SIOCSIFFLAGS``."""

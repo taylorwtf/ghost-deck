@@ -3504,6 +3504,146 @@ class TestPrimaMonitorProbe(unittest.TestCase):
         self.assertEqual(report["con_mode_after"], 0)
         self.assertEqual(ip_calls, [(["ip", "link", "set", "dev", "wlan0", "up"], "0")])
 
+    def test_run_probe_restore_write_error_skips_settle_and_ip_link_without_stall(self) -> None:
+        # Verify UNSAFE_SYMLINK, EACCES, and ENOENT during STA restore abort immediately:
+        # zero restore ip link calls, zero settle stall on type=803, wifi_recovered=False.
+        for err_kind in ("symlink", "eacces", "enoent"):
+            with self.subTest(err_kind=err_kind):
+                sys_net = self.tmpdir / f"sys_net_restore_werr_{err_kind}"
+                iface_dir = sys_net / "wlan0"
+                iface_dir.mkdir(parents=True)
+                (iface_dir / "type").write_text("803\n", encoding="utf-8")
+
+                cm_path = self.tmpdir / f"con_mode_restore_werr_{err_kind}"
+                cm_path.write_text("0\n", encoding="utf-8")
+
+                orig_write = prima_monitor_probe.write_con_mode
+                restore_ip_calls: list[list[str]] = []
+                in_restore = {"flag": False}
+
+                def fake_write(path: Path, mode: int) -> str | None:
+                    if mode == prima_monitor_probe.STA_CON_MODE:
+                        in_restore["flag"] = True
+                        if err_kind == "symlink":
+                            real_target = self.tmpdir / f"real_cm_{err_kind}"
+                            cm_path.rename(real_target)
+                            os.symlink(real_target, cm_path)
+                            return orig_write(path, mode)
+                        if err_kind == "enoent":
+                            cm_path.unlink()
+                            return orig_write(path, mode)
+                        return f"OPEN_ERROR:{errno.EACCES}:{path}"
+                    return orig_write(path, mode)
+
+                def fake_runner(cmd: list[str], _t: float) -> prima_monitor_probe.CommandResult:
+                    if cmd[:3] == ["ip", "link", "set"]:
+                        if in_restore["flag"]:
+                            restore_ip_calls.append(list(cmd))
+                        return prima_monitor_probe.CommandResult(returncode=0)
+                    if cmd[0] == "/usr/sbin/tcpdump":
+                        return prima_monitor_probe.CommandResult(
+                            returncode=0,
+                            stderr="2 packets captured\n",
+                            timed_out=True,
+                        )
+                    return prima_monitor_probe.CommandResult(returncode=1)
+
+                t0 = time.monotonic()
+                with mock.patch.object(
+                    prima_monitor_probe, "write_con_mode", side_effect=fake_write
+                ):
+                    report = prima_monitor_probe.run_probe(
+                        env=self.env_on,
+                        execute=True,
+                        duration_s=0.5,
+                        con_mode_path=cm_path,
+                        usb_state_path=self.usb_state,
+                        usb_functions_path=self.usb_functions,
+                        sys_net_root=sys_net,
+                        settle_timeout_s=5.0,
+                        settle_poll_s=0.05,
+                        command_runner=fake_runner,
+                        which_fn=lambda name: "/usr/sbin/tcpdump" if name == "tcpdump" else None,
+                    )
+                elapsed = time.monotonic() - t0
+
+                self.assertEqual(report["status"], "FAIL")
+                self.assertFalse(report["wifi_recovered"])
+                self.assertEqual(restore_ip_calls, [])
+                self.assertLess(elapsed, 0.5)
+                expected_substr = {
+                    "symlink": "RESTORE_CON_MODE_WRITE_ERROR:UNSAFE_SYMLINK:",
+                    "eacces": f"RESTORE_CON_MODE_WRITE_ERROR:OPEN_ERROR:{errno.EACCES}:",
+                    "enoent": "RESTORE_CON_MODE_WRITE_ERROR:MISSING_FILE:",
+                }[err_kind]
+                self.assertTrue(
+                    any(expected_substr in f for f in report["failures"]),
+                    report["failures"],
+                )
+                self.assertFalse(
+                    any(f.startswith("RESTORE_IFACE_TYPE") for f in report["failures"]),
+                    report["failures"],
+                )
+
+    def test_run_probe_restore_readback_mismatch_and_error_skip_settle_and_ip_link(self) -> None:
+        sys_net = self.tmpdir / "sys_net_restore_rb"
+        iface_dir = sys_net / "wlan0"
+        iface_dir.mkdir(parents=True)
+        (iface_dir / "type").write_text("803\n", encoding="utf-8")
+
+        orig_write = prima_monitor_probe.write_con_mode
+        restore_ip_calls: list[list[str]] = []
+        in_restore = {"flag": False}
+
+        def noop_sta_write(path: Path, mode: int) -> str | None:
+            if mode == prima_monitor_probe.STA_CON_MODE:
+                in_restore["flag"] = True
+                return None  # Driver ignores write; con_mode remains 4
+            return orig_write(path, mode)
+
+        def fake_runner(cmd: list[str], _t: float) -> prima_monitor_probe.CommandResult:
+            if cmd[:3] == ["ip", "link", "set"]:
+                if in_restore["flag"]:
+                    restore_ip_calls.append(list(cmd))
+                return prima_monitor_probe.CommandResult(returncode=0)
+            if cmd[0] == "/usr/sbin/tcpdump":
+                return prima_monitor_probe.CommandResult(
+                    returncode=0,
+                    stderr="2 packets captured\n",
+                    timed_out=True,
+                )
+            return prima_monitor_probe.CommandResult(returncode=1)
+
+        t0 = time.monotonic()
+        with mock.patch.object(
+            prima_monitor_probe, "write_con_mode", side_effect=noop_sta_write
+        ):
+            report = prima_monitor_probe.run_probe(
+                env=self.env_on,
+                execute=True,
+                duration_s=0.5,
+                con_mode_path=self.con_mode,
+                usb_state_path=self.usb_state,
+                usb_functions_path=self.usb_functions,
+                sys_net_root=sys_net,
+                settle_timeout_s=5.0,
+                settle_poll_s=0.05,
+                command_runner=fake_runner,
+                which_fn=lambda name: "/usr/sbin/tcpdump" if name == "tcpdump" else None,
+            )
+        elapsed = time.monotonic() - t0
+
+        self.assertEqual(report["status"], "FAIL")
+        self.assertFalse(report["wifi_recovered"])
+        self.assertEqual(report["con_mode_after"], 4)
+        self.assertIn("RESTORE_CON_MODE_MISMATCH:got=4", report["failures"])
+        self.assertFalse(
+            any(f.startswith("RESTORE_IFACE_TYPE") for f in report["failures"]),
+            report["failures"],
+        )
+        self.assertEqual(restore_ip_calls, [])
+        self.assertLess(elapsed, 0.5)
+
     def test_report_write_error_on_readonly_dir_and_file_parent_emits_stdout_json(self) -> None:
         # Case 1: PermissionError during tempfile.mkstemp (works even under UID 0)
         ro_dir = self.tmpdir / "ro_prima_dir"
