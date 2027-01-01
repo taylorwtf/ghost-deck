@@ -1,14 +1,29 @@
 #!/usr/bin/env python3
 """Unit tests for W4 relationship graph SSID matching and fallback edge symmetry."""
 
+import functools
 import json
 import os
 import re
 import subprocess
+import threading
+import time
 import unittest
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+try:
+    from playwright.sync_api import sync_playwright
+except ImportError:  # pragma: no cover
+    sync_playwright = None
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-INDEX_HTML = os.path.join(REPO_ROOT, "deck", "index.html")
+DECK_DIR = os.path.join(REPO_ROOT, "deck")
+INDEX_HTML = os.path.join(DECK_DIR, "index.html")
+
+
+class _QuietHandler(SimpleHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
 
 
 def _extract_graph_js():
@@ -110,9 +125,9 @@ class TestGraphEdges(unittest.TestCase):
             "    drawLog.measures.push({ text: String(s), font: this.font, width: w });\n"
             "    return { width: w };\n"
             "  },\n"
-            "  fillText: function(s, x, y){\n"
+            "  fillText: function(s, x, y, maxW){\n"
             "    var w = String(s).length * charWidthForFont(this.font);\n"
-            "    drawLog.texts.push({ text: String(s), x: x, y: y, font: this.font, align: this.textAlign, fill: this.fillStyle, width: w });\n"
+            "    drawLog.texts.push({ text: String(s), x: x, y: y, font: this.font, align: this.textAlign, fill: this.fillStyle, width: w, maxWidth: (arguments.length > 3 ? maxW : null) });\n"
             "  }\n"
             "};\n"
             "function $(id) { return { width: payload.width, height: payload.height, getContext: function(){ return ctx; } }; }\n"
@@ -492,13 +507,13 @@ class TestGraphEdges(unittest.TestCase):
             "    }\n"
             "  },\n"
             "  measureText: function(s){\n"
-            "    var w = String(s).length * charWidthForFont(this.font);\n"
+            "    var w = payload.zero_measure ? 0 : (String(s).length * charWidthForFont(this.font));\n"
             "    drawLog.measures.push({ text: String(s), font: this.font, width: w });\n"
             "    return { width: w };\n"
             "  },\n"
-            "  fillText: function(s, x, y){\n"
+            "  fillText: function(s, x, y, maxW){\n"
             "    var w = String(s).length * charWidthForFont(this.font);\n"
-            "    drawLog.texts.push({ text: String(s), x: x, y: y, font: this.font, align: this.textAlign, fill: this.fillStyle, width: w });\n"
+            "    drawLog.texts.push({ text: String(s), x: x, y: y, font: this.font, align: this.textAlign, fill: this.fillStyle, width: w, maxWidth: (arguments.length > 3 ? maxW : null) });\n"
             "  }\n"
             "};\n"
             "var canvasW = payload.width || 1816, canvasH = payload.height || 940;\n"
@@ -676,6 +691,375 @@ class TestGraphEdges(unittest.TestCase):
         self.assertIn('if(v!=="graph"){if(typeof GRAPH_KB_KEY!=="undefined")GRAPH_KB_KEY=null;if(typeof GRAPH_HOVER_KEY!=="undefined")GRAPH_HOVER_KEY=null;}', html)
         self.assertIn("if(nextKey!==GRAPH_HOVER_KEY){", html)
         self.assertIn("if(GRAPH_HOVER_KEY!==null){", html)
+
+    def test_empty_state_wraps_within_box_across_viewports(self):
+        # Verify empty-state title and wrapped subtitle lines fit within bw - 24 across mobile,
+        # portrait tablet, landscape tablet, and desktop viewports for all empty-state messages.
+        viewports = [(390, 844), (600, 900), (720, 900), (1280, 800)]
+        scenarios = [
+            ("empty_hists", {}, None),
+            ("zero_samples", {"w:dd:00:00:00:00:01": [], "b:dd:00:00:00:00:02": []}, None),
+            ("tm_replay_empty", {}, {"on": True, "t": 500, "loading": False}),
+        ]
+        for width, height in viewports:
+            expected_max_bw = width - (24 if width < 440 else 80)
+            for label, hists, tm_cfg in scenarios:
+                payload = {"hists": hists, "width": width, "height": height}
+                if tm_cfg is not None:
+                    payload["tm"] = tm_cfg
+                    payload["tm_hists"] = {"w:aa:00:00:00:00:01": _pts([10, 11], repeats=4)}
+                res = self._run_graph_custom(
+                    payload,
+                    "loadGraph();\n"
+                    "console.log(JSON.stringify({ rects: drawLog.rects, texts: drawLog.texts }));\n",
+                )
+                empty_boxes = [
+                    r for r in res["rects"]
+                    if r["op"] == "fill" and r["fill"] == "rgba(8,14,28,0.90)"
+                ]
+                self.assertEqual(len(empty_boxes), 1, f"{label} @ {width}x{height}: expected 1 empty-state box")
+                box = empty_boxes[0]
+                bw = box["w"]
+                bh = box["h"]
+                self.assertLessEqual(bw, expected_max_bw, f"{label} @ {width}x{height}: box width exceeded clamp")
+                max_text_w = max(80, bw - 24)
+                centered = [t for t in res["texts"] if t["align"] == "center" and t["fill"] in ("#e2e8f0", "#8a90a0")]
+                title_texts = [t for t in centered if t["fill"] == "#e2e8f0"]
+                sub_texts = [t for t in centered if t["fill"] == "#8a90a0"]
+                self.assertEqual(len(title_texts), 1, f"{label} @ {width}x{height}: expected 1 title")
+                self.assertGreaterEqual(len(sub_texts), 1, f"{label} @ {width}x{height}: expected >=1 subtitle line")
+                self.assertEqual(title_texts[0]["maxWidth"], max_text_w)
+                if width in (390, 600, 720) and label == "zero_samples":
+                    self.assertGreater(len(sub_texts), 1, f"{label} @ {width}x{height}: expected wrapped multi-line subtitle")
+                    self.assertGreater(bh, 82, f"{label} @ {width}x{height}: expected box height to grow for wrapped lines")
+                for sub_line in sub_texts:
+                    self.assertEqual(sub_line["maxWidth"], max_text_w, f"{label} @ {width}x{height}: maxWidth mismatch")
+                    self.assertLessEqual(
+                        sub_line["width"],
+                        max_text_w + 0.01,
+                        f"{label} @ {width}x{height}: subtitle line {sub_line['text']!r} ({sub_line['width']}px) > {max_text_w}px",
+                    )
+                    self.assertGreater(sub_line["y"], box["y"], f"{label} @ {width}x{height}: line above box")
+                    self.assertLess(sub_line["y"], box["y"] + bh, f"{label} @ {width}x{height}: line below box")
+
+    def test_empty_state_zero_measure_fallback_and_unbroken_token_ellipsis(self):
+        # 1) When ctx.measureText returns 0, fallback character-width estimation still wraps cleanly.
+        res_zero = self._run_graph_custom(
+            {
+                "hists": {"w:dd:00:00:00:00:01": [], "b:dd:00:00:00:00:02": []},
+                "width": 600,
+                "height": 900,
+                "zero_measure": True,
+            },
+            "loadGraph();\n"
+            "console.log(JSON.stringify({ rects: drawLog.rects, texts: drawLog.texts }));\n",
+        )
+        box = [r for r in res_zero["rects"] if r["op"] == "fill" and r["fill"] == "rgba(8,14,28,0.90)"][0]
+        sub_texts = [t for t in res_zero["texts"] if t["align"] == "center" and t["fill"] == "#8a90a0"]
+        self.assertGreater(len(sub_texts), 1)
+        for line in sub_texts:
+            self.assertLessEqual(line["width"], box["w"] - 24 + 0.01)
+
+        # 2) Unbroken token wider than maxTextW is truncated with an ellipsis.
+        res_tok = self._run_graph_custom(
+            {"hists": {}, "width": 110, "height": 400},
+            "loadGraph();\n"
+            "drawLog.rects = []; drawLog.texts = [];\n"
+            "GN.rawCount = 123456789012345678;\n"
+            "drawGraph();\n"
+            "console.log(JSON.stringify({ rects: drawLog.rects, texts: drawLog.texts }));\n",
+        )
+        box_tok = [r for r in res_tok["rects"] if r["op"] == "fill" and r["fill"] == "rgba(8,14,28,0.90)"][0]
+        sub_tok = [t for t in res_tok["texts"] if t["align"] == "center" and t["fill"] == "#8a90a0"]
+        self.assertTrue(any("\u2026" in t["text"] for t in sub_tok), sub_tok)
+        max_tok_w = max(80, box_tok["w"] - 24)
+        for line in sub_tok:
+            self.assertLessEqual(line["width"], max_tok_w + 0.01)
+
+
+@unittest.skipIf(sync_playwright is None, "playwright not installed")
+class TestGraphRedrawAndEmptyStatePlaywright(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        handler = functools.partial(_QuietHandler, directory=DECK_DIR)
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        cls.port = cls.server.server_address[1]
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.thread.join(timeout=2)
+
+    def _base_fixtures(self):
+        now_s = int(time.time())
+        key1 = "w:aa:bb:cc:dd:ee:01"
+        key2 = "w:aa:bb:cc:dd:ee:02"
+        key3 = "w:ff:00:00:00:00:00"
+        hists = {
+            key1: [[now_s - (20 - b) * 300, -52] for b in range(1, 7) for _ in range(2)],
+            key2: [[now_s - (20 - b) * 300, -58] for b in range(1, 7) for _ in range(2)],
+            key3: [[now_s - (20 - b) * 300, -48] for b in range(1, 21)],
+        }
+        wifi = [
+            {"bssid": "aa:bb:cc:dd:ee:01", "ssid": "CORP-AP-01", "rssi": -52, "mhz": 2437, "chan": 6, "cipher": "WPA2", "first": now_s - 7200, "last": now_s - 10},
+            {"bssid": "aa:bb:cc:dd:ee:02", "ssid": "CORP-AP-02", "rssi": -58, "mhz": 5180, "chan": 36, "cipher": "WPA2", "first": now_s - 7200, "last": now_s - 10},
+            {"bssid": "ff:00:00:00:00:00", "ssid": "ANCHOR-AP", "rssi": -48, "mhz": 2462, "chan": 11, "cipher": "WPA2", "first": now_s - 7200, "last": now_s - 10},
+        ]
+        stage2 = {
+            "state": {"wifi": "LIVE", "lte": "STANDBY", "ble": "STANDBY", "gnss": "STANDBY", "wifi_networks": 3, "lte_cells": []},
+            "watchdog": {"alerts": []},
+            "wifi": wifi,
+            "ring": [],
+            "mib": None,
+            "paging": None,
+            "phy": {"vals": []},
+            "cells_n": 0,
+            "gnss_n": 0,
+        }
+        return now_s, key1, key2, hists, stage2
+
+    def test_graph_redraws_on_watch_toggle_meta_304_and_ins_load(self):
+        now_s, key1, key2, hists, stage2 = self._base_fixtures()
+        state = {
+            "watch": [],
+            "hists_304": False,
+            "ins_label": "INITIAL-LABEL-01",
+            "meta_etag": '"m-v1"',
+            "ins_etag": '"i-v1"',
+        }
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            context = browser.new_context(viewport={"width": 1280, "height": 800})
+            page = context.new_page()
+
+            def handle_route(route):
+                url = route.request.url
+                if "/api/stage2" in url:
+                    route.fulfill(status=200, content_type="application/json", body=json.dumps(stage2))
+                elif "/api/hists" in url:
+                    if state["hists_304"]:
+                        route.fulfill(status=304, headers={"ETag": '"h-v1"'}, body="")
+                    else:
+                        route.fulfill(status=200, content_type="application/json", headers={"ETag": '"h-v1"'}, body=json.dumps(hists))
+                elif "/api/meta" in url:
+                    route.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        headers={"ETag": state["meta_etag"]},
+                        body=json.dumps({"watch": list(state["watch"]), "occ": {}, "presence_1h": 3}),
+                    )
+                elif "/api/insights" in url:
+                    ins = {
+                        "contacts": {
+                            key1: {"label": state["ins_label"], "kind": "wifi", "close": -52, "last_ago": 10, "dwell_h": 1.0, "slope": 0.0, "n": 12, "labeled": True},
+                        },
+                        "arrivals": [],
+                        "approaching": [],
+                        "receding": [],
+                    }
+                    route.fulfill(status=200, content_type="application/json", headers={"ETag": state["ins_etag"]}, body=json.dumps(ins))
+                elif "/api/contact" in url:
+                    route.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=json.dumps({
+                            "key": key1,
+                            "label": "CORP-AP-01",
+                            "kind": "wifi",
+                            "watch": key1 in state["watch"],
+                            "note": "",
+                            "first": now_s - 3600,
+                            "last": now_s - 10,
+                            "samples": 12,
+                            "hist": hists[key1],
+                        }),
+                    )
+                elif "/api/action" in url:
+                    body = json.loads(route.request.post_data or "{}")
+                    act = body.get("action")
+                    k = body.get("key")
+                    if act == "watch_add" and k and k not in state["watch"]:
+                        state["watch"].append(k)
+                        state["meta_etag"] = '"m-v2"'
+                    elif act == "watch_del" and k in state["watch"]:
+                        state["watch"].remove(k)
+                        state["meta_etag"] = '"m-v3"'
+                    route.fulfill(status=200, content_type="application/json", body=json.dumps({"ok": True}))
+                elif "/api/" in url:
+                    route.fulfill(status=200, content_type="application/json", body="{}")
+                else:
+                    route.continue_()
+
+            page.route("**/*", handle_route)
+            page.goto(f"http://127.0.0.1:{self.port}/index.html?boot=0", wait_until="domcontentloaded")
+            page.wait_for_function("() => typeof setView === 'function' && typeof drawGraph === 'function'")
+
+            # Switch to graph view and wait for GN to initialize
+            page.evaluate("""() => {
+                var bz = document.getElementById('bootz'); if (bz) bz.remove();
+                setView('graph');
+            }""")
+            page.wait_for_function("() => typeof GN === 'object' && GN && GN.nodes && GN.nodes.length >= 2")
+
+            # Instrument drawGraph and canvas strokes/texts
+            page.evaluate("""() => {
+                window.__testGraph = { draws: 0, gnRef: GN, magentaStrokes: 0, texts: [] };
+                var origDraw = window.drawGraph;
+                var origStroke = CanvasRenderingContext2D.prototype.stroke;
+                var origFillText = CanvasRenderingContext2D.prototype.fillText;
+                CanvasRenderingContext2D.prototype.stroke = function() {
+                    if (this.canvas && this.canvas.id === 'graphC' && this.strokeStyle === '#e21b79') {
+                        window.__testGraph.magentaStrokes++;
+                    }
+                    return origStroke.apply(this, arguments);
+                };
+                CanvasRenderingContext2D.prototype.fillText = function(txt) {
+                    if (this.canvas && this.canvas.id === 'graphC') {
+                        window.__testGraph.texts.push(String(txt));
+                    }
+                    return origFillText.apply(this, arguments);
+                };
+                window.drawGraph = function() {
+                    window.__testGraph.draws++;
+                    return origDraw.apply(this, arguments);
+                };
+            }""")
+
+            # 1) #dwS watch toggle triggers drawGraph immediately without recomputing GN layout
+            state["hists_304"] = True
+            page.evaluate(f"() => openDrawer({json.dumps(key1)})")
+            page.wait_for_function("() => document.getElementById('drawer').style.display === 'block' && DW && DW.key")
+            page.evaluate("() => { window.__testGraph.draws = 0; window.__testGraph.magentaStrokes = 0; }")
+            page.eval_on_selector("#dwS", "el => el.click()")
+            page.wait_for_function("() => window.__testGraph.draws >= 1 && window.__testGraph.magentaStrokes >= 1")
+            dw_res = page.evaluate("""() => ({
+                draws: window.__testGraph.draws,
+                sameGnRef: GN === window.__testGraph.gnRef,
+                magentaStrokes: window.__testGraph.magentaStrokes
+            })""")
+            self.assertGreaterEqual(dw_res["draws"], 1)
+            self.assertTrue(dw_res["sameGnRef"], "Watch toggle should redraw without recomputing GN layout")
+            self.assertGreaterEqual(dw_res["magentaStrokes"], 1)
+
+            # 2) /api/meta sync in fm() with 304 /api/hists redraws #graphC when WATCH changes, skips when unchanged
+            page.evaluate("() => { closeDrawer(); window.__testGraph.draws = 0; window.__testGraph.magentaStrokes = 0; }")
+            state["watch"] = [key1, key2]
+            state["meta_etag"] = '"m-v4"'
+            page.evaluate("() => fm('graph')")
+            page.wait_for_function("() => window.__testGraph.draws >= 1 && Object.keys(WATCH).length === 2")
+            fm_changed = page.evaluate("""() => ({
+                draws: window.__testGraph.draws,
+                sameGnRef: GN === window.__testGraph.gnRef,
+                magentaStrokes: window.__testGraph.magentaStrokes
+            })""")
+            self.assertEqual(fm_changed["draws"], 1)
+            self.assertTrue(fm_changed["sameGnRef"])
+            self.assertGreaterEqual(fm_changed["magentaStrokes"], 2)
+
+            # Unchanged /api/meta watch list should not trigger another drawGraph()
+            page.evaluate("() => { window.__testGraph.draws = 0; }")
+            state["meta_etag"] = '"m-v5"'
+            page.evaluate("() => fm('graph')")
+            page.wait_for_timeout(200)
+            self.assertEqual(page.evaluate("() => window.__testGraph.draws"), 0)
+
+            # 3) fetchINS() resolving asynchronously redraws #graphC with updated contact label
+            page.evaluate("() => { window.__testGraph.draws = 0; window.__testGraph.texts = []; }")
+            state["ins_label"] = "UPDATED-INS-NODE"
+            state["ins_etag"] = '"i-v2"'
+            page.evaluate("() => fetchINS()")
+            page.wait_for_function("() => window.__testGraph.draws >= 1 && window.__testGraph.texts.indexOf('UPDATED-INS-NODE') >= 0")
+            ins_res = page.evaluate("""() => ({
+                draws: window.__testGraph.draws,
+                sameGnRef: GN === window.__testGraph.gnRef,
+                hasUpdatedLabel: window.__testGraph.texts.indexOf('UPDATED-INS-NODE') >= 0
+            })""")
+            self.assertEqual(ins_res["draws"], 1)
+            self.assertTrue(ins_res["sameGnRef"])
+            self.assertTrue(ins_res["hasUpdatedLabel"])
+
+            browser.close()
+
+    def test_empty_state_browser_canvas_never_overflows_box(self):
+        _, _, _, _, stage2 = self._base_fixtures()
+        zero_hists = {"w:dd:00:00:00:00:01": [], "b:dd:00:00:00:00:02": []}
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            for width, height in ((390, 844), (600, 900), (720, 900), (1280, 800)):
+                context = browser.new_context(viewport={"width": width, "height": height})
+                page = context.new_page()
+
+                def handle_route(route):
+                    url = route.request.url
+                    if "/api/stage2" in url:
+                        route.fulfill(status=200, content_type="application/json", body=json.dumps(stage2))
+                    elif "/api/hists" in url:
+                        route.fulfill(status=200, content_type="application/json", body=json.dumps(zero_hists))
+                    elif "/api/meta" in url:
+                        route.fulfill(status=200, content_type="application/json", body=json.dumps({"watch": [], "occ": {}, "presence_1h": 0}))
+                    elif "/api/insights" in url:
+                        route.fulfill(status=200, content_type="application/json", body=json.dumps({"contacts": {}, "arrivals": [], "approaching": [], "receding": []}))
+                    elif "/api/" in url:
+                        route.fulfill(status=200, content_type="application/json", body="{}")
+                    else:
+                        route.continue_()
+
+                page.route("**/*", handle_route)
+                page.goto(f"http://127.0.0.1:{self.port}/index.html?boot=0", wait_until="domcontentloaded")
+                page.wait_for_function("() => typeof setView === 'function' && typeof drawGraph === 'function'")
+
+                metrics = page.evaluate("""() => {
+                    var bz = document.getElementById('bootz'); if (bz) bz.remove();
+                    var log = { rects: [], texts: [] };
+                    var origFillRect = CanvasRenderingContext2D.prototype.fillRect;
+                    var origFillText = CanvasRenderingContext2D.prototype.fillText;
+                    CanvasRenderingContext2D.prototype.fillRect = function(x, y, w, h) {
+                        if (this.canvas && this.canvas.id === 'graphC' && this.fillStyle === 'rgba(8, 14, 28, 0.9)') {
+                            log.rects.push({ x: x, y: y, w: w, h: h });
+                        }
+                        return origFillRect.apply(this, arguments);
+                    };
+                    CanvasRenderingContext2D.prototype.fillText = function(txt, x, y, maxW) {
+                        if (this.canvas && this.canvas.id === 'graphC' && this.textAlign === 'center') {
+                            var m = this.measureText(String(txt));
+                            log.texts.push({
+                                text: String(txt),
+                                x: x,
+                                y: y,
+                                fill: this.fillStyle,
+                                measuredW: m ? m.width : 0,
+                                maxW: arguments.length > 3 ? maxW : null
+                            });
+                        }
+                        return origFillText.apply(this, arguments);
+                    };
+                    HISTS = {"w:dd:00:00:00:00:01": [], "b:dd:00:00:00:00:02": []};
+                    HISTS_REV++;
+                    setView('graph');
+                    loadGraph(true);
+                    return log;
+                }""")
+                self.assertGreaterEqual(len(metrics["rects"]), 1, f"{width}x{height}: missing empty-state box")
+                box = metrics["rects"][-1]
+                max_text_w = max(80, box["w"] - 24)
+                sub_lines = [t for t in metrics["texts"] if t["fill"] == "#8a90a0"]
+                self.assertGreaterEqual(len(sub_lines), 1, f"{width}x{height}: missing subtitle lines")
+                for line in sub_lines:
+                    self.assertEqual(line["maxW"], max_text_w, f"{width}x{height}: maxWidth not passed")
+                    self.assertLessEqual(
+                        line["measuredW"],
+                        max_text_w + 0.5,
+                        f"{width}x{height}: real browser overflow for {line['text']!r}: {line['measuredW']:.1f}px > {max_text_w}px",
+                    )
+                    self.assertGreater(line["y"], box["y"])
+                    self.assertLess(line["y"], box["y"] + box["h"])
+                context.close()
+            browser.close()
 
 
 if __name__ == "__main__":
