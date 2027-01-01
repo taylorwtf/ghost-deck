@@ -136,6 +136,79 @@ def _choose_max_freq(
     return None
 
 
+def _parse_int(raw: Any) -> Optional[int]:
+    if not isinstance(raw, str):
+        return None
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    try:
+        return int(stripped)
+    except ValueError:
+        return None
+
+
+def _clamp_max_freq_for_min(
+    current_min_int: int,
+    available_raw: Optional[str],
+) -> str:
+    for freq in _parse_sorted_ints(available_raw):
+        if freq >= current_min_int:
+            return str(freq)
+    return str(current_min_int)
+
+
+def _plan_freq_bound_writes(
+    *,
+    domain: str,
+    device: str,
+    min_attr: str,
+    max_attr: str,
+    min_node: Any,
+    max_node: Any,
+    target_max: str,
+    available_raw: Optional[str],
+) -> List[Dict[str, str]]:
+    """Plan max frequency write, lowering or clamping around an elevated min bound."""
+    target_max_int = _parse_int(target_max)
+    current_min_int = (
+        _parse_int(min_node.get("value")) if isinstance(min_node, Mapping) else None
+    )
+    if (
+        current_min_int is not None
+        and target_max_int is not None
+        and current_min_int > target_max_int
+    ):
+        if _has_writable_baseline(min_node):
+            return [
+                {
+                    "domain": domain,
+                    "device": device,
+                    "attribute": min_attr,
+                    "path": min_node["path"],
+                    "value": target_max,
+                },
+                {
+                    "domain": domain,
+                    "device": device,
+                    "attribute": max_attr,
+                    "path": max_node["path"],
+                    "value": target_max,
+                },
+            ]
+        target_max = _clamp_max_freq_for_min(current_min_int, available_raw)
+
+    return [
+        {
+            "domain": domain,
+            "device": device,
+            "attribute": max_attr,
+            "path": max_node["path"],
+            "value": target_max,
+        }
+    ]
+
+
 def _has_writable_baseline(node: Any) -> bool:
     """Return True only when a probed sysfs node is write-eligible with a string baseline."""
     return (
@@ -393,20 +466,24 @@ def plan_profile_writes(
                 )
         max_node = attrs.get("scaling_max_freq", {})
         if _has_writable_baseline(max_node):
+            avail_freqs = attrs.get("scaling_available_frequencies", {}).get("value")
             target_max = _choose_max_freq(
                 spec["cpu_max_freq_ratio"],
-                attrs.get("scaling_available_frequencies", {}).get("value"),
+                avail_freqs,
                 attrs.get("cpuinfo_max_freq", {}).get("value"),
             )
             if target_max:
-                writes.append(
-                    {
-                        "domain": "cpufreq",
-                        "device": cpu_name,
-                        "attribute": "scaling_max_freq",
-                        "path": max_node["path"],
-                        "value": target_max,
-                    }
+                writes.extend(
+                    _plan_freq_bound_writes(
+                        domain="cpufreq",
+                        device=cpu_name,
+                        min_attr="scaling_min_freq",
+                        max_attr="scaling_max_freq",
+                        min_node=attrs.get("scaling_min_freq", {}),
+                        max_node=max_node,
+                        target_max=target_max,
+                        available_raw=avail_freqs,
+                    )
                 )
 
     for dev_name, dinfo in manifest.get("devfreq", {}).get("devices", {}).items():
@@ -427,22 +504,32 @@ def plan_profile_writes(
                 )
         max_node = attrs.get("max_freq", {})
         if _has_writable_baseline(max_node):
+            avail_freqs = attrs.get("available_frequencies", {}).get("value")
             target_max = _choose_max_freq(
                 spec["devfreq_max_freq_ratio"],
-                attrs.get("available_frequencies", {}).get("value"),
+                avail_freqs,
             )
             if target_max:
-                writes.append(
-                    {
-                        "domain": "devfreq",
-                        "device": dev_name,
-                        "attribute": "max_freq",
-                        "path": max_node["path"],
-                        "value": target_max,
-                    }
+                writes.extend(
+                    _plan_freq_bound_writes(
+                        domain="devfreq",
+                        device=dev_name,
+                        min_attr="min_freq",
+                        max_attr="max_freq",
+                        min_node=attrs.get("min_freq", {}),
+                        max_node=max_node,
+                        target_max=target_max,
+                        available_raw=avail_freqs,
+                    )
                 )
 
     return writes
+
+
+_FREQ_BOUND_MIN_TO_MAX: Mapping[Tuple[str, str], str] = {
+    ("cpufreq", "scaling_min_freq"): "scaling_max_freq",
+    ("devfreq", "min_freq"): "max_freq",
+}
 
 
 def _filter_writes_with_snapshot_coverage(
@@ -451,6 +538,7 @@ def _filter_writes_with_snapshot_coverage(
 ) -> List[Dict[str, str]]:
     """Keep only planned writes covered by a matching baseline snapshot entry."""
     covered: List[Dict[str, str]] = []
+    uncovered_prereq_max: set[Tuple[str, str, str]] = set()
     for item in planned_writes:
         domain = item.get("domain")
         device = item.get("device")
@@ -463,17 +551,27 @@ def _filter_writes_with_snapshot_coverage(
             and isinstance(path, str)
         ):
             continue
+        if (domain, device, attribute) in uncovered_prereq_max:
+            continue
         domain_entries = snapshot.get(domain)
-        if not isinstance(domain_entries, Mapping):
-            continue
-        device_entries = domain_entries.get(device)
-        if not isinstance(device_entries, Mapping):
-            continue
-        entry = device_entries.get(attribute)
-        if not isinstance(entry, Mapping):
-            continue
-        if entry.get("path") == path and isinstance(entry.get("value"), str):
+        device_entries = (
+            domain_entries.get(device) if isinstance(domain_entries, Mapping) else None
+        )
+        entry = (
+            device_entries.get(attribute)
+            if isinstance(device_entries, Mapping)
+            else None
+        )
+        if (
+            isinstance(entry, Mapping)
+            and entry.get("path") == path
+            and isinstance(entry.get("value"), str)
+        ):
             covered.append(dict(item))
+        else:
+            paired_max = _FREQ_BOUND_MIN_TO_MAX.get((domain, attribute))
+            if paired_max is not None:
+                uncovered_prereq_max.add((domain, device, paired_max))
     return covered
 
 
@@ -870,8 +968,13 @@ class PowerProfileSession:
 
             applied: List[Dict[str, str]] = []
             write_errors: List[Dict[str, str]] = []
+            apply_interrupted = False
             for item in planned_writes:
-                ok, err = self.write_fn(item["path"], item["value"])
+                with self._restore_lock:
+                    if self._stop_event.is_set() or self._restored:
+                        apply_interrupted = True
+                        break
+                    ok, err = self.write_fn(item["path"], item["value"])
                 if ok:
                     applied.append(item)
                 else:
@@ -892,21 +995,22 @@ class PowerProfileSession:
                     "restore": restore_res,
                 }
 
-            try:
-                append_jsonl(
-                    self.log_path,
-                    {
-                        "event": "profile_applied",
-                        "profile": self.profile,
-                        "deadman_seconds": self.deadman_seconds,
-                        "applied_count": len(applied),
-                        "baseline_mW": baseline_telemetry["mW"],
-                        "baseline_max_temp_c": baseline_telemetry["max_temp_c"],
-                        "utc": utc_iso(),
-                    },
-                )
-            except OSError:
-                pass
+            if not (apply_interrupted or self._stop_event.is_set() or self._restored):
+                try:
+                    append_jsonl(
+                        self.log_path,
+                        {
+                            "event": "profile_applied",
+                            "profile": self.profile,
+                            "deadman_seconds": self.deadman_seconds,
+                            "applied_count": len(applied),
+                            "baseline_mW": baseline_telemetry["mW"],
+                            "baseline_max_temp_c": baseline_telemetry["max_temp_c"],
+                            "utc": utc_iso(),
+                        },
+                    )
+                except OSError:
+                    pass
 
             # Hold session until duration elapses, signal arrives, or deadman fires
             hold_seconds = (
