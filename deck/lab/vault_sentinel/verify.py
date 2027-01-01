@@ -447,7 +447,7 @@ def verify_ledger_and_files(
     for epoch_idx, epoch_path in enumerate(epoch_paths):
         epoch_row_idx = 0
         try:
-            fh = open_regular_readonly(epoch_path)
+            fh = open_regular_readonly(epoch_path, binary=True)
         except OSError as exc:
             err_code = "symlink_rejected" if exc.errno == errno.ELOOP else "invalid_ledger_file"
             errors.append(
@@ -473,13 +473,14 @@ def verify_ledger_and_files(
                 "synthetic_records": 0,
             }
         with fh:
-            for line_no, raw in enumerate(fh, start=1):
-                text = raw.strip()
-                if not text:
+            for line_no, raw_bytes in enumerate(fh, start=1):
+                stripped = raw_bytes.strip()
+                if not stripped:
                     continue
                 total_rows += 1
                 epoch_row_idx += 1
                 try:
+                    text = stripped.decode("utf-8")
                     row = json.loads(text)
                 except ValueError as exc:
                     errors.append(

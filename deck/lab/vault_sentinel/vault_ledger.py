@@ -755,7 +755,7 @@ def _load_existing_ledger_epochs(
     rows: List[Dict[str, Any]] = []
     for epoch_path in epoch_paths:
         try:
-            fh = open_regular_readonly(epoch_path)
+            fh = open_regular_readonly(epoch_path, binary=True)
         except OSError as exc:
             if exc.errno == errno.ELOOP:
                 raise LedgerCorruptionError(
@@ -772,11 +772,12 @@ def _load_existing_ledger_epochs(
             ) from exc
         epoch_rows: List[Tuple[int, Dict[str, Any]]] = []
         with fh:
-            for line_no, raw in enumerate(fh, start=1):
-                text = raw.strip()
-                if not text:
+            for line_no, raw_bytes in enumerate(fh, start=1):
+                stripped = raw_bytes.strip()
+                if not stripped:
                     continue
                 try:
+                    text = stripped.decode("utf-8")
                     obj = json.loads(text)
                 except ValueError as exc:
                     raise LedgerCorruptionError(
@@ -1077,7 +1078,7 @@ def _validate_staged_checkpoint(
 ) -> Optional[Dict[str, Any]]:
     """Return parsed checkpoint row if ``staging_path`` holds a single valid signed checkpoint."""
     try:
-        fh = open_regular_readonly(staging_path)
+        fh = open_regular_readonly(staging_path, binary=True)
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise LedgerCorruptionError(
@@ -1088,12 +1089,15 @@ def _validate_staged_checkpoint(
             ) from exc
         return None
 
-    with fh:
-        lines = [line.strip() for line in fh if line.strip()]
+    try:
+        with fh:
+            lines = [line.strip() for line in fh if line.strip()]
+    except OSError:
+        return None
     if len(lines) != 1:
         return None
     try:
-        row = json.loads(lines[0])
+        row = json.loads(lines[0].decode("utf-8"))
     except ValueError:
         return None
     if not isinstance(row, dict):
