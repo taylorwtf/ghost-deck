@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
 # -*- encoding: utf-8 -*-
-from struct import pack, unpack, unpack_from, calcsize
-from logging import debug, info, warning, error
-from crcmod import mkCrcFun
-from time import time
+from struct import pack, unpack
+from logging import debug, warning, error
 
+from ._hdlc_framer import (
+    ESCAPE_CHAR,
+    MIN_UNESCAPED_FRAME_LEN,
+    TRAILER_CHAR,
+    HdlcStreamFramer,
+    ccitt_crc16 as _ccitt_crc16,
+    hdlc_escape_and_frame,
+    hdlc_unescape,
+)
 from ..protocol.messages import *
 
 """
@@ -14,10 +21,10 @@ from ..protocol.messages import *
 
 
 class HdlcMixin:
-    ESCAPE_CHAR = b'\x7d'
-    TRAILER_CHAR = b'\x7e'
+    ESCAPE_CHAR = ESCAPE_CHAR
+    TRAILER_CHAR = TRAILER_CHAR
 
-    ccitt_crc16 = staticmethod(mkCrcFun(0x11021, initCrc=0, xorOut=0xFFFF))
+    ccitt_crc16 = staticmethod(_ccitt_crc16)
 
     """
         Utility function to add CRC + escape the message + add the trailer
@@ -36,26 +43,7 @@ class HdlcMixin:
             )
         )
 
-        # Add the CRC16
-
-        payload += pack('<H', self.ccitt_crc16(payload))
-
-        # Escape the message
-
-        payload = payload.replace(
-            self.ESCAPE_CHAR,
-            bytes([self.ESCAPE_CHAR[0], self.ESCAPE_CHAR[0] ^ 0x20]),
-        )
-        payload = payload.replace(
-            self.TRAILER_CHAR,
-            bytes([self.ESCAPE_CHAR[0], self.TRAILER_CHAR[0] ^ 0x20]),
-        )
-
-        # Add the trailer
-
-        payload += self.TRAILER_CHAR
-
-        return payload
+        return hdlc_escape_and_frame(payload, crc_fn=self.ccitt_crc16)
 
     """
         Utility function to decode the reverse way
@@ -68,46 +56,39 @@ class HdlcMixin:
 
     def hdlc_decapsulate(self, payload) -> bytes:
 
-        # Check the message length
-
-        if len(payload) < 3:
-            error('Too short Diag frame received')
-
+        if not payload or payload[-1:] != self.TRAILER_CHAR:
+            error('Invalid Diag frame: missing 0x7e trailer')
             raise self.InvalidFrameError
 
-        # Remove the trailer
+        # Remove the trailer and unescape in a single pass before length check.
 
-        assert payload[-1:] == self.TRAILER_CHAR
-        payload = payload[:-1]
+        unescaped = hdlc_unescape(payload[:-1])
+        if unescaped is None:
+            warning('Ignoring Diag frame with dangling escape byte')
+            raise self.InvalidFrameError
 
-        # Unescape the message
-
-        payload = payload.replace(
-            bytes([self.ESCAPE_CHAR[0], self.TRAILER_CHAR[0] ^ 0x20]),
-            self.TRAILER_CHAR,
-        )
-        payload = payload.replace(
-            bytes([self.ESCAPE_CHAR[0], self.ESCAPE_CHAR[0] ^ 0x20]),
-            self.ESCAPE_CHAR,
-        )
+        if len(unescaped) < MIN_UNESCAPED_FRAME_LEN:
+            error('Too short Diag frame received')
+            raise self.InvalidFrameError
 
         # Check the CRC16
 
-        if payload[-2:] != pack('<H', self.ccitt_crc16(payload[:-2])):
+        body = unescaped[:-2]
+        received_crc = unpack('<H', unescaped[-2:])[0]
+        expected_crc = self.ccitt_crc16(body)
+        if received_crc != expected_crc:
             warning(
-                'Ignoring (partial?) frame: Wrong CRC: %s (is: %02x, should be: %02x)'
+                'Ignoring (partial?) frame: Wrong CRC: %s (is: %04x, should be: %04x)'
                 % (
-                    repr(payload[:-2]),
-                    unpack('<H', payload[-2:])[0],
-                    self.ccitt_crc16(payload[:-2]),
+                    repr(body),
+                    received_crc,
+                    expected_crc,
                 )
             )
 
             raise self.InvalidFrameError
 
-        payload = payload[:-2]
-
-        return payload
+        return body
 
     class InvalidFrameError(Exception):
         pass
