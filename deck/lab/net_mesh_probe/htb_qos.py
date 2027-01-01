@@ -30,6 +30,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from . import (
     DEFAULT_WG_IFACE,
     DEFAULT_WG_PEER_CIDR,
+    EXPECTED_BULK_PORT,
     EXPECTED_DECK_PORT,
     EXPECTED_RNDIS_IFACE,
     EXPECTED_SSH_PORT,
@@ -37,6 +38,7 @@ from . import (
     STANDBY_BENCHMARK_ROUTE_MISMATCH,
     STANDBY_BENCHMARK_TARGET_UNREACHABLE,
     STANDBY_BINARY_MISSING,
+    STANDBY_BULK_PORT_CONFLICT,
     STANDBY_HTB_COUNTERS_ZERO,
     STANDBY_HTB_SETUP_FAILED,
     STANDBY_INTERFACE_PROTECTED,
@@ -174,6 +176,74 @@ def validate_benchmark_url_route(
             "target_iface": target_iface,
             "resolved_dev": resolved_dev,
             "raw": out.strip(),
+        },
+    )
+
+
+def _extract_url_port(url: str) -> Optional[int]:
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.port is not None:
+            return int(parsed.port)
+        scheme = (parsed.scheme or "").lower()
+        if scheme == "https":
+            return 443
+        if scheme == "http":
+            return 80
+        return None
+    except ValueError:
+        return None
+
+
+def validate_bulk_port_separation(
+    control_url: str,
+    bulk_url: Optional[str],
+) -> Tuple[bool, str, Dict[str, Any]]:
+    """Reject ``bulk_url`` values that share ``control_url``'s TCP port.
+
+    With port-based server egress classification (``sport <control_port> -> 1:10``),
+    any bulk download sharing ``control_port`` (e.g. ``:8400``) would be
+    misclassified into priority class ``1:10`` instead of default bulk class ``1:20``.
+    """
+    control_port = _extract_url_port(control_url)
+    if not bulk_url:
+        return (
+            True,
+            "OK",
+            {
+                "control_port": control_port,
+                "bulk_port": None,
+                "separated": True,
+            },
+        )
+    bulk_port = _extract_url_port(bulk_url)
+    if control_port is None or bulk_port is None:
+        return (
+            False,
+            f"{STANDBY_BULK_PORT_CONFLICT}:invalid_port",
+            {
+                "control_port": control_port,
+                "bulk_port": bulk_port,
+                "separated": False,
+            },
+        )
+    if bulk_port == control_port:
+        return (
+            False,
+            f"{STANDBY_BULK_PORT_CONFLICT}:bulk_port_{bulk_port}_matches_control_port_{control_port}",
+            {
+                "control_port": control_port,
+                "bulk_port": bulk_port,
+                "separated": False,
+            },
+        )
+    return (
+        True,
+        "OK",
+        {
+            "control_port": control_port,
+            "bulk_port": bulk_port,
+            "separated": True,
         },
     )
 
@@ -378,8 +448,8 @@ def build_htb_setup_commands(
             "flowid",
             "1:10",
         ],
-        # Prioritize low-delay TOS-marked server replies from :8400 so unmarked
-        # /ring/ bulk replies on the same port fall through to default class 1:20.
+        # Prioritize server replies from :8400 by TCP port so no server-side IP_TOS
+        # socket marking is required; bulk traffic on :8401 falls through to 1:20.
         [
             tc_path,
             "filter",
@@ -393,11 +463,6 @@ def build_htb_setup_commands(
             "prio",
             "1",
             "u32",
-            "match",
-            "ip",
-            "tos",
-            hex(CONTROL_IP_TOS),
-            "0xfc",
             "match",
             "ip",
             "sport",
@@ -897,6 +962,29 @@ def run_htb_stage2(
                 "peer_tc_class_stats": [],
                 "peer_class_counter_verification": None,
             }
+
+    port_ok, port_reason, port_info = validate_bulk_port_separation(control_url, bulk_url)
+    if not port_ok:
+        return {
+            "status": "STANDBY",
+            "reason": port_reason,
+            "detail": (
+                f"bulk_url ({bulk_url}) cannot share control_port ({port_info['control_port']}) "
+                f"when port-based HTB classification is active; serve bulk traffic on a separate "
+                f"port such as :{EXPECTED_BULK_PORT}"
+            ),
+            "interface": target_iface,
+            "qdisc_attached": False,
+            "pre_qdisc": None,
+            "route_validation": route_validation,
+            "port_validation": port_info,
+            "unshaped": None,
+            "shaped": None,
+            "tc_class_stats": [],
+            "class_counter_verification": None,
+            "peer_tc_class_stats": [],
+            "peer_class_counter_verification": None,
+        }
 
     tc_path = which_fn("tc")
     if not tc_path:

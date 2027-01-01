@@ -54,34 +54,41 @@ python3 /root/deck/lab/net_mesh_probe/probe.py --json
 
 ```sh
 # Self-contained local loopback WireGuard handshake + HTB benchmark on wg-lab0 (60s deadman).
-# Automatically spawns an ephemeral TOS-marked peer HTTP server on 10.99.77.2:8400 inside
-# wg-lab-peer-<pid>, defaulting --control-url to http://10.99.77.2:8400/api/meta and
-# --bulk-url to http://10.99.77.2:8400/ring/bench.bin:
+# Automatically spawns an ephemeral dual-port peer HTTP server inside wg-lab-peer-<pid>
+# binding 10.99.77.2:8400 (/api/meta) and 10.99.77.2:8401 (/bulk), defaulting
+# --control-url to http://10.99.77.2:8400/api/meta and
+# --bulk-url to http://10.99.77.2:8401/bulk:
 DECK_LAB_NET_MESH_PROBE=1 python3 -m deck.lab.net_mesh_probe \
   --stage2-active --duration 60 --json
 ```
 
-#### Single-Port `:8400` `IP_TOS` Contract & Egress Shaping Directions
+#### Dual-Port `:8400` / `:8401` HTB Classification & Egress Shaping Directions
 
-Both control requests (`/api/meta`) and bulk downloads (`/ring/bench.bin`) share
-TCP port `8400`. The HTB `u32` filters require `match ip tos 0x10 0xfc` on both
-`dport 8400` and `sport 8400` to classify packets into priority class `1:10`;
-unmarked packets (`IP_TOS = 0x00`) fall through to default bulk class `1:20`:
+Stage 2B separates control-plane requests (`:8400`) from bulk downloads (`:8401`)
+by TCP port so bulk traffic enters default HTB class `1:20` without relying on
+server-side `IP_TOS` socket marking:
 
 - **Client egress (`dport 8400`, e.g. `wg-lab0` in Stage 2B)**: Control probes
   set `IP_TOS = 0x10` (`CONTROL_IP_TOS` / `IPTOS_LOWDELAY`) on the socket before
-  `connect()` so even TCP SYN packets enter class `1:10`, while bulk downloads
-  leave `IP_TOS = 0x00` and enter class `1:20`.
+  `connect()` so even TCP SYN packets match `match ip tos 0x10 0xfc` +
+  `dport 8400` and enter priority class `1:10`. Bulk downloads target port
+  `8401` and fall through to default class `1:20`.
 - **Server egress (`sport 8400`, e.g. `wg-lab1` inside `wg-lab-peer-<pid>`, or
-  the tablet's egress interface in production)**: The ephemeral loopback peer
-  server (`peer_server.py`) sets `IP_TOS = 0x10` for `/api/meta` replies and
-  `IP_TOS = 0x00` for `/ring/bench.bin` replies before sending headers/body.
-- **Graduation requirement for `deck/deck_server.py`**: When graduating HTB QoS
-  to production, `deck/deck_server.py` must adopt this same per-route `IP_TOS`
-  contract on port `8400` (`0x10` for control API routes such as `/api/meta` and
-  `/api/stage2`; `0x00` for bulk `/ring/`, `/api/export/`, and `/api/exportfile`
-  routes) so server-side `sport 8400` shaping isolates control replies from bulk
-  downloads.
+  a remote peer)**: The ephemeral dual-port loopback peer server (`peer_server.py`)
+  serves `/api/meta` on `:8400` and `/bulk` on `:8401` without needing `IP_TOS`
+  on server sockets. The `sport 8400` `u32` filter classifies `:8400` control
+  replies into `1:10`, while `:8401` bulk replies fall through to default class
+  `1:20`. `run_htb_stage2` rejects any `--bulk-url` that shares `control_port`
+  (`8400`) with `STANDBY_BULK_PORT_CONFLICT` so bulk traffic cannot be
+  misclassified into `1:10`.
+- **Graduation note for production `deck/deck_server.py`**: Production
+  `deck/deck_server.py` currently serves both control routes (`/api/meta`) and
+  bulk routes (`/ring/`, `/api/export/`, `/api/exportfile`) on port `8400`
+  (`deck/deck_server.py:L3430-L3525`) without `IP_TOS` socket marking. Do not
+  modify `deck/deck_server.py` before Graduation Criteria pass; graduating HTB
+  QoS to production will later require either moving bulk routes onto port
+  `8401` or switching server-side classification to per-route `IP_TOS`
+  filtering.
 
 ## Unverified Hardware Assumptions
 

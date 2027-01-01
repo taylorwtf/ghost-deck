@@ -60,6 +60,7 @@ if __package__ in (None, ""):  # pragma: no cover - direct chroot script executi
         DEFAULT_WG_PEER_IFACE,
         DEFAULT_WG_PEER_PORT,
         ENV_OPT_IN,
+        EXPECTED_BULK_PORT,
         EXPECTED_DECK_HOST,
         EXPECTED_DECK_PORT,
         EXPECTED_DIAG_PATH,
@@ -121,6 +122,7 @@ else:
         DEFAULT_WG_PEER_IFACE,
         DEFAULT_WG_PEER_PORT,
         ENV_OPT_IN,
+        EXPECTED_BULK_PORT,
         EXPECTED_DECK_HOST,
         EXPECTED_DECK_PORT,
         EXPECTED_DIAG_PATH,
@@ -213,6 +215,7 @@ class ProbeConfig:
     rndis_cidr: str = EXPECTED_RNDIS_CIDR
     deck_host: str = EXPECTED_DECK_HOST
     deck_port: int = EXPECTED_DECK_PORT
+    bulk_port: int = EXPECTED_BULK_PORT
     lockfile: Optional[str] = None
     report_path: Optional[str] = None
     jsonl_path: Optional[str] = None
@@ -262,8 +265,9 @@ def resolve_bulk_url(config: ProbeConfig) -> Optional[str]:
     """Resolve effective Stage 2B bulk download URL for the target interface.
 
     When ``config.bulk_url`` is omitted in local loopback mode targeting
-    ``config.wg_iface``, default to ``http://<wg-peer-ip>:<deck_port>/ring/bench.bin``
-    served by the ephemeral loopback peer HTTP server inside ``wg-lab-peer-<pid>``.
+    ``config.wg_iface``, default to ``http://<wg-peer-ip>:<bulk_port>/bulk``
+    (default port ``8401``) served by the ephemeral dual-port loopback peer
+    HTTP server inside ``wg-lab-peer-<pid>``.
     """
     if config.bulk_url is not None:
         return config.bulk_url or None
@@ -274,7 +278,7 @@ def resolve_bulk_url(config: ProbeConfig) -> Optional[str]:
     htb_target = config.htb_iface or config.wg_iface
     if loopback_mode and htb_target == config.wg_iface:
         peer_ip = config.wg_peer_cidr.split("/", 1)[0].strip()
-        return f"http://{peer_ip}:{config.deck_port}{DEFAULT_BULK_PATH}"
+        return f"http://{peer_ip}:{config.bulk_port}{DEFAULT_BULK_PATH}"
     return None
 
 
@@ -529,23 +533,26 @@ def run_probe(
 
             wg_verified = isinstance(wg_result, dict) and wg_result.get("status") == "VERIFIED"
 
-            # In local loopback mode, start the ephemeral TOS-marked peer HTTP server
-            # inside wg-lab-peer-<pid> so Stage 2B has a real :8400 control + bulk target.
+            # In local loopback mode, start the ephemeral dual-port peer HTTP server
+            # inside wg-lab-peer-<pid> so Stage 2B has real :8400 control and :8401 bulk targets.
             if (
                 loopback_mode
                 and wg_verified
                 and wg_result.get("peer_netns")
             ):
                 peer_ip = config.wg_peer_cidr.split("/", 1)[0].strip()
-                peer_server_result = peer_server_starter(
-                    ip_path=ip_path or "ip",
-                    peer_netns=str(wg_result["peer_netns"]),
-                    bind_host=peer_ip,
-                    port=config.deck_port,
-                    runtime_dir=paths["runtime_dir"],
-                    registered_pids=teardown_plan.ephemeral_pids,
-                    registered_files=teardown_plan.ephemeral_files,
-                )
+                peer_server_kwargs: Dict[str, Any] = {
+                    "ip_path": ip_path or "ip",
+                    "peer_netns": str(wg_result["peer_netns"]),
+                    "bind_host": peer_ip,
+                    "port": config.deck_port,
+                    "runtime_dir": paths["runtime_dir"],
+                    "registered_pids": teardown_plan.ephemeral_pids,
+                    "registered_files": teardown_plan.ephemeral_files,
+                }
+                if _runner_accepts_kwarg(peer_server_starter, "bulk_port"):
+                    peer_server_kwargs["bulk_port"] = config.bulk_port
+                peer_server_result = peer_server_starter(**peer_server_kwargs)
                 teardown_mgr.sync_plan()
 
             # Stage 2B: HTB QoS verification (only when Stage 2A WireGuard succeeded).
@@ -765,8 +772,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Optional bulk download URL routed over the target interface. "
-            "Defaults to http://<wg-peer-ip>:8400/ring/bench.bin in local loopback "
-            "mode (served unmarked with IP_TOS=0x00 so bulk traffic stays in class 1:20)."
+            "Defaults to http://<wg-peer-ip>:8401/bulk in local loopback mode "
+            "(must use a different TCP port than --control-url so bulk traffic "
+            "falls into default HTB class 1:20)."
         ),
     )
     parser.add_argument(

@@ -1204,22 +1204,28 @@ class TestWireGuardAndHtbLogic(unittest.TestCase):
         self.assertEqual(parsed[1]["dropped"], 3)
         self.assertEqual(parsed[1]["overlimits"], 12)
 
-    def test_htb_u32_dport_and_sport_filters_require_ip_tos(self) -> None:
+    def test_htb_u32_dport_requires_ip_tos_and_sport_is_port_based(self) -> None:
         cmds = htb_qos.build_htb_setup_commands("wg-lab0", tc_path="/sbin/tc", control_port=8400)
         dport_filters = [c for c in cmds if "dport" in c and "8400" in c]
         sport_filters = [c for c in cmds if "sport" in c and "8400" in c]
         self.assertEqual(len(dport_filters), 1)
         self.assertEqual(len(sport_filters), 1)
 
-        expected_tos_clause = ["match", "ip", "tos", hex(htb_qos.CONTROL_IP_TOS), "0xfc"]
-        for label, filt in (("dport", dport_filters[0]), ("sport", sport_filters[0])):
-            joined = " ".join(filt)
-            self.assertIn(
-                " ".join(expected_tos_clause),
-                joined,
-                f"Expected {label} 8400 filter to require match ip tos 0x10 0xfc: {filt}",
-            )
-            self.assertEqual(filt[-2:], ["flowid", "1:10"])
+        expected_tos_clause = f"match ip tos {hex(htb_qos.CONTROL_IP_TOS)} 0xfc"
+        dport_joined = " ".join(dport_filters[0])
+        self.assertIn(
+            expected_tos_clause,
+            dport_joined,
+            f"Expected dport 8400 filter to require match ip tos 0x10 0xfc: {dport_filters[0]}",
+        )
+        self.assertEqual(dport_filters[0][-2:], ["flowid", "1:10"])
+
+        # Server egress sport 8400 is port-based so no server-side IP_TOS marking is needed;
+        # bulk traffic on :8401 falls through to default class 1:20.
+        sport_joined = " ".join(sport_filters[0])
+        self.assertNotIn("tos", sport_joined)
+        self.assertIn("match ip sport 8400 0xffff", sport_joined)
+        self.assertEqual(sport_filters[0][-2:], ["flowid", "1:10"])
 
     def test_measure_single_http_get_sets_ip_tos_before_connect(self) -> None:
         srv = peer_server.create_peer_http_server("127.0.0.1", 0, bulk_bytes=16384)
@@ -1268,16 +1274,41 @@ class TestWireGuardAndHtbLogic(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
-    def test_peer_http_server_per_route_tos_and_concurrent_benchmark(self) -> None:
-        srv = peer_server.create_peer_http_server("127.0.0.1", 0, bulk_bytes=65536)
-        port = srv.server_address[1]
-        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    def test_dual_port_peer_http_server_routes_and_concurrent_benchmark(self) -> None:
+        with self.assertRaises(ValueError):
+            peer_server.create_dual_port_peer_http_server("127.0.0.1", 8400, 8400)
+
+        dual = peer_server.create_dual_port_peer_http_server(
+            "127.0.0.1",
+            control_port=0,
+            bulk_port=0,
+            bulk_bytes=65536,
+        )
+        self.assertGreater(dual.control_port, 0)
+        self.assertGreater(dual.bulk_port, 0)
+        self.assertNotEqual(dual.control_port, dual.bulk_port)
+        thread = threading.Thread(target=dual.serve_forever, daemon=True)
         thread.start()
 
         try:
+            # Wrong route on each port returns 404 (control port serves /api/meta only; bulk serves /bulk).
+            _, wrong_bulk_status, _, err1 = htb_qos._measure_single_http_get(
+                f"http://127.0.0.1:{dual.control_port}/bulk",
+                timeout=2.0,
+            )
+            self.assertIsNone(err1)
+            self.assertEqual(wrong_bulk_status, 404)
+
+            _, wrong_ctrl_status, _, err2 = htb_qos._measure_single_http_get(
+                f"http://127.0.0.1:{dual.bulk_port}/api/meta",
+                timeout=2.0,
+            )
+            self.assertIsNone(err2)
+            self.assertEqual(wrong_ctrl_status, 404)
+
             phase = htb_qos.measure_control_and_bulk_phase(
-                control_url=f"http://127.0.0.1:{port}/api/meta",
-                bulk_url=f"http://127.0.0.1:{port}/ring/bench.bin",
+                control_url=f"http://127.0.0.1:{dual.control_port}/api/meta",
+                bulk_url=f"http://127.0.0.1:{dual.bulk_port}/bulk",
                 samples=6,
             )
             self.assertEqual(phase["status"], "OK")
@@ -1286,11 +1317,67 @@ class TestWireGuardAndHtbLogic(unittest.TestCase):
             self.assertLess(phase["rtt_ms"]["p95"], 100.0)
             self.assertGreater(phase["bulk"]["bytes_transferred"], 0)
             self.assertIsNotNone(phase["bulk"]["throughput_bps"])
-            self.assertEqual(srv.last_route_tos.get("/api/meta"), htb_qos.CONTROL_IP_TOS)
-            self.assertEqual(srv.last_route_tos.get("/ring/bench.bin"), peer_server.BULK_IP_TOS)
         finally:
-            srv.shutdown()
-            srv.server_close()
+            dual.shutdown()
+            thread.join(timeout=2.0)
+            dual.server_close()
+
+    def test_htb_stage2_rejects_bulk_url_sharing_control_port(self) -> None:
+        cases = [
+            (
+                "explicit_8400",
+                "http://10.99.77.2:8400/api/meta",
+                "http://10.99.77.2:8400/ring/bench.bin",
+                8400,
+            ),
+            (
+                "implicit_80",
+                "http://10.99.77.2/api/meta",
+                "http://10.99.77.2/bulk",
+                80,
+            ),
+            (
+                "custom_9000",
+                "http://10.99.77.2:9000/api/meta",
+                "http://10.99.77.2:9000/bulk",
+                9000,
+            ),
+        ]
+        for label, ctrl_url, blk_url, expected_port in cases:
+            with self.subTest(case=label):
+                tc_called = False
+                phase_called = False
+
+                def fake_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+                    nonlocal tc_called
+                    if cmd[0].endswith("tc"):
+                        tc_called = True
+                    if cmd[1:3] == ["route", "get"]:
+                        return 0, "10.99.77.2 dev wg-lab0 src 10.99.77.1\n", ""
+                    return 0, "", ""
+
+                def fake_phase(**_kw: Any) -> Dict[str, Any]:
+                    nonlocal phase_called
+                    phase_called = True
+                    return {"status": "OK"}
+
+                res = htb_qos.run_htb_stage2(
+                    target_iface="wg-lab0",
+                    control_url=ctrl_url,
+                    bulk_url=blk_url,
+                    which_fn=lambda name: f"/sbin/{name}" if name in ("ip", "tc") else None,
+                    run_cmd=fake_run,
+                    phase_runner=fake_phase,
+                )
+                self.assertFalse(tc_called)
+                self.assertFalse(phase_called)
+                self.assertEqual(res["status"], "STANDBY")
+                self.assertEqual(
+                    res["reason"],
+                    f"{net_mesh_probe.STANDBY_BULK_PORT_CONFLICT}:bulk_port_{expected_port}_matches_control_port_{expected_port}",
+                )
+                self.assertFalse(res["qdisc_attached"])
+                self.assertFalse(res["port_validation"]["separated"])
 
     def test_measure_single_http_get_handles_http_exceptions_and_invalid_urls(self) -> None:
         cases = [
@@ -1627,6 +1714,11 @@ class TestWireGuardAndHtbLogic(unittest.TestCase):
             ctrl_srv.server_close()
 
     def test_htb_stage2_throttled_bulk_propagates_nonzero_min_bulk_bytes(self) -> None:
+        ctrl_srv = peer_server.create_peer_http_server("127.0.0.1", 0, bulk_bytes=16384, role="control")
+        ctrl_port = ctrl_srv.server_address[1]
+        ctrl_thread = threading.Thread(target=ctrl_srv.serve_forever, daemon=True)
+        ctrl_thread.start()
+
         srv, stop_streams, _thread = self._start_throttled_bulk_server(
             bulk_total_bytes=4 * 1024 * 1024,
             bulk_rate_bps=6_000_000.0,
@@ -1688,7 +1780,7 @@ class TestWireGuardAndHtbLogic(unittest.TestCase):
                     target_iface="wg-lab0",
                     peer_iface="wg-lab1",
                     peer_netns="wg-lab-peer-77",
-                    control_url=f"http://127.0.0.1:{port}/api/meta",
+                    control_url=f"http://127.0.0.1:{ctrl_port}/api/meta",
                     bulk_url=f"http://127.0.0.1:{port}/ring/bench.bin",
                     samples=6,
                     which_fn=lambda name: f"/sbin/{name}" if name in ("ip", "tc") else None,
@@ -1714,7 +1806,7 @@ class TestWireGuardAndHtbLogic(unittest.TestCase):
                     target_iface="wg-lab0",
                     peer_iface="wg-lab1",
                     peer_netns="wg-lab-peer-77",
-                    control_url=f"http://127.0.0.1:{port}/api/meta",
+                    control_url=f"http://127.0.0.1:{ctrl_port}/api/meta",
                     bulk_url=f"http://127.0.0.1:{port}/ring/bench.bin",
                     samples=6,
                     which_fn=lambda name: f"/sbin/{name}" if name in ("ip", "tc") else None,
@@ -1732,21 +1824,23 @@ class TestWireGuardAndHtbLogic(unittest.TestCase):
             stop_streams.set()
             srv.shutdown()
             srv.server_close()
+            ctrl_srv.shutdown()
+            ctrl_srv.server_close()
 
     def test_resolve_bulk_url_defaults_in_loopback_mode(self) -> None:
         cfg_loopback = probe.ProbeConfig(stage2_active=True)
         self.assertEqual(
             probe.resolve_bulk_url(cfg_loopback),
-            "http://10.99.77.2:8400/ring/bench.bin",
+            "http://10.99.77.2:8401/bulk",
         )
 
         cfg_explicit = probe.ProbeConfig(
             stage2_active=True,
-            bulk_url="http://10.99.77.2:8400/ring/custom.bin",
+            bulk_url="http://10.99.77.2:8401/custom.bin",
         )
         self.assertEqual(
             probe.resolve_bulk_url(cfg_explicit),
-            "http://10.99.77.2:8400/ring/custom.bin",
+            "http://10.99.77.2:8401/custom.bin",
         )
 
         cfg_disabled = probe.ProbeConfig(stage2_active=True, bulk_url="")
@@ -1841,13 +1935,14 @@ class TestWireGuardAndHtbLogic(unittest.TestCase):
         self.assertEqual(report["status"], "VERIFIED")
         self.assertEqual(seen_peer_server_args.get("bind_host"), "10.99.77.2")
         self.assertEqual(seen_peer_server_args.get("port"), 8400)
+        self.assertEqual(seen_peer_server_args.get("bulk_port"), 8401)
         self.assertEqual(
             seen_htb_args.get("control_url"),
             "http://10.99.77.2:8400/api/meta",
         )
         self.assertEqual(
             seen_htb_args.get("bulk_url"),
-            "http://10.99.77.2:8400/ring/bench.bin",
+            "http://10.99.77.2:8401/bulk",
         )
         self.assertTrue(report["stage2"]["peer_server"]["ok"])
 
@@ -2106,7 +2201,7 @@ class TestWireGuardAndHtbLogic(unittest.TestCase):
             "peer_iface": "wg-lab1",
             "peer_netns": "wg-lab-peer-99",
             "control_url": "http://10.99.77.2:8400/api/meta",
-            "bulk_url": "http://10.99.77.2:8400/ring/bench.bin",
+            "bulk_url": "http://10.99.77.2:8401/bulk",
             "which_fn": lambda name: f"/sbin/{name}" if name in ("ip", "tc") else None,
             "phase_runner": lambda **_kw: bulk_phase,
         }
@@ -2220,7 +2315,7 @@ class TestWireGuardAndHtbLogic(unittest.TestCase):
                 peer_iface="wg-lab1",
                 peer_netns="wg-lab-peer-99",
                 control_url="http://10.99.77.2:8400/api/meta",
-                bulk_url="http://10.99.77.2:8400/ring/bench.bin",
+                bulk_url="http://10.99.77.2:8401/bulk",
                 which_fn=lambda name: f"/sbin/{name}" if name in ("ip", "tc") else None,
                 run_cmd=_run,
                 phase_runner=lambda **_kw: {"status": "OK", "reason": "OK"},
@@ -2792,7 +2887,7 @@ class TestTeardownAndDeadmanWatchdog(unittest.TestCase):
     def test_teardown_terminates_peer_server_before_netns_del_normal_and_watchdog(self) -> None:
         script_path = str(REPO_ROOT / "deck" / "lab" / "net_mesh_probe" / "peer_server.py")
 
-        def _spawn_real_peer_server(tag: str) -> Tuple[subprocess.Popen[str], str, int]:
+        def _spawn_real_peer_server(tag: str) -> Tuple[subprocess.Popen[str], str, int, int, int]:
             ready_file = os.path.join(self.tmpdir, f"ready_{tag}.json")
             proc = subprocess.Popen(
                 [
@@ -2801,6 +2896,8 @@ class TestTeardownAndDeadmanWatchdog(unittest.TestCase):
                     "--bind",
                     "127.0.0.1",
                     "--port",
+                    "0",
+                    "--bulk-port",
                     "0",
                     "--bulk-bytes",
                     "8192",
@@ -2819,12 +2916,29 @@ class TestTeardownAndDeadmanWatchdog(unittest.TestCase):
             self.assertTrue(os.path.exists(ready_file), f"peer_server ({tag}) failed to start")
             with open(ready_file, "r", encoding="utf-8") as fh:
                 info = json.load(fh)
-            return proc, ready_file, int(info["pid"])
+            ctrl_port = int(info["control_port"])
+            blk_port = int(info["bulk_port"])
+            self.assertGreater(ctrl_port, 0)
+            self.assertGreater(blk_port, 0)
+            self.assertNotEqual(ctrl_port, blk_port)
+            return proc, ready_file, int(info["pid"]), ctrl_port, blk_port
 
-        # 1. Normal TeardownManager.teardown() terminates peer server BEFORE ip netns del.
-        proc1, ready1, pid1 = _spawn_real_peer_server("normal")
+        # 1. Normal TeardownManager.teardown() terminates dual-port peer server BEFORE ip netns del.
+        proc1, ready1, pid1, ctrl_port1, bulk_port1 = _spawn_real_peer_server("normal")
         pid1_alive_at_netns_del: List[bool] = []
         try:
+            _, s_ctrl, _, e_ctrl = htb_qos._measure_single_http_get(
+                f"http://127.0.0.1:{ctrl_port1}/api/meta", timeout=2.0
+            )
+            _, s_bulk, n_bulk, e_bulk = htb_qos._measure_single_http_get(
+                f"http://127.0.0.1:{bulk_port1}/bulk", timeout=2.0
+            )
+            self.assertIsNone(e_ctrl)
+            self.assertEqual(s_ctrl, 200)
+            self.assertIsNone(e_bulk)
+            self.assertEqual(s_bulk, 200)
+            self.assertEqual(n_bulk, 8192)
+
             plan1 = teardown.TeardownPlan(
                 wg_interfaces=["wg-lab0", "wg-lab1"],
                 wg_netns=["wg-lab-peer-normal"],
@@ -2863,8 +2977,8 @@ class TestTeardownAndDeadmanWatchdog(unittest.TestCase):
                 proc1.kill()
                 proc1.wait(timeout=2.0)
 
-        # 2. Simulated DeadmanWatchdog timeout terminates peer server BEFORE ip netns del.
-        proc2, ready2, pid2 = _spawn_real_peer_server("watchdog")
+        # 2. Simulated DeadmanWatchdog timeout terminates dual-port peer server BEFORE ip netns del.
+        proc2, ready2, pid2, _ctrl_port2, _bulk_port2 = _spawn_real_peer_server("watchdog")
         try:
             shim_log = os.path.join(self.tmpdir, "wd_peer_shim.log")
             shim_bin = os.path.join(self.tmpdir, "wd_peer_shim.sh")
