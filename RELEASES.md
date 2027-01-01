@@ -1,3 +1,9 @@
+## 2026.12.31.4 (2026-12-31 19:54 MST)
+- #1409 Interpolate boot morph occlusion and unify local-maxima peak caps 
+- #1408 Wire Time Machine replay and hover highlights into Relationship Graph 
+- #1405 Enforce per-field 3GPP validation in LTE parity gate 
+- #1403 Use 0.88 alpha for replay watch label pill to avoid 0.9 scanline match 
+
 ## 2026.12.31.3 (2026-12-31 06:49 MST)
 - #1399 Enforce strict caps, safe rotation, and structured try_append errors in RotatingJsonlWrite
 - #1398 Propagate transient SQLite errors from hist_bundle to /api/hist 

@@ -278,6 +278,73 @@ class TestWatchNotesUniqueness(unittest.TestCase):
         field_data = deck_server.field_bundle()
         self.assertEqual(field_data["watch"].count("w:aa"), 1)
 
+    def test_contact_api_matches_legacy_wifi_keys_and_prefers_canonical(self):
+        conn = rf_collector.db_init()
+        try:
+            conn.execute("INSERT INTO notes VALUES(?, ?)", ("w:AA:BB:CC:DD:EE:FF", "legacy uppercase note"))
+            conn.execute("INSERT INTO watch VALUES(?, ?)", ("w:AA:BB:CC:DD:EE:FF", 100.0))
+            conn.execute("INSERT INTO notes VALUES(?, ?)", (" w: 11:22:33:44:55:66 ", "legacy padded note"))
+            conn.execute("INSERT INTO watch VALUES(?, ?)", (" w: 11:22:33:44:55:66 ", 200.0))
+            conn.execute("INSERT INTO notes VALUES(?, ?)", ("w:de:ad:be:ef:00:01", "canonical note"))
+            conn.execute("INSERT INTO notes VALUES(?, ?)", ("w:DE:AD:BE:EF:00:01", "newer legacy note"))
+            conn.commit()
+        finally:
+            conn.close()
+
+        self._start_server()
+
+        # Legacy uppercase w: row is returned for both lowercase and uppercase queries.
+        lower_contact = self._get_json(f"/api/contact?key={urllib.parse.quote('w:aa:bb:cc:dd:ee:ff')}")
+        self.assertEqual(lower_contact["key"], "w:aa:bb:cc:dd:ee:ff")
+        self.assertEqual(lower_contact["note"], "legacy uppercase note")
+        self.assertTrue(lower_contact["watch"])
+
+        upper_contact = self._get_json(f"/api/contact?key={urllib.parse.quote('w:AA:BB:CC:DD:EE:FF')}")
+        self.assertEqual(upper_contact["key"], "w:aa:bb:cc:dd:ee:ff")
+        self.assertEqual(upper_contact["note"], "legacy uppercase note")
+        self.assertTrue(upper_contact["watch"])
+
+        # Whitespace-padded legacy w: row is also matched.
+        padded_contact = self._get_json(f"/api/contact?key={urllib.parse.quote('w:11:22:33:44:55:66')}")
+        self.assertEqual(padded_contact["note"], "legacy padded note")
+        self.assertTrue(padded_contact["watch"])
+
+        # Exact canonical row overrides a legacy row even when the legacy row has a higher rowid.
+        canon_contact = self._get_json(f"/api/contact?key={urllib.parse.quote('w:de:ad:be:ef:00:01')}")
+        self.assertEqual(canon_contact["note"], "canonical note")
+        self.assertFalse(canon_contact["watch"])
+
+        # contact_api remains read-only and does not mutate the legacy rows.
+        with sqlite3.connect(self.db_path) as check:
+            watch_keys = [r[0] for r in check.execute("SELECT key FROM watch ORDER BY rowid").fetchall()]
+            self.assertEqual(watch_keys, ["w:AA:BB:CC:DD:EE:FF", " w: 11:22:33:44:55:66 "])
+
+    def test_watch_add_cleans_up_legacy_wifi_variants_to_single_canonical_row(self):
+        conn = rf_collector.db_init()
+        try:
+            conn.execute("INSERT INTO watch VALUES(?, ?)", ("w:AA:BB:CC:DD:EE:FF", 100.0))
+            conn.execute("INSERT INTO watch VALUES(?, ?)", (" w: Aa:Bb:Cc:Dd:Ee:Ff ", 150.0))
+            conn.execute("INSERT INTO watch VALUES(?, ?)", ("w:99:88:77:66:55:44", 200.0))
+            conn.commit()
+        finally:
+            conn.close()
+
+        self._start_server()
+
+        self.assertEqual(
+            deck_server.do_action({"action": "watch_add", "key": "w:AA:BB:CC:DD:EE:FF"}, auth_token=self.token),
+            {"ok": True},
+        )
+
+        with sqlite3.connect(self.db_path) as check:
+            watch_rows = [r[0] for r in check.execute("SELECT key FROM watch ORDER BY key").fetchall()]
+            self.assertEqual(watch_rows, ["w:99:88:77:66:55:44", "w:aa:bb:cc:dd:ee:ff"])
+
+        contact = self._get_json(f"/api/contact?key={urllib.parse.quote('w:aa:bb:cc:dd:ee:ff')}")
+        self.assertTrue(contact["watch"])
+        meta = self._get_json("/api/meta")
+        self.assertEqual(sorted(meta["watch"]), ["w:99:88:77:66:55:44", "w:aa:bb:cc:dd:ee:ff"])
+
 
 if __name__ == "__main__":
     unittest.main()
