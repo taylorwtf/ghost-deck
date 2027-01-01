@@ -4485,8 +4485,9 @@ function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDG
    var pinnedLock=(typeof HUD_PINNED_LOCK!=="undefined"&&HUD_PINNED_LOCK)?HUD_PINNED_LOCK:null;
    var watched=!!WATCH[c0.skey],hovered=(HUD_HOVER===c0.skey),pinned=!!(pinnedLock&&pinnedLock===c0.skey),focused=(hovered||pinned),hot=(watched||focused);
    _fbPeaks.push({c:c0,x:px,y:py,bn:bn,bw:16,watched:watched,hovered:hovered,pinned:pinned,focused:focused,hot:hot,sig:c0.sig});}
-  _fbPeaks.sort(function(a,b){return b.sig-a.sig;});
-  HUD_PEAKS=_fbPeaks;
+  peaks=_fbPeaks;
+  peaks.sort(function(a,b){return b.sig-a.sig;});
+  HUD_PEAKS=peaks;
  }
  var peaks=HUD_PEAKS;
  var pkDt=isSleep?Math.min(5.0,rawDt):dt;
