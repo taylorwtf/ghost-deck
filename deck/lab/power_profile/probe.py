@@ -60,6 +60,10 @@ from deck.lab.power_profile.io_utils import (
     utc_iso,
     validate_finite_seconds,
 )
+from deck.lab.power_profile.safety import (
+    SafetyMonitor,
+    SafetyThresholds,
+)
 
 _CPU_INDEX_RE = re.compile(r"cpu(\d+)$")
 
@@ -130,12 +134,28 @@ def read_battery_telemetry(sys_root: str = "/sys") -> Dict[str, Any]:
     bat_dir = os.path.join(sys_root, "class", "power_supply", "battery")
     data: Dict[str, Any] = {
         k: safe_read_text(os.path.join(bat_dir, k))
-        for k in ("capacity", "voltage_now", "current_now", "temp", "status", "charge_full")
+        for k in BATTERY_TELEMETRY_ATTRS
     }
     try:
         data["mW"] = int(int(data["current_now"]) * int(data["voltage_now"]) / 1e9)
     except (TypeError, ValueError):
         data["mW"] = None
+    try:
+        data["voltage_mv"] = (
+            round(int(data["voltage_now"]) / 1000.0, 2)
+            if data["voltage_now"] is not None
+            else None
+        )
+    except ValueError:
+        data["voltage_mv"] = None
+    try:
+        data["battery_temp_c"] = (
+            round(int(data["temp"]) / 10.0, 1)
+            if data["temp"] is not None
+            else None
+        )
+    except ValueError:
+        data["battery_temp_c"] = None
     try:
         parsed_capacity = int(data["capacity"]) if data["capacity"] is not None else None
     except ValueError:
@@ -145,6 +165,24 @@ def read_battery_telemetry(sys_root: str = "/sys") -> Dict[str, Any]:
         if parsed_capacity is not None and 0 <= parsed_capacity <= 100
         else None
     )
+    return data
+
+
+def read_usb_telemetry(sys_root: str = "/sys") -> Dict[str, Any]:
+    """Read real USB power-supply telemetry attributes without fabricating missing values."""
+    usb_dir = os.path.join(sys_root, "class", "power_supply", "usb")
+    data: Dict[str, Any] = {
+        k: safe_read_text(os.path.join(usb_dir, k))
+        for k in USB_TELEMETRY_ATTRS
+    }
+    try:
+        data["voltage_mv"] = (
+            round(int(data["voltage_now"]) / 1000.0, 2)
+            if data["voltage_now"] is not None
+            else None
+        )
+    except ValueError:
+        data["voltage_mv"] = None
     return data
 
 
@@ -315,6 +353,7 @@ def sample_telemetry(sys_root: str = "/sys") -> Dict[str, Any]:
     """
     ts = time.time()
     bat = read_battery_telemetry(sys_root=sys_root)
+    usb = read_usb_telemetry(sys_root=sys_root)
     thermals = read_thermal_zones(sys_root=sys_root)
     zram = read_zram_stats(sys_root=sys_root)
     max_temp_c = max((z["c"] for z in thermals), default=None)
@@ -343,6 +382,7 @@ def sample_telemetry(sys_root: str = "/sys") -> Dict[str, Any]:
         "ts": round(ts, 3),
         "utc": utc_iso(ts),
         "battery": bat,
+        "usb": usb,
         "mW": bat["mW"],
         "thermal_zones": thermals,
         "max_temp_c": max_temp_c,
@@ -468,6 +508,7 @@ def run_benchmark(
     sleep_fn: Callable[[float], None] = time.sleep,
     monotonic_fn: Callable[[], float] = time.monotonic,
     max_samples: Optional[int] = None,
+    safety_thresholds: Optional[SafetyThresholds] = None,
 ) -> Dict[str, Any]:
     """Run Stage 1 real-signal baseline benchmark, logging mW and thermals to JSONL."""
     validated_duration = validate_finite_seconds(
@@ -507,13 +548,16 @@ def run_benchmark(
     mw_values: List[int] = []
     temp_values: List[float] = []
     write_errors: List[str] = []
+    safety_monitor = SafetyMonitor(thresholds=safety_thresholds)
 
     while True:
         snap = sample_telemetry(sys_root=sys_root)
+        safety_eval = safety_monitor.evaluate(telemetry=snap)
         record = {
             "event": "baseline_sample",
             "sample_index": samples,
             **snap,
+            "safety": safety_eval.to_dict(),
         }
         try:
             append_jsonl(log_path, record)
@@ -534,6 +578,7 @@ def run_benchmark(
         remaining = deadline - now_mono
         sleep_fn(min(interval, remaining))
 
+    safety_summary = safety_monitor.summary()
     return {
         "stage": "stage1_benchmark",
         "status": STATUS_OK,
@@ -553,6 +598,11 @@ def run_benchmark(
             "max": max(temp_values) if temp_values else None,
             "mean": round(sum(temp_values) / len(temp_values), 2) if temp_values else None,
         },
+        "min_voltage_mv": safety_summary["min_voltage_mv"],
+        "max_dv_drop_mv": safety_summary["max_dv_drop_mv"],
+        "usb_rail_collapse_count": safety_summary["usb_rail_collapse_count"],
+        "brownout_event_count": safety_summary["brownout_event_count"],
+        "safety_summary": safety_summary,
         "write_errors": write_errors,
     }
 

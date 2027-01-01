@@ -69,6 +69,14 @@ from deck.lab.power_profile.io_utils import (
 from deck.lab.power_profile.probe import (
     probe_power_supplies,
     read_battery_telemetry,
+    read_usb_telemetry,
+)
+from deck.lab.power_profile.safety import (
+    BATTERY_PAUSE_REASONS,
+    REASON_UNDERVOLTAGE,
+    REASON_VOLTAGE_SAG,
+    SafetyMonitor,
+    SafetyThresholds,
 )
 
 # Priority order for verified writable PMIC controls
@@ -450,6 +458,7 @@ class BatteryGuard:
         access_fn: Callable[[str, int], bool] = os.access,
         write_fn: Callable[[str, str], Tuple[bool, Optional[str]]] = safe_write_text,
         install_signals: bool = True,
+        safety_thresholds: Optional[SafetyThresholds] = None,
     ) -> None:
         if not (0 < low_pct < high_pct <= 100):
             raise ValueError(
@@ -483,6 +492,7 @@ class BatteryGuard:
         self.access_fn = access_fn
         self.write_fn = write_fn
         self.install_signals = install_signals
+        self.safety_thresholds = safety_thresholds
 
         self._stop_event = threading.Event()
         self._exit_reason = "completed"
@@ -709,6 +719,8 @@ class BatteryGuard:
             current_mode = self._infer_initial_mode(control)
             cycles = 0
             transitions: List[Dict[str, Any]] = []
+            safety_monitor = SafetyMonitor(thresholds=self.safety_thresholds)
+            safety_overrides: List[Dict[str, Any]] = []
             deadline = (
                 time.monotonic() + validated_duration
                 if validated_duration is not None
@@ -717,6 +729,7 @@ class BatteryGuard:
 
             while not self._stop_event.is_set():
                 bat = read_battery_telemetry(sys_root=self.sys_root)
+                usb = read_usb_telemetry(sys_root=self.sys_root)
                 cap = bat["capacity_pct"]
                 if (
                     cap is None
@@ -761,12 +774,53 @@ class BatteryGuard:
                     return payload
 
                 last_capacity = cap
-                target_mode = evaluate_hysteresis(
+                safety_eval = safety_monitor.evaluate(battery=bat, usb=usb)
+                hysteresis_mode = evaluate_hysteresis(
                     cap,
                     current_mode,
                     low_pct=self.low_pct,
                     high_pct=self.high_pct,
                 )
+
+                safety_override: Optional[str] = None
+                pause_reasons = [
+                    r for r in safety_eval.reasons if r in BATTERY_PAUSE_REASONS
+                ]
+                sag_reasons = [
+                    r
+                    for r in safety_eval.reasons
+                    if r in (REASON_UNDERVOLTAGE, REASON_VOLTAGE_SAG)
+                ]
+                if pause_reasons:
+                    target_mode = "paused"
+                    safety_override = pause_reasons[0]
+                elif (
+                    (current_mode == "paused" or hysteresis_mode == "paused")
+                    and sag_reasons
+                    and safety_eval.usb_online is True
+                ):
+                    target_mode = "charging"
+                    safety_override = sag_reasons[0]
+                else:
+                    target_mode = hysteresis_mode
+
+                if safety_override is not None:
+                    safety_overrides.append(
+                        {
+                            "cycle": cycles,
+                            "utc": utc_iso(),
+                            "reason": safety_override,
+                            "reasons": list(safety_eval.reasons),
+                            "hysteresis_mode": hysteresis_mode,
+                            "target_mode": target_mode,
+                            "capacity_pct": cap,
+                            "voltage_mv": safety_eval.voltage_mv,
+                            "battery_temp_c": safety_eval.battery_temp_c,
+                            "battery_health": safety_eval.battery_health,
+                            "usb_online": safety_eval.usb_online,
+                        }
+                    )
+
                 target_val = (
                     control["pause_value"]
                     if target_mode == "paused"
@@ -798,15 +852,16 @@ class BatteryGuard:
                         }
                     pmic_mutated = True
                     if cycles > 0 or target_mode != current_mode:
-                        transitions.append(
-                            {
-                                "utc": utc_iso(),
-                                "capacity_pct": cap,
-                                "from_mode": current_mode,
-                                "to_mode": target_mode,
-                                "written_value": target_val,
-                            }
-                        )
+                        transition_entry: Dict[str, Any] = {
+                            "utc": utc_iso(),
+                            "capacity_pct": cap,
+                            "from_mode": current_mode,
+                            "to_mode": target_mode,
+                            "written_value": target_val,
+                        }
+                        if safety_override is not None:
+                            transition_entry["safety_override"] = safety_override
+                        transitions.append(transition_entry)
                     current_mode = target_mode
 
                 state_ok, state_err = write_guard_state(
@@ -823,7 +878,13 @@ class BatteryGuard:
                             "cycle": cycles,
                             "mode": current_mode,
                             "capacity_pct": cap,
-                            "mW": bat["mW"],
+                            "mW": bat.get("mW"),
+                            "voltage_mv": safety_eval.voltage_mv,
+                            "battery_temp_c": safety_eval.battery_temp_c,
+                            "battery_health": safety_eval.battery_health,
+                            "usb_online": safety_eval.usb_online,
+                            "safety_override": safety_override,
+                            "safety_reasons": list(safety_eval.reasons),
                             "pmic_control": control["key"],
                             "guard_state_written": state_ok,
                             "guard_state_error": state_err,
@@ -864,6 +925,8 @@ class BatteryGuard:
                     "cycles": cycles,
                     "transitions": transitions,
                     "guard_state_path": self.guard_state_path,
+                    "safety_overrides": safety_overrides,
+                    "safety_summary": safety_monitor.summary(),
                     "error": restored_pmic["error"],
                     "restored_pmic": restored_pmic,
                 }
@@ -903,6 +966,8 @@ class BatteryGuard:
                 "cycles": cycles,
                 "transitions": transitions,
                 "guard_state_path": self.guard_state_path,
+                "safety_overrides": safety_overrides,
+                "safety_summary": safety_monitor.summary(),
                 "restored_pmic": restored_pmic,
             }
         finally:
