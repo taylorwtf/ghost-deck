@@ -241,6 +241,35 @@ setImmediate(function() {
                 self.assertEqual(res["className"], "eb-c warn")
                 self.assertEqual(res["ariaLabel"], "WARNING: MAC --")
 
+    def test_power_tier_display_and_eco_fx_class_toggling(self):
+        base = {
+            "ts": 1700001600,
+            "usb_online": "1",
+            "daemons_up": 4,
+            "daemons_total": 4,
+            "rfdb_bytes": 1048576,
+            "alerts_n": 0,
+            "uptime_s": 3660,
+            "mac": None,
+        }
+        res_eco = self._run_fetch_est(dict(base, battery_pct=18, battery_status="Discharging", power_tier="eco"))["ebBatt"]
+        self.assertEqual(res_eco["className"], "eb-c warn")
+        self.assertEqual(res_eco["ariaLabel"], "WARNING: BATT 18% ECO")
+        self.assertIn("BATT 18% ECO", res_eco["innerHTML"])
+
+        res_shed_ui = self._run_fetch_est(dict(base, battery_pct=14, battery_status="Discharging", power_tier="shed_ui"))["ebBatt"]
+        self.assertEqual(res_shed_ui["className"], "eb-c warn")
+        self.assertEqual(res_shed_ui["ariaLabel"], "WARNING: BATT 14% SHED UI")
+
+        res_shed_daem = self._run_fetch_est(dict(base, battery_pct=7, battery_status="Discharging", power_tier="shed_daemons"))["ebBatt"]
+        self.assertEqual(res_shed_daem["className"], "eb-c warn")
+        self.assertEqual(res_shed_daem["ariaLabel"], "WARNING: BATT 7% SHED")
+
+        res_chg = self._run_fetch_est(dict(base, battery_pct=24, battery_status="Charging", power_tier="normal"))["ebBatt"]
+        self.assertEqual(res_chg["className"], "eb-c ok")
+        self.assertEqual(res_chg["textContent"], "BATT 24% CHG")
+        self.assertEqual(res_chg["ariaLabel"], "OK: BATT 24% CHG")
+
 
 if __name__ == "__main__":
     unittest.main()

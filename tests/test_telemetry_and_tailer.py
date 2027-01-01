@@ -772,6 +772,103 @@ class TestTelemetryAndTailer(unittest.TestCase):
                 self.assertIsInstance(mac, dict)
                 self.assertIsNone(mac["ts"])
 
+    def test_estate_power_tier_with_fresh_stale_and_missing_snapshot(self):
+        all_up = {k: 1 for k in deck_server.DAEMON_NAMES}
+        deck_server.DAEMON_SCAN_TTL = 0.0
+        power_path = os.path.join(self.tmpdir, "power_state.json")
+        orig_power_file = deck_server.POWER_STATE_FILE
+        deck_server.POWER_STATE_FILE = power_path
+        self.addCleanup(setattr, deck_server, "POWER_STATE_FILE", orig_power_file)
+
+        def make_rd(cap="18", status="Discharging", current="-420000", usb="1"):
+            def _fake_rd(path, default=None):
+                if path == f"{deck_server.B}/capacity":
+                    return cap
+                if path == f"{deck_server.B}/status":
+                    return status
+                if path == f"{deck_server.B}/current_now":
+                    return current
+                if path == "/sys/class/power_supply/usb/online":
+                    return usb
+                return default
+            return _fake_rd
+
+        now_ts = time.time()
+
+        # 1. Fresh supervisor snapshot wins (even at 27% holding eco hysteresis)
+        with open(power_path, "w", encoding="utf-8") as fh:
+            json.dump({
+                "tier": "eco",
+                "eco_ui": True,
+                "shed_ui": False,
+                "shed_daemons": False,
+                "battery_pct": 27,
+                "ts": now_ts - 5.0,
+            }, fh)
+        with mock.patch.object(deck_server, "rd", side_effect=make_rd(cap="27", status="Charging", current="350000")), \
+             mock.patch.object(deck_server, "_scan_daemons", return_value=dict(all_up)):
+            res = deck_server.estate()
+        self.assertEqual(res["battery_pct"], 27)
+        self.assertEqual(res["battery_status"], "Charging")
+        self.assertEqual(res["battery_current_now"], 350000)
+        self.assertEqual(res["power_tier"], "eco")
+        self.assertEqual(res["shed_state"]["source"], "supervisor")
+        self.assertFalse(res["shed_state"]["stale"])
+        self.assertTrue(res["shed_state"]["eco_ui"])
+        self.assertFalse(res["shed_state"]["shed_ui"])
+
+        # 2. Stale snapshot -> falls back to live battery_pct / battery_status thresholds
+        with open(power_path, "w", encoding="utf-8") as fh:
+            json.dump({
+                "tier": "shed_ui",
+                "eco_ui": True,
+                "shed_ui": True,
+                "shed_daemons": False,
+                "battery_pct": 12,
+                "ts": now_ts - (deck_server.POWER_STATE_STALE_SECS + 30.0),
+            }, fh)
+        with mock.patch.object(deck_server, "rd", side_effect=make_rd(cap="20", status="Discharging")), \
+             mock.patch.object(deck_server, "_scan_daemons", return_value=dict(all_up)):
+            res_stale = deck_server.estate()
+        self.assertEqual(res_stale["power_tier"], "eco")
+        self.assertEqual(res_stale["shed_state"]["source"], "fallback")
+        self.assertTrue(res_stale["shed_state"]["stale"])
+        self.assertTrue(res_stale["shed_state"]["eco_ui"])
+        self.assertFalse(res_stale["shed_state"]["shed_ui"])
+
+        # 3. Missing snapshot -> safe fallback across all thresholds + charging awareness
+        os.unlink(power_path)
+        fallback_cases = [
+            ("5", "Discharging", "shed_daemons", True, True, True),
+            ("12", "Discharging", "shed_ui", True, True, False),
+            ("20", "Discharging", "eco", True, False, False),
+            ("20", "Charging", "normal", False, False, False),
+            ("80", "Discharging", "normal", False, False, False),
+            (None, None, "normal", False, False, False),
+        ]
+        for cap, st, exp_tier, exp_eco, exp_ui, exp_daem in fallback_cases:
+            with self.subTest(cap=cap, status=st):
+                with mock.patch.object(deck_server, "rd", side_effect=make_rd(cap=cap, status=st)), \
+                     mock.patch.object(deck_server, "_scan_daemons", return_value=dict(all_up)):
+                    r = deck_server.estate()
+                self.assertEqual(r["power_tier"], exp_tier)
+                self.assertEqual(r["shed_state"]["source"], "fallback")
+                self.assertFalse(r["shed_state"]["stale"])
+                self.assertEqual(r["shed_state"]["eco_ui"], exp_eco)
+                self.assertEqual(r["shed_state"]["shed_ui"], exp_ui)
+                self.assertEqual(r["shed_state"]["shed_daemons"], exp_daem)
+
+        # 4. Symlink snapshot is ignored safely without raising
+        decoy = os.path.join(self.tmpdir, "decoy_power.json")
+        with open(decoy, "w", encoding="utf-8") as fh:
+            json.dump({"tier": "shed_daemons", "ts": now_ts}, fh)
+        os.symlink(decoy, power_path)
+        with mock.patch.object(deck_server, "rd", side_effect=make_rd(cap="85", status="Discharging")), \
+             mock.patch.object(deck_server, "_scan_daemons", return_value=dict(all_up)):
+            res_sym = deck_server.estate()
+        self.assertEqual(res_sym["power_tier"], "normal")
+        self.assertEqual(res_sym["shed_state"]["source"], "fallback")
+
     def test_no_file_descriptor_leak_over_100_calls(self):
         with open(self.gnss_path, "w", encoding="utf-8") as f:
             f.write(json.dumps({"ts": 1.0, "fix": 1}) + "\n")

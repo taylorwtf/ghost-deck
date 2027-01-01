@@ -76,9 +76,18 @@ LEGACY_BLE_POLL = "/data/local/ble_poll.sh"
 BATTERY_CAPACITY_PATH = os.environ.get(
     "DECK_BATTERY_CAPACITY_PATH", "/sys/class/power_supply/battery/capacity"
 )
+BATTERY_STATUS_PATH = os.environ.get(
+    "DECK_BATTERY_STATUS_PATH", "/sys/class/power_supply/battery/status"
+)
+BATTERY_ECO_UI_PCT = 25
+BATTERY_ECO_RESTORE_PCT = 30
 BATTERY_SHED_UI_PCT = 15
 BATTERY_SHED_DAEMONS_PCT = 8
 BATTERY_RESTORE_PCT = 22
+POWER_STATE_PATH = os.environ.get(
+    "DECK_POWER_STATE_PATH", os.path.join(LOG_DIR, "power_state.json")
+)
+POWER_STATE_HEARTBEAT_SECS = 60.0
 
 INPUT_DEVICES_PATH = os.environ.get(
     "DECK_INPUT_DEVICES_PATH", "/proc/bus/input/devices"
@@ -947,7 +956,8 @@ last_export_attempt = None
 EXPORT_RETRY_COOLDOWN = 60.0
 DAEMONS = [os.path.join(DECK, rel) for rel in CORE_DAEMON_REL]
 _REFUSAL_STATE = {}
-_BATTERY_SHED_STATE = {"shed_ui": False, "shed_daemons": False}
+_BATTERY_SHED_STATE = {"eco_ui": False, "shed_ui": False, "shed_daemons": False}
+_POWER_STATE_WRITE_CACHE = {}
 
 
 def read_battery_capacity(path=None):
@@ -966,6 +976,114 @@ def read_battery_capacity(path=None):
     if cap < 0 or cap > 100:
         return None, "out-of-range battery capacity %d in %s" % (cap, target)
     return cap, ""
+
+
+def read_battery_status(path=None):
+    """Read optional battery charging status from sysfs; returns stripped string or None."""
+    target = BATTERY_STATUS_PATH if path is None else path
+    if not target:
+        return None
+    try:
+        with open(target, "r", encoding="utf-8") as fh:
+            raw = fh.read().strip()
+    except OSError:
+        return None
+    return raw if raw else None
+
+
+def power_tier_from_state(shed_state):
+    """Derive the authoritative power tier string from shed_state."""
+    if shed_state.get("shed_daemons"):
+        return "shed_daemons"
+    if shed_state.get("shed_ui"):
+        return "shed_ui"
+    if shed_state.get("eco_ui"):
+        return "eco"
+    return "normal"
+
+
+def write_power_state_snapshot(
+    path,
+    shed_state,
+    battery_pct,
+    battery_status=None,
+    ts=None,
+    expected_uid=None,
+    refusal_state=None,
+    log_fn=None,
+):
+    """Atomically write supervisor power-tier snapshot JSON into a trusted runtime directory."""
+    if not path:
+        return False, "empty power state path"
+    abs_path = os.path.abspath(path)
+    parent = os.path.dirname(abs_path)
+    uid = EXPECTED_UID if expected_uid is None else expected_uid
+
+    ok, err = verify_trusted_dir(parent, expected_uid=uid)
+    if not ok:
+        reason = "untrusted power state dir: %s" % err
+        if refusal_state is not None and log_fn is not None:
+            _record_refusal("power_state_path", abs_path, reason, refusal_state, log_fn)
+        return False, reason
+
+    if os.path.islink(abs_path):
+        reason = "power state path %s is a symlink" % abs_path
+        if refusal_state is not None and log_fn is not None:
+            _record_refusal("power_state_path", abs_path, reason, refusal_state, log_fn)
+        return False, reason
+
+    now_ts = float(time.time() if ts is None else ts)
+    payload = {
+        "tier": power_tier_from_state(shed_state),
+        "eco_ui": bool(shed_state.get("eco_ui")),
+        "shed_ui": bool(shed_state.get("shed_ui")),
+        "shed_daemons": bool(shed_state.get("shed_daemons")),
+        "battery_pct": battery_pct,
+        "ts": now_ts,
+    }
+    if battery_status is not None:
+        payload["battery_status"] = battery_status
+
+    base = os.path.basename(abs_path)
+    tmp_path = os.path.join(parent, ".%s.%d.%d.tmp" % (base, os.getpid(), time.monotonic_ns()))
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    data = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    fd = -1
+    try:
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o644)
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("short write to %s" % tmp_path)
+            written += n
+        os.fchmod(fd, 0o644)
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        if os.path.islink(abs_path):
+            raise OSError("power state target became symlink: %s" % abs_path)
+        os.replace(tmp_path, abs_path)
+    except OSError as exc:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            if not os.path.islink(tmp_path) and os.path.lexists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        reason = "failed to write power state %s: %s" % (abs_path, exc)
+        if refusal_state is not None and log_fn is not None:
+            _record_refusal("power_state_path", abs_path, reason, refusal_state, log_fn)
+        return False, reason
+
+    if refusal_state is not None:
+        _clear_refusal("power_state_path", refusal_state)
+    return True, ""
 
 
 def snapshot_proc(proc_root="/proc"):
@@ -1159,8 +1277,13 @@ def _evaluate_battery_shedding(
     shed_state,
     log_line,
     battery_capacity_path=None,
+    battery_status_path=None,
+    power_state_path=None,
+    expected_uid=None,
+    now=None,
 ):
-    """Evaluate tiered battery load shedding with in-memory hysteresis (<15 UI, <8 daemons, >=22 restore)."""
+    """Evaluate tiered battery load shedding with hysteresis (<25 eco_ui, <15 UI, <8 daemons, >=22 shed restore, >=30 eco restore)."""
+    shed_state.setdefault("eco_ui", False)
     shed_state.setdefault("shed_ui", False)
     shed_state.setdefault("shed_daemons", False)
 
@@ -1171,6 +1294,16 @@ def _evaluate_battery_shedding(
         return None
 
     _clear_refusal("battery_capacity", refusal_state)
+    batt_status = read_battery_status(battery_status_path)
+    is_charging = batt_status in ("Charging", "Full")
+
+    if (
+        cap < BATTERY_ECO_UI_PCT
+        and not shed_state["eco_ui"]
+        and (not is_charging or cap < BATTERY_SHED_UI_PCT)
+    ):
+        shed_state["eco_ui"] = True
+        log_line("[SUP] battery cap=%d%% eco_ui: throttling deck UI effects" % cap)
 
     shed_ui_cmds = (
         [INPUT_BIN, "keyevent", KEYCODE_SLEEP],
@@ -1196,6 +1329,7 @@ def _evaluate_battery_shedding(
                 )
         if all_ok:
             shed_state["shed_ui"] = True
+            shed_state["eco_ui"] = True
             log_line(
                 "[SUP] battery cap=%d%% shed_ui: sleep screen + force-stop %s"
                 % (cap, KIOSK_PKG)
@@ -1206,6 +1340,7 @@ def _evaluate_battery_shedding(
 
     if cap < BATTERY_SHED_DAEMONS_PCT and not shed_state["shed_daemons"]:
         shed_state["shed_daemons"] = True
+        shed_state["eco_ui"] = True
         log_line("[SUP] battery cap=%d%% shed_daemons: %s" % (cap, " ".join(SHED_DAEMON_REL)))
         for rel in SHED_DAEMON_REL:
             daemon_path = os.path.join(base_deck, rel)
@@ -1221,6 +1356,47 @@ def _evaluate_battery_shedding(
         shed_state["shed_ui"] = False
         shed_state["shed_daemons"] = False
         log_line("[SUP] battery cap=%d%% restore: resuming kiosk and non-critical daemons" % cap)
+
+    if (
+        shed_state["eco_ui"]
+        and not shed_state["shed_ui"]
+        and not shed_state["shed_daemons"]
+        and (cap >= BATTERY_ECO_RESTORE_PCT or batt_status == "Full")
+    ):
+        shed_state["eco_ui"] = False
+        log_line("[SUP] battery cap=%d%% eco_restore: resuming full deck UI effects" % cap)
+
+    if power_state_path:
+        now_ts = float(time.time() if now is None else now)
+        abs_p = os.path.abspath(power_state_path)
+        state_key = (
+            power_tier_from_state(shed_state),
+            bool(shed_state["eco_ui"]),
+            bool(shed_state["shed_ui"]),
+            bool(shed_state["shed_daemons"]),
+            cap,
+            batt_status,
+        )
+        cached = _POWER_STATE_WRITE_CACHE.get(abs_p)
+        need_write = (
+            cached is None
+            or cached[0] != state_key
+            or (now_ts - cached[1]) >= POWER_STATE_HEARTBEAT_SECS
+            or not os.path.isfile(abs_p)
+        )
+        if need_write:
+            ok_w, _err_w = write_power_state_snapshot(
+                abs_p,
+                shed_state,
+                battery_pct=cap,
+                battery_status=batt_status,
+                ts=now_ts,
+                expected_uid=expected_uid,
+                refusal_state=refusal_state,
+                log_fn=log_line,
+            )
+            if ok_w:
+                _POWER_STATE_WRITE_CACHE[abs_p] = (state_key, now_ts)
 
     return cap
 
@@ -1243,6 +1419,8 @@ def run_cycle(
     enable_sensor_daemon=None,
     input_devices_path=None,
     input_dev_dir=None,
+    battery_status_path=None,
+    power_state_path=None,
 ):
     """Execute one supervision cycle using a single /proc snapshot and in-process trust checks."""
     global last_sntp
@@ -1252,6 +1430,15 @@ def run_cycle(
     uid = EXPECTED_UID if expected_uid is None else expected_uid
     state = _REFUSAL_STATE if refusal_state is None else refusal_state
     bstate = _BATTERY_SHED_STATE if shed_state is None else shed_state
+
+    if power_state_path is not None:
+        target_power_state = power_state_path
+    elif log_path is not None:
+        target_power_state = os.path.join(os.path.dirname(target_log), "power_state.json")
+    elif deck_dir is not None:
+        target_power_state = os.path.join(base_deck, "logs", "power_state.json")
+    else:
+        target_power_state = POWER_STATE_PATH
 
     if daemons is None:
         daemon_list = (
@@ -1274,7 +1461,7 @@ def run_cycle(
 
     snapshot = snapshot_proc(proc_root)
 
-    # 0. Tiered battery load shedding (in-memory hysteresis; no on-disk flags)
+    # 0. Tiered battery load shedding (in-memory hysteresis + atomic power-tier telemetry snapshot)
     battery_cap = _evaluate_battery_shedding(
         base_deck=base_deck,
         snapshot=snapshot,
@@ -1282,6 +1469,10 @@ def run_cycle(
         shed_state=bstate,
         log_line=log_line,
         battery_capacity_path=battery_capacity_path,
+        battery_status_path=battery_status_path,
+        power_state_path=target_power_state,
+        expected_uid=uid,
+        now=now,
     )
     shed_daemon_paths = {
         os.path.normpath(os.path.join(base_deck, rel)) for rel in SHED_DAEMON_REL

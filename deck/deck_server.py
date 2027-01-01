@@ -1007,6 +1007,12 @@ _ACTLOG_LOCK = threading.Lock()
 RING_MANIFEST = "/data/local/linux/root/deck/lte/ring_manifest.txt"
 TALK_DIR = "/data/local/talk"
 ESTATE_MAC_FILE = "/data/local/estate_mac.json"
+POWER_STATE_FILE = os.environ.get(
+    "DECK_POWER_STATE_PATH", os.path.join(DECK_DIR, "logs", "power_state.json")
+)
+POWER_STATE_STALE_SECS = 180.0
+POWER_STATE_MAX_BYTES = 4096
+VALID_POWER_TIERS = ("normal", "eco", "shed_ui", "shed_daemons")
 
 
 def append_actlog(record, path=None, max_bytes=None, backup_count=None):
@@ -1497,17 +1503,125 @@ def field_prov():
     d["alerts_n"] = alerts_count()
     return d
 
+def _fallback_power_tier(battery_pct, battery_status=None):
+    """Derive fallback power tier and shed flags from live battery_pct and battery_status."""
+    if battery_pct is None or isinstance(battery_pct, bool) or not isinstance(battery_pct, int):
+        return "normal", False, False, False
+    is_charging = battery_status in ("Charging", "Full")
+    if battery_pct < 8:
+        return "shed_daemons", True, True, True
+    if battery_pct < 15:
+        return "shed_ui", True, True, False
+    if battery_pct < 25 and not is_charging:
+        return "eco", True, False, False
+    return "normal", False, False, False
+
+
+def _read_power_state_snapshot(path=None, now=None, stale_secs=None):
+    """Read supervisor power-tier JSON safely (read-only, no symlink follow, bounded size).
+
+    Returns (snapshot_dict_or_None, was_stale, raw_ts_or_None).
+    """
+    target = POWER_STATE_FILE if path is None else path
+    if not target:
+        return None, False, None
+    max_age = POWER_STATE_STALE_SECS if stale_secs is None else float(stale_secs)
+    now_ts = time.time() if now is None else float(now)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | nofollow | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = -1
+    try:
+        fd = os.open(target, flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > POWER_STATE_MAX_BYTES:
+            return None, False, None
+        raw = os.read(fd, POWER_STATE_MAX_BYTES + 1)
+    except Exception:
+        return None, False, None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if not raw or len(raw) > POWER_STATE_MAX_BYTES:
+        return None, False, None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return None, False, None
+    if not isinstance(data, dict):
+        return None, False, None
+    tier = data.get("tier")
+    if not isinstance(tier, str) or tier not in VALID_POWER_TIERS:
+        return None, False, None
+    snap_ts = data.get("ts")
+    if isinstance(snap_ts, bool) or not isinstance(snap_ts, (int, float)) or not math.isfinite(snap_ts):
+        return None, False, None
+    if (now_ts - float(snap_ts)) > max_age or (float(snap_ts) - now_ts) > 60.0:
+        return None, True, float(snap_ts)
+    snap_batt = data.get("battery_pct")
+    if isinstance(snap_batt, bool) or not isinstance(snap_batt, int) or not (0 <= snap_batt <= 100):
+        snap_batt = None
+    return {
+        "tier": tier,
+        "eco_ui": bool(data.get("eco_ui", tier != "normal")),
+        "shed_ui": bool(data.get("shed_ui", tier in ("shed_ui", "shed_daemons"))),
+        "shed_daemons": bool(data.get("shed_daemons", tier == "shed_daemons")),
+        "battery_pct": snap_batt,
+        "ts": float(snap_ts),
+        "source": "supervisor",
+        "stale": False,
+    }, False, float(snap_ts)
+
+
 def estate():
-    d = {"ts": time.time()}
+    now_ts = time.time()
+    d = {"ts": now_ts}
     d["battery_pct"] = None
     try:
-        raw_batt = rd("/sys/class/power_supply/battery/capacity")
+        raw_batt = rd(f"{B}/capacity")
         if raw_batt is not None and not isinstance(raw_batt, bool):
             pct = int(raw_batt)
             if 0 <= pct <= 100:
                 d["battery_pct"] = pct
     except Exception:
         d["battery_pct"] = None
+    d["battery_status"] = None
+    try:
+        raw_stat = rd(f"{B}/status")
+        if isinstance(raw_stat, str):
+            raw_stat = raw_stat.strip()
+            if raw_stat:
+                d["battery_status"] = raw_stat
+    except Exception:
+        d["battery_status"] = None
+    d["battery_current_now"] = None
+    try:
+        raw_cur = rd(f"{B}/current_now")
+        if raw_cur is not None and not isinstance(raw_cur, bool):
+            d["battery_current_now"] = int(str(raw_cur).strip())
+    except Exception:
+        d["battery_current_now"] = None
+    snap, was_stale, snap_ts = _read_power_state_snapshot(now=now_ts)
+    if snap is not None:
+        d["power_tier"] = snap["tier"]
+        d["shed_state"] = snap
+    else:
+        fb_tier, fb_eco, fb_ui, fb_daem = _fallback_power_tier(
+            d["battery_pct"], d["battery_status"]
+        )
+        d["power_tier"] = fb_tier
+        d["shed_state"] = {
+            "tier": fb_tier,
+            "eco_ui": fb_eco,
+            "shed_ui": fb_ui,
+            "shed_daemons": fb_daem,
+            "battery_pct": d["battery_pct"],
+            "ts": snap_ts,
+            "source": "fallback",
+            "stale": bool(was_stale),
+        }
     try: d["usb_online"] = rd("/sys/class/power_supply/usb/online", "0").strip()
     except Exception: d["usb_online"] = "0"
     alive = _get_daemons()

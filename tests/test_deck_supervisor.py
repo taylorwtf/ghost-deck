@@ -1,3 +1,4 @@
+import json
 import os
 import signal
 import socket
@@ -1253,6 +1254,147 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
 
         self.assertFalse(shed_state["shed_daemons"])
         self.assertIn(["/usr/bin/python3", "-u", lab_script, "--transitions-only"], spawned)
+
+    def test_power_tier_hysteresis_and_atomic_snapshot_writes(self):
+        self._populate_procs(include_kiosk=True)
+        status_path = os.path.join(self.tmpdir.name, "battery_status")
+        power_path = os.path.join(self.log_dir, "power_state.json")
+        refusal_state = {}
+        shed_state = {}
+
+        def set_status(val):
+            with open(status_path, "w", encoding="utf-8") as fh:
+                fh.write(val)
+
+        def run_at(cap, status, ts):
+            self._set_capacity("%d\n" % cap)
+            set_status(status + "\n")
+            with mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen, \
+                 mock.patch.object(deck_supervisor.subprocess, "call", return_value=0), \
+                 mock.patch.object(deck_supervisor.os, "kill"):
+                deck_supervisor.run_cycle(
+                    deck_dir=self.deck,
+                    log_path=self.log_path,
+                    kmsg_path=self.kmsg_path,
+                    proc_root=self.proc_root,
+                    expected_uid=self.uid,
+                    legacy_ble=os.path.join(self.tmpdir.name, "no_legacy.sh"),
+                    refusal_state=refusal_state,
+                    now=ts,
+                    run_periodic=False,
+                    kiosk_wait=0,
+                    enable_wifi_motion_lab=False,
+                    battery_capacity_path=self.cap_path,
+                    battery_status_path=status_path,
+                    power_state_path=power_path,
+                    shed_state=shed_state,
+                )
+            with open(power_path, "r", encoding="utf-8") as fh:
+                return json.load(fh)
+
+        # 1. Normal at 30%
+        snap = run_at(30, "Discharging", 1000.0)
+        self.assertEqual(snap["tier"], "normal")
+        self.assertFalse(snap["eco_ui"])
+        self.assertFalse(snap["shed_ui"])
+        self.assertFalse(snap["shed_daemons"])
+        self.assertEqual(snap["battery_pct"], 30)
+        self.assertEqual(snap["ts"], 1000.0)
+
+        # 2. Drop to 24% while discharging -> enters eco
+        snap = run_at(24, "Discharging", 1020.0)
+        self.assertEqual(snap["tier"], "eco")
+        self.assertTrue(snap["eco_ui"])
+        self.assertFalse(snap["shed_ui"])
+        self.assertFalse(snap["shed_daemons"])
+        self.assertEqual(snap["battery_pct"], 24)
+
+        # 3. Rise to 29% -> holds eco (hysteresis below 30%)
+        snap = run_at(29, "Charging", 1040.0)
+        self.assertEqual(snap["tier"], "eco")
+        self.assertTrue(snap["eco_ui"])
+
+        # 4. Drop to 14% -> enters shed_ui
+        snap = run_at(14, "Discharging", 1060.0)
+        self.assertEqual(snap["tier"], "shed_ui")
+        self.assertTrue(snap["eco_ui"])
+        self.assertTrue(snap["shed_ui"])
+        self.assertFalse(snap["shed_daemons"])
+
+        # 5. Drop to 7% -> enters shed_daemons
+        snap = run_at(7, "Discharging", 1080.0)
+        self.assertEqual(snap["tier"], "shed_daemons")
+        self.assertTrue(snap["eco_ui"])
+        self.assertTrue(snap["shed_ui"])
+        self.assertTrue(snap["shed_daemons"])
+
+        # 6. Rise to 22% -> restores shed_ui and shed_daemons, stays in eco
+        snap = run_at(22, "Charging", 1100.0)
+        self.assertEqual(snap["tier"], "eco")
+        self.assertTrue(snap["eco_ui"])
+        self.assertFalse(snap["shed_ui"])
+        self.assertFalse(snap["shed_daemons"])
+
+        # 7. Rise to 30% -> exits eco back to normal
+        snap = run_at(30, "Charging", 1120.0)
+        self.assertEqual(snap["tier"], "normal")
+        self.assertFalse(snap["eco_ui"])
+        self.assertFalse(snap["shed_ui"])
+        self.assertFalse(snap["shed_daemons"])
+
+        # 8. Heartbeat refresh: same state within heartbeat window skips rewrite, then writes after >=60s
+        snap_same = run_at(30, "Charging", 1140.0)
+        self.assertEqual(snap_same["ts"], 1120.0)
+        snap_hb = run_at(30, "Charging", 1190.0)
+        self.assertEqual(snap_hb["ts"], 1190.0)
+
+        # 9. Charging at 22% from normal does NOT falsely trigger eco
+        snap_chg = run_at(22, "Charging", 1210.0)
+        self.assertEqual(snap_chg["tier"], "normal")
+        self.assertFalse(snap_chg["eco_ui"])
+
+        # Verify no leftover temp files in log_dir
+        leftover_tmp = [f for f in os.listdir(self.log_dir) if f.endswith(".tmp")]
+        self.assertEqual(leftover_tmp, [])
+
+    def test_power_state_snapshot_refuses_untrusted_dir_and_symlink(self):
+        untrusted_dir = os.path.join(self.tmpdir.name, "world_writable")
+        os.makedirs(untrusted_dir, mode=0o777)
+        os.chmod(untrusted_dir, 0o777)
+        refusal_state = {}
+        logs = []
+
+        ok, err = deck_supervisor.write_power_state_snapshot(
+            os.path.join(untrusted_dir, "power_state.json"),
+            {"eco_ui": True, "shed_ui": False, "shed_daemons": False},
+            battery_pct=20,
+            expected_uid=self.uid,
+            refusal_state=refusal_state,
+            log_fn=logs.append,
+        )
+        self.assertFalse(ok)
+        self.assertIn("untrusted", err)
+        self.assertEqual(len(logs), 1)
+        self.assertFalse(os.path.exists(os.path.join(untrusted_dir, "power_state.json")))
+
+        # Symlink target inside trusted dir is also refused
+        decoy = os.path.join(self.tmpdir.name, "decoy.json")
+        with open(decoy, "w", encoding="utf-8") as fh:
+            fh.write("{}")
+        sym_target = os.path.join(self.log_dir, "sym_power_state.json")
+        os.symlink(decoy, sym_target)
+        ok_sym, err_sym = deck_supervisor.write_power_state_snapshot(
+            sym_target,
+            {"eco_ui": True, "shed_ui": False, "shed_daemons": False},
+            battery_pct=20,
+            expected_uid=self.uid,
+            refusal_state=refusal_state,
+            log_fn=logs.append,
+        )
+        self.assertFalse(ok_sym)
+        self.assertIn("symlink", err_sym)
+        with open(decoy, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "{}")
 
     def test_android_cmd_timeout_parser_falls_back_on_invalid_values(self):
         default = deck_supervisor.ANDROID_CMD_DEFAULT_TIMEOUT
