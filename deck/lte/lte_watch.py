@@ -5,7 +5,7 @@
 # an opt-in read-only loopback fanout tap (LTE_DIAG_TAP_PORT), runs qcsuper --tcp
 # unix:... into a size-capped ring, and publishes lte_state.json for the deck.
 # No simulated data: state reflects reality.
-import collections, contextlib, fcntl, json, os, queue, re, select, signal, socket, struct, subprocess, sys, threading, time
+import collections, contextlib, errno, fcntl, json, os, queue, re, select, signal, socket, stat, struct, subprocess, sys, threading, time
 
 _DECK_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _DECK_DIR not in sys.path:
@@ -15,6 +15,7 @@ import trusted_io
 
 DIAG = "/dev/diag"
 LOCKFILE = "/dev/diag"           # flock on the diag fd itself
+LOCK_PATH = "/root/deck/run/lte_watch.lock"
 BASE = "/root/deck/lte"
 RING = BASE + "/ring"
 STATE = "/data/adb/edge-core/lte_state.json"
@@ -96,6 +97,40 @@ def write_state(st, state_lock=None):
         return merged
     return atomic_update_json(STATE, _merge, default=dict)
 
+def acquire_lock(lock_path=None):
+    """Acquire a non-blocking kernel flock on lock_path and write the current PID."""
+    path = lock_path or os.environ.get("LTE_WATCH_LOCK_PATH", LOCK_PATH)
+    lock_dir = os.path.dirname(path)
+    if lock_dir:
+        if os.path.islink(lock_dir):
+            raise OSError(errno.ELOOP, "Refusing symlink lock directory", lock_dir)
+        os.makedirs(lock_dir, mode=0o700, exist_ok=True)
+        if os.path.islink(lock_dir):
+            raise OSError(errno.ELOOP, "Refusing symlink lock directory", lock_dir)
+        os.chmod(lock_dir, 0o700)
+
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "Refusing non-regular lockfile", path)
+        os.fchmod(fd, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                os.close(fd)
+                return None
+            raise
+
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, ("%d\n" % os.getpid()).encode("ascii"))
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
 def open_diag():
     for attempt in range(1, 40):
         try:
@@ -103,7 +138,8 @@ def open_diag():
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError:
-                pass
+                os.close(fd)
+                raise
             return fd
         except OSError as e:
             log("open diag fail", e, "attempt", attempt)
@@ -704,56 +740,68 @@ def capture_loop(fd, st, stop_event=None, state_lock=None):
             st["ring_bytes"] = n_bytes
         trim_ring(st, state_lock=state_lock)
 
-def main():
-    os.makedirs(RING, exist_ok=True)
-    state_lock = threading.Lock()
-    st = {"started": time.strftime("%FT%T%z"), "status": "INIT", "bytes": 0,
-          "sim": sim_state(), "diag_open": False}
-    write_state(st, state_lock=state_lock)
-    fd = open_diag()
-    if fd is None:
+def main(lock_path=None):
+    target_lock = lock_path or os.environ.get("LTE_WATCH_LOCK_PATH", LOCK_PATH)
+    try:
+        lock_fd = acquire_lock(target_lock)
+    except OSError as exc:
+        log("failed to open lockfile %s: %s" % (target_lock, exc))
+        sys.exit(1)
+    if lock_fd is None:
+        log("another instance holds %s — exiting" % target_lock)
+        sys.exit(0)
+    try:
+        os.makedirs(RING, exist_ok=True)
+        state_lock = threading.Lock()
+        st = {"started": time.strftime("%FT%T%z"), "status": "INIT", "bytes": 0,
+              "sim": sim_state(), "diag_open": False}
+        write_state(st, state_lock=state_lock)
+        fd = open_diag()
+        if fd is None:
+            with state_lock:
+                st["status"] = "DIAG_UNAVAILABLE"
+            write_state(st, state_lock=state_lock)
+            sys.exit(1)
+        cur_sim = sim_state()
         with state_lock:
-            st["status"] = "DIAG_UNAVAILABLE"
+            st["diag_open"] = True
+            st["sim"] = cur_sim
+            st["status"] = "CAPTURE_STANDBY_NO_SIM" if cur_sim != "READY" else "CAPTURE_ARMED"
+            st["note"] = "modem up, no SIM => no serving cell; DIAG logging active, ring recording; re-arm on sidecar sim=READY"
+
+        bridge_exit = threading.Event()
+        def _run_bridge():
+            try:
+                serve_diag(fd, st, exit_event=bridge_exit, state_lock=state_lock)
+            except Exception as e:
+                with state_lock:
+                    st["diag_open"] = False
+                    st["diag_error"] = str(e)
+                log("serve_diag terminated with error:", e)
+            finally:
+                bridge_exit.set()
+
+        state_thread = threading.Thread(
+            target=write_state_loop, args=(st, bridge_exit), kwargs={"state_lock": state_lock}, daemon=True
+        )
+        state_thread.start()
+        bridge_thread = threading.Thread(target=_run_bridge, daemon=True)
+        bridge_thread.start()
+        capture_loop(fd, st, stop_event=bridge_exit, state_lock=state_lock)
+        bridge_thread.join(timeout=2.0)
+        state_thread.join(timeout=1.0)
+        with state_lock:
+            st["diag_open"] = False
+            st["status"] = "DIAG_FAILED"
+            st["ts"] = time.strftime("%FT%T%z")
+        try:
+            os.close(fd)
+        except OSError:
+            pass
         write_state(st, state_lock=state_lock)
         sys.exit(1)
-    cur_sim = sim_state()
-    with state_lock:
-        st["diag_open"] = True
-        st["sim"] = cur_sim
-        st["status"] = "CAPTURE_STANDBY_NO_SIM" if cur_sim != "READY" else "CAPTURE_ARMED"
-        st["note"] = "modem up, no SIM => no serving cell; DIAG logging active, ring recording; re-arm on sidecar sim=READY"
-
-    bridge_exit = threading.Event()
-    def _run_bridge():
-        try:
-            serve_diag(fd, st, exit_event=bridge_exit, state_lock=state_lock)
-        except Exception as e:
-            with state_lock:
-                st["diag_open"] = False
-                st["diag_error"] = str(e)
-            log("serve_diag terminated with error:", e)
-        finally:
-            bridge_exit.set()
-
-    state_thread = threading.Thread(
-        target=write_state_loop, args=(st, bridge_exit), kwargs={"state_lock": state_lock}, daemon=True
-    )
-    state_thread.start()
-    bridge_thread = threading.Thread(target=_run_bridge, daemon=True)
-    bridge_thread.start()
-    capture_loop(fd, st, stop_event=bridge_exit, state_lock=state_lock)
-    bridge_thread.join(timeout=2.0)
-    state_thread.join(timeout=1.0)
-    with state_lock:
-        st["diag_open"] = False
-        st["status"] = "DIAG_FAILED"
-        st["ts"] = time.strftime("%FT%T%z")
-    try:
-        os.close(fd)
-    except OSError:
-        pass
-    write_state(st, state_lock=state_lock)
-    sys.exit(1)
+    finally:
+        os.close(lock_fd)
 
 def write_state_loop(st, stop_event=None, state_lock=None):
     while stop_event is None or not stop_event.is_set():

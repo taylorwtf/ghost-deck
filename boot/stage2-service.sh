@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Stage2 boot hook: wait for chroot deck, evict factory diag holder, start lte_watch
+# Stage2 boot hook: wait for chroot deck, mount Wi-Fi sockets, provision usb-pull auth, and run launch_keep.sh
 
 EDGE_CORE_DIR="${EDGE_CORE_DIR:-/data/adb/edge-core}"
 STAGE2_LOG="${STAGE2_LOG:-$EDGE_CORE_DIR/stage2-boot.log}"
@@ -1331,27 +1331,9 @@ stage2_main() {
   _s2_refused_count=0
   _s2_refused_targets=""
 
-  pkill -f hq_ftm 2>/dev/null
-  if ! pgrep -f lte_watch.py >/dev/null; then
-    if ! _s2_launch_py "lte_watch" "/root/deck/lte/lte_watch.py" 1; then
-      _s2_refused_count=$((_s2_refused_count + 1))
-      _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}lte_watch"
-    fi
-  else
-    stage2_log "lte_watch already up"
-  fi
-  if ! pgrep -f rf_collector >/dev/null; then
-    if ! _s2_launch_py "rf_collector" "/root/deck/rf_collector.py" 1; then
-      _s2_refused_count=$((_s2_refused_count + 1))
-      _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}rf_collector"
-    fi
-  fi
-  if ! pgrep -f rf_watchdog >/dev/null; then
-    if ! _s2_launch_py "rf_watchdog" "/root/deck/rf_watchdog.py" 1; then
-      _s2_refused_count=$((_s2_refused_count + 1))
-      _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}rf_watchdog"
-    fi
-  fi
+  # Core daemons and the Android kiosk app are owned solely by deck_supervisor.py;
+  # hq_ftm eviction runs in boot/99-deck.sh and deck_supervisor.py.
+  # Stage 2 retains host-side usb-pull-auth provisioning/mounting and launch_keep.sh.
   TRUST_ERR=""
   MOUNT_ERR=""
   _s2_usb_pull_auth_ok=0
@@ -1368,17 +1350,6 @@ stage2_main() {
     _s2_log "[STAGE2] ERROR: REFUSED usb_pull: ${MOUNT_ERR:-${TRUST_ERR:-usb-pull-auth setup failed}}"
     _s2_refused_count=$((_s2_refused_count + 1))
     _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}usb_pull"
-  elif ! pgrep -f usb_pull >/dev/null; then
-    if ! _s2_launch_py "usb_pull" "/root/deck/usb_pull.py" 1; then
-      _s2_refused_count=$((_s2_refused_count + 1))
-      _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}usb_pull"
-    fi
-  fi
-  if ! pgrep -f lte_decode >/dev/null; then
-    if ! _s2_launch_py "lte_decode" "/root/deck/lte_decode.py" 1; then
-      _s2_refused_count=$((_s2_refused_count + 1))
-      _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}lte_decode"
-    fi
   fi
 
   # deck_supervisor.py is launched and supervised solely by boot/99-deck.sh.
@@ -1402,7 +1373,6 @@ stage2_main() {
       chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin DECK_KEEP_LOG=/dev/null; exec /bin/sh /root/deck/launch_keep.sh'
     fi
   fi
-  pgrep -f com.local.deckkiosk >/dev/null 2>&1 || am start -n com.local.deckkiosk/.MainActivity
   if [ "$_s2_refused_count" -gt 0 ]; then
     _s2_write_health "stage2_daemons" "DEGRADED" "$_s2_refused_count" "REFUSED stage2 daemons: $_s2_refused_targets" || true
     stage2_log "stage2 service complete (degraded: refused=$_s2_refused_count targets=$_s2_refused_targets)"

@@ -641,10 +641,122 @@ class TestDeckSupervisorCycleAndRegressions(unittest.TestCase):
 
         # Single entry point: boot/99-deck.sh launches deck_supervisor.py
         # directly (not deck_watchdog.sh), and stage2-service.sh delegates
-        # supervisor ownership to boot/99-deck.sh.
+        # supervisor, core daemon, and kiosk ownership to deck_supervisor.py.
         self.assertIn("setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py", boot_99)
         self.assertNotIn("deck_watchdog.sh", boot_99)
         self.assertNotIn('_s2_launch_py "deck_supervisor"', stage2)
+        for daemon_rel in (
+            "lte/lte_watch.py",
+            "rf_collector.py",
+            "rf_watchdog.py",
+            "usb_pull.py",
+            "lte_decode.py",
+            "com.local.deckkiosk",
+        ):
+            self.assertNotIn(daemon_rel, stage2)
+
+    def test_evicts_hq_ftm_before_launching_lte_watch(self):
+        self._populate_all_core_and_kiosk_running()
+        # Remove lte_watch.py from /proc so supervisor launches it
+        for pid in list(os.listdir(self.proc_root)):
+            cmdfile = os.path.join(self.proc_root, pid, "cmdline")
+            with open(cmdfile, "rb") as fh:
+                if b"lte_watch.py" in fh.read():
+                    os.unlink(cmdfile)
+                    os.rmdir(os.path.join(self.proc_root, pid))
+        # Seed a mock hq_ftm process in /proc
+        hq_dir = os.path.join(self.proc_root, "4242")
+        os.makedirs(hq_dir, exist_ok=True)
+        with open(os.path.join(hq_dir, "cmdline"), "wb") as fh:
+            fh.write(b"/vendor/bin/hq_ftm\x00-d\x00")
+
+        events = []
+
+        def _fake_kill(pid, sig):
+            events.append(("kill", pid, sig))
+
+        def _fake_popen(argv, **kwargs):
+            events.append(("spawn", argv))
+            return mock.MagicMock()
+
+        with mock.patch.object(deck_supervisor.os, "kill", side_effect=_fake_kill), \
+             mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=_fake_popen), \
+             mock.patch.object(deck_supervisor.subprocess, "call"):
+            deck_supervisor.run_cycle(
+                deck_dir=self.deck,
+                log_path=self.log_path,
+                kmsg_path=self.kmsg_path,
+                proc_root=self.proc_root,
+                expected_uid=self.uid,
+                legacy_ble=os.path.join(self.tmpdir.name, "no_legacy.sh"),
+                refusal_state={},
+                run_periodic=False,
+                kiosk_wait=0,
+                enable_wifi_motion_lab=False,
+            )
+
+        lte_script = os.path.join(self.deck, "lte", "lte_watch.py")
+        self.assertEqual(
+            events,
+            [
+                ("kill", 4242, deck_supervisor.signal.SIGTERM),
+                ("spawn", ["/usr/bin/python3", "-u", lte_script]),
+            ],
+        )
+
+    def test_does_not_evict_hq_ftm_when_lte_watch_already_running_or_untrusted(self):
+        self._populate_all_core_and_kiosk_running()
+        hq_dir = os.path.join(self.proc_root, "4243")
+        os.makedirs(hq_dir, exist_ok=True)
+        with open(os.path.join(hq_dir, "cmdline"), "wb") as fh:
+            fh.write(b"/vendor/bin/hq_ftm\x00")
+
+        with mock.patch.object(deck_supervisor.os, "kill") as m_kill, \
+             mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen, \
+             mock.patch.object(deck_supervisor.subprocess, "call"):
+            deck_supervisor.run_cycle(
+                deck_dir=self.deck,
+                log_path=self.log_path,
+                kmsg_path=self.kmsg_path,
+                proc_root=self.proc_root,
+                expected_uid=self.uid,
+                legacy_ble=os.path.join(self.tmpdir.name, "no_legacy.sh"),
+                refusal_state={},
+                run_periodic=False,
+                kiosk_wait=0,
+                enable_wifi_motion_lab=False,
+            )
+
+        self.assertEqual(m_kill.call_count, 0)
+        self.assertEqual(m_popen.call_count, 0)
+
+        # Now stop lte_watch.py but make it world-writable (untrusted) -> must NOT evict hq_ftm
+        for pid in list(os.listdir(self.proc_root)):
+            cmdfile = os.path.join(self.proc_root, pid, "cmdline")
+            with open(cmdfile, "rb") as fh:
+                if b"lte_watch.py" in fh.read():
+                    os.unlink(cmdfile)
+                    os.rmdir(os.path.join(self.proc_root, pid))
+        os.chmod(os.path.join(self.deck, "lte", "lte_watch.py"), 0o777)
+
+        with mock.patch.object(deck_supervisor.os, "kill") as m_kill, \
+             mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen, \
+             mock.patch.object(deck_supervisor.subprocess, "call"):
+            deck_supervisor.run_cycle(
+                deck_dir=self.deck,
+                log_path=self.log_path,
+                kmsg_path=self.kmsg_path,
+                proc_root=self.proc_root,
+                expected_uid=self.uid,
+                legacy_ble=os.path.join(self.tmpdir.name, "no_legacy.sh"),
+                refusal_state={},
+                run_periodic=False,
+                kiosk_wait=0,
+                enable_wifi_motion_lab=False,
+            )
+
+        self.assertEqual(m_kill.call_count, 0)
+        self.assertEqual(m_popen.call_count, 0)
 
 
 class TestDeckSupervisorSNTPAndLogging(unittest.TestCase):

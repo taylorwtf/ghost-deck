@@ -53,7 +53,10 @@ STATE_FILE = _DEFAULT_STATE
 TOKEN_FILE = os.environ.get(
     "USB_PULL_TOKEN_FILE", "/data/adb/edge-core/usb-pull-auth/usb_pull_token"
 )
-LOCK = os.environ.get("USB_PULL_LOCK_FILE", "/root/deck/usb_pull.lock")
+LOCK_PATH = "/root/deck/run/usb_pull.lock"
+LOCK = os.environ.get(
+    "USB_PULL_LOCK_FILE", os.environ.get("USB_PULL_LOCK_PATH", LOCK_PATH)
+)
 
 CAP = 250 * 1024 * 1024
 MAX_LISTING_BYTES = 256 * 1024
@@ -1048,10 +1051,19 @@ def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
 def acquire_lock(lock_path=None):
     path = LOCK if lock_path is None else lock_path
     parent = os.path.dirname(path)
-    if parent and not os.path.isdir(parent):
-        raise OSError(errno.ENOENT, "Lockfile directory does not exist", parent)
+    if parent:
+        if os.path.islink(parent):
+            raise OSError(errno.ELOOP, "Refusing symlink lock directory", parent)
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+        if os.path.islink(parent):
+            raise OSError(errno.ELOOP, "Refusing symlink lock directory", parent)
+        os.chmod(parent, 0o700)
     fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "Refusing non-regular lockfile", path)
+        os.fchmod(fd, 0o600)
         lf = os.fdopen(fd, "r+")
     except Exception:
         os.close(fd)

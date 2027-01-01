@@ -117,6 +117,7 @@ setup_case() {
   LOG_DIR="$DECK_DIR/logs"
   HOST_LOG="$LOG_DIR/deck.log"
   PROC_MOUNTS="$CASE_DIR/proc_mounts"
+  BOOT_LOCK_FILE="$CASE_DIR/run/99-deck.lock"
   MOUNT_MAX_ATTEMPTS=4
   MOUNT_INITIAL_DELAY=1
   LOOP_INTERVAL=1
@@ -179,7 +180,7 @@ EOF
 
 teardown_case() {
   PATH="$ORIG_PATH"
-  unset EDGE_CORE_DIR
+  unset EDGE_CORE_DIR BOOT_LOCK_FILE
 }
 
 # ==============================================================================
@@ -866,18 +867,17 @@ S2_OUT=$(
   WIFI_SOCKETS_DST="$WIFI_DST" \
   sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
 )
-wait_for_lines "$STATE_DIR/chroot.log" 4 || true
+wait_for_lines "$STATE_DIR/chroot.log" 1 || true
 CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
-assert_contains "stage2 logs TRUST_ERR for symlinked rf_watchdog.py" "REFUSED rf_watchdog: TRUST_ERR=" "$S2_OUT"
 assert_contains "stage2 logs TRUST_ERR for group-writable launch_keep.sh" "REFUSED launch_keep.sh: TRUST_ERR=" "$S2_OUT"
-assert_not_contains "stage2 skips symlinked rf_watchdog.py" "rf_watchdog.py" "$CHROOT_LOG_CONTENT"
 assert_not_contains "stage2 skips group-writable launch_keep.sh" "launch_keep.sh" "$CHROOT_LOG_CONTENT"
-assert_contains "stage2 still launches trusted lte_watch.py" "lte_watch.py" "$CHROOT_LOG_CONTENT"
-assert_contains "stage2 still launches trusted usb_pull.py" "usb_pull.py" "$CHROOT_LOG_CONTENT"
+assert_not_contains "stage2 does not launch supervisor-owned rf_watchdog.py" "rf_watchdog.py" "$CHROOT_LOG_CONTENT"
+assert_not_contains "stage2 does not launch supervisor-owned lte_watch.py" "lte_watch.py" "$CHROOT_LOG_CONTENT"
+assert_not_contains "stage2 does not launch supervisor-owned usb_pull.py" "usb_pull.py" "$CHROOT_LOG_CONTENT"
 assert_not_contains "stage2 does not launch duplicate deck_supervisor.py" "deck_supervisor.py" "$CHROOT_LOG_CONTENT"
 teardown_case
 
-# 11f. Healthy Stage 2 setup launches all 6 one-shot daemons (no duplicate supervisor) with Linux PATH and $CH
+# 11f. Healthy Stage 2 setup launches only launch_keep.sh (core daemons + kiosk owned by deck_supervisor.py) with Linux PATH and $CH
 setup_stage2_full_case "stage2_healthy_path_propagation"
 S2_OUT=$(
   STAGE2_NO_EXEC_LOG=1 \
@@ -896,30 +896,31 @@ S2_OUT=$(
   sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
 )
 S2_RC=$?
-wait_for_lines "$STATE_DIR/chroot.log" 6 || true
+wait_for_lines "$STATE_DIR/chroot.log" 1 || true
 CHROOT_CALLS=$(wc -l < "$STATE_DIR/chroot.log" | tr -d ' ')
 CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
 PKILL_LOG_CONTENT=$(cat "$STATE_DIR/pkill.log")
 AM_LOG_CONTENT=$(cat "$STATE_DIR/am.log")
 
 assert_eq "stage2 healthy run exits 0" "0" "$S2_RC"
-assert_eq "stage2 healthy run launches all 6 chroot commands (no duplicate supervisor)" "6" "$CHROOT_CALLS"
+assert_eq "stage2 healthy run launches only launch_keep.sh (1 chroot command)" "1" "$CHROOT_CALLS"
 assert_not_contains "stage2 healthy run does not launch duplicate deck_supervisor.py" "deck_supervisor.py" "$CHROOT_LOG_CONTENT"
-assert_contains "stage2 healthy run evicts hq_ftm" "-f hq_ftm" "$PKILL_LOG_CONTENT"
-assert_contains "stage2 healthy run starts deckkiosk activity" "com.local.deckkiosk/.MainActivity" "$AM_LOG_CONTENT"
+assert_not_contains "stage2 healthy run does not evict hq_ftm (owned by Stage 1 / supervisor)" "-f hq_ftm" "$PKILL_LOG_CONTENT"
+assert_not_contains "stage2 healthy run does not start deckkiosk activity (owned by supervisor)" "com.local.deckkiosk/.MainActivity" "$AM_LOG_CONTENT"
 assert_not_contains "stage2 healthy run uses \$CH instead of hardcoded /data/local/linux" "/data/local/linux" "$CHROOT_LOG_CONTENT"
 
-for _s2_expected in \
+for _s2_removed in \
   "/root/deck/lte/lte_watch.py" \
   "/root/deck/rf_collector.py" \
   "/root/deck/rf_watchdog.py" \
   "/root/deck/usb_pull.py" \
-  "/root/deck/lte_decode.py" \
-  "/root/deck/launch_keep.sh"; do
-  _s2_line=$(grep -- "$_s2_expected" "$STATE_DIR/chroot.log" | head -n 1)
-  assert_contains "stage2 chroot launches $_s2_expected using \$CH" "$CH /bin/sh -c" "$_s2_line"
-  assert_contains "stage2 chroot exports Linux PATH for $_s2_expected" "export PATH=/usr/bin:/bin:/usr/sbin:/sbin;" "$_s2_line"
+  "/root/deck/lte_decode.py"; do
+  assert_not_contains "stage2 does not launch supervisor-owned $_s2_removed" "$_s2_removed" "$CHROOT_LOG_CONTENT"
 done
+
+_s2_line=$(grep -- "/root/deck/launch_keep.sh" "$STATE_DIR/chroot.log" | head -n 1)
+assert_contains "stage2 chroot launches /root/deck/launch_keep.sh using \$CH" "$CH /bin/sh -c" "$_s2_line"
+assert_contains "stage2 chroot exports Linux PATH for /root/deck/launch_keep.sh" "export PATH=/usr/bin:/bin:/usr/sbin:/sbin;" "$_s2_line"
 
 LAUNCH_KEEP_CONTENT=$(cat "$REPO_ROOT/deck/launch_keep.sh")
 assert_contains "deck/launch_keep.sh exports Linux PATH" "export PATH=/usr/bin:/bin:/usr/sbin:/sbin" "$LAUNCH_KEEP_CONTENT"

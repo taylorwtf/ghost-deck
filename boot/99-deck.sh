@@ -30,6 +30,7 @@ BOOT_DAEMON_VERIFY_DELAY="${BOOT_DAEMON_VERIFY_DELAY:-1}"
 BOOT_HEALTH_FILE="${BOOT_HEALTH_FILE:-/data/adb/edge-core/boot-health.state}"
 BOOT_HEALTH_EXPECTED_UID="${BOOT_HEALTH_EXPECTED_UID:-0}"
 EDGE_CORE_DIR="${EDGE_CORE_DIR:-/data/adb/edge-core}"
+BOOT_LOCK_FILE="${BOOT_LOCK_FILE:-}"
 USB_PULL_AUTH_DIR="${USB_PULL_AUTH_DIR:-}"
 USB_PULL_TOKEN_FILE="${USB_PULL_TOKEN_FILE:-}"
 USB_PULL_LEGACY_TOKEN_FILE="${USB_PULL_LEGACY_TOKEN_FILE:-}"
@@ -1947,8 +1948,197 @@ configure_usb_input_current() {
   return 0
 }
 
+_BOOT_LOCK_MODE=""
+_BOOT_LOCK_ACTIVE_FILE=""
+_BOOT_LOCK_ACTIVE_DIR=""
+_BOOT_LOCK_ACTIVE_TOKEN=""
+
+acquire_boot_lock() {
+  _abl_file="${1:-${BOOT_LOCK_FILE:-${EDGE_CORE_DIR:-/data/adb/edge-core}/run/99-deck.lock}}"
+  _BOOT_LOCK_MODE=""
+  _BOOT_LOCK_ACTIVE_FILE=""
+  _BOOT_LOCK_ACTIVE_DIR=""
+  _BOOT_LOCK_ACTIVE_TOKEN=""
+  TRUST_ERR=""
+
+  if [ -z "$_abl_file" ]; then
+    TRUST_ERR="empty boot lock path"
+    return 1
+  fi
+
+  _abl_dir=$(dirname "$_abl_file")
+  if [ -L "$_abl_dir" ]; then
+    TRUST_ERR="boot lock directory $_abl_dir is a symlink"
+    return 1
+  fi
+  if [ ! -e "$_abl_dir" ]; then
+    _abl_parent=$(dirname "$_abl_dir")
+    if [ -L "$_abl_parent" ]; then
+      TRUST_ERR="boot lock parent $_abl_parent is a symlink"
+      return 1
+    fi
+    if ! ( umask 077 && mkdir -p "$_abl_dir" && chmod 700 "$_abl_dir" ) 2>/dev/null; then
+      TRUST_ERR="failed to create boot lock directory $_abl_dir"
+      return 1
+    fi
+  elif [ ! -d "$_abl_dir" ]; then
+    TRUST_ERR="boot lock directory $_abl_dir is not a directory"
+    return 1
+  else
+    chmod 700 "$_abl_dir" 2>/dev/null || true
+  fi
+
+  if [ -L "$_abl_dir" ] || [ ! -d "$_abl_dir" ]; then
+    TRUST_ERR="boot lock directory $_abl_dir is untrusted"
+    return 1
+  fi
+  if [ -L "$_abl_file" ]; then
+    TRUST_ERR="boot lock file $_abl_file is a symlink"
+    return 1
+  fi
+  if [ -e "$_abl_file" ] && [ ! -f "$_abl_file" ]; then
+    TRUST_ERR="boot lock file $_abl_file is not a regular file"
+    return 1
+  fi
+
+  if command -v flock >/dev/null 2>&1; then
+    _abl_old_umask=$(umask)
+    umask 077
+    if [ -L "$_abl_file" ]; then
+      umask "$_abl_old_umask"
+      TRUST_ERR="boot lock file $_abl_file is a symlink"
+      return 1
+    fi
+    if ! exec 9>>"$_abl_file" 2>/dev/null; then
+      umask "$_abl_old_umask"
+      TRUST_ERR="failed to open boot lock file $_abl_file"
+      return 1
+    fi
+    umask "$_abl_old_umask"
+    if [ -L "$_abl_file" ] || [ ! -f "$_abl_file" ]; then
+      exec 9>&-
+      TRUST_ERR="boot lock file $_abl_file is not a regular file"
+      return 1
+    fi
+    chmod 600 "$_abl_file" 2>/dev/null || true
+    if ! flock -n 9 2>/dev/null; then
+      exec 9>&-
+      return 2
+    fi
+    if [ ! -L "$_abl_file" ] && [ -f "$_abl_file" ]; then
+      ( umask 077 && printf '%s\n' "$$" > "$_abl_file" ) 2>/dev/null || true
+      chmod 600 "$_abl_file" 2>/dev/null || true
+    fi
+    _BOOT_LOCK_MODE="flock"
+    _BOOT_LOCK_ACTIVE_FILE="$_abl_file"
+    return 0
+  fi
+
+  # Fallback when flock binary is unavailable: atomic mkdir lock with PID/boot_id liveness check.
+  _abl_mdir="${_abl_file}.d"
+  if [ -L "$_abl_mdir" ]; then
+    TRUST_ERR="boot lock dir $_abl_mdir is a symlink"
+    return 1
+  fi
+  _abl_attempt=0
+  while true; do
+    if [ -L "$_abl_mdir" ]; then
+      TRUST_ERR="boot lock dir $_abl_mdir is a symlink"
+      return 1
+    fi
+    if mkdir "$_abl_mdir" 2>/dev/null; then
+      chmod 700 "$_abl_mdir" 2>/dev/null || true
+      _abl_mono=$(_rotate_now_mono) || _abl_mono="-"
+      _abl_tok=""
+      if [ -r /proc/sys/kernel/random/uuid ]; then
+        IFS= read -r _abl_tok < /proc/sys/kernel/random/uuid 2>/dev/null || true
+      fi
+      case "$_abl_tok" in
+        ''|*[!A-Za-z0-9._-]*) _abl_tok="$$.${_abl_mono:-0}" ;;
+      esac
+      _abl_boot=$(_rotate_boot_id) || _abl_boot="-"
+      ( umask 077 && [ ! -L "$_abl_mdir/owner" ] && printf '%s %s %s %s\n' "$$" "$_abl_mono" "$_abl_tok" "$_abl_boot" > "$_abl_mdir/owner" ) 2>/dev/null || true
+      chmod 600 "$_abl_mdir/owner" 2>/dev/null || true
+      if [ ! -L "$_abl_file" ]; then
+        ( umask 077 && printf '%s\n' "$$" > "$_abl_file" ) 2>/dev/null || true
+        chmod 600 "$_abl_file" 2>/dev/null || true
+      fi
+      _BOOT_LOCK_MODE="mkdir"
+      _BOOT_LOCK_ACTIVE_FILE="$_abl_file"
+      _BOOT_LOCK_ACTIVE_DIR="$_abl_mdir"
+      _BOOT_LOCK_ACTIVE_TOKEN="$_abl_tok"
+      return 0
+    fi
+
+    if [ -L "$_abl_mdir" ] || [ ! -d "$_abl_mdir" ]; then
+      TRUST_ERR="boot lock dir $_abl_mdir is not a directory"
+      return 1
+    fi
+
+    _abl_stale=0
+    if [ -f "$_abl_mdir/owner" ] && [ ! -L "$_abl_mdir/owner" ]; then
+      _abl_opid=""
+      _abl_ots=""
+      _abl_otok=""
+      _abl_oboot=""
+      _abl_oextra=""
+      if read -r _abl_opid _abl_ots _abl_otok _abl_oboot _abl_oextra < "$_abl_mdir/owner" 2>/dev/null || [ -n "$_abl_opid" ]; then
+        case "$_abl_oboot" in
+          ''|'-'|*[!A-Za-z0-9._-]*) ;;
+          *)
+            _abl_cboot=$(_rotate_boot_id) || _abl_cboot=""
+            if [ -n "$_abl_cboot" ] && [ "$_abl_oboot" != "$_abl_cboot" ]; then
+              _abl_stale=1
+            fi
+            ;;
+        esac
+        if [ "$_abl_stale" -eq 0 ] && [ -n "$_abl_opid" ]; then
+          _rotate_pid_is_alive "$_abl_opid"
+          if [ "$?" -eq 1 ]; then
+            _abl_stale=1
+          fi
+        fi
+      fi
+    fi
+
+    if [ "$_abl_stale" -eq 1 ] && [ "$_abl_attempt" -lt 3 ]; then
+      _abl_attempt=$((_abl_attempt + 1))
+      _abl_reclaim="${_abl_mdir}.reclaim.$$.${_abl_attempt}"
+      if mv "$_abl_mdir" "$_abl_reclaim" 2>/dev/null; then
+        rm -rf "$_abl_reclaim" 2>/dev/null || true
+        continue
+      fi
+    fi
+    return 2
+  done
+}
+
+release_boot_lock() {
+  if [ "$_BOOT_LOCK_MODE" = "flock" ]; then
+    exec 9>&- 2>/dev/null || true
+  elif [ "$_BOOT_LOCK_MODE" = "mkdir" ] && [ -n "$_BOOT_LOCK_ACTIVE_DIR" ]; then
+    _release_rotate_lock "$_BOOT_LOCK_ACTIVE_DIR" "$$" "$_BOOT_LOCK_ACTIVE_TOKEN"
+  fi
+  _BOOT_LOCK_MODE=""
+  _BOOT_LOCK_ACTIVE_FILE=""
+  _BOOT_LOCK_ACTIVE_DIR=""
+  _BOOT_LOCK_ACTIVE_TOKEN=""
+  return 0
+}
+
 main_loop() {
   export PATH=/system/bin:$PATH
+
+  _ml_lock_path="${BOOT_LOCK_FILE:-${EDGE_CORE_DIR:-/data/adb/edge-core}/run/99-deck.lock}"
+  acquire_boot_lock "$_ml_lock_path"
+  _ml_lock_rc=$?
+  if [ "$_ml_lock_rc" -eq 2 ]; then
+    boot_log "[BOOT] another 99-deck.sh instance holds $_ml_lock_path — exiting"
+    return 0
+  elif [ "$_ml_lock_rc" -ne 0 ]; then
+    boot_log "[BOOT] ERROR REFUSED boot lock ($_ml_lock_path): ${TRUST_ERR:-lock acquisition failed}"
+    return 1
+  fi
 
   boot_log "[BOOT] 99-deck.sh starting"
   configure_usb_input_current || true
@@ -2076,6 +2266,7 @@ main_loop() {
         _ml_wd_err=""
         if ! pgrep -f "/usr/bin/python3 -u /root/deck/deck_supervisor.py" >/dev/null 2>&1; then
           if verify_trusted_script "$DECK_DIR/deck_supervisor.py" 0; then
+            pkill -f hq_ftm >/dev/null 2>&1 || true
             if prepare_host_log; then
               if [ ! -e "$HOST_LOG" ]; then
                 ( umask 077 && : >> "$HOST_LOG" )
@@ -2222,8 +2413,10 @@ main_loop() {
 
     sleep "$_ml_loop_int"
   done
+  release_boot_lock
 }
 
 if [ "${DECK_BOOT_LIB_ONLY:-0}" != "1" ]; then
+  trap 'release_boot_lock' EXIT INT TERM
   main_loop
 fi

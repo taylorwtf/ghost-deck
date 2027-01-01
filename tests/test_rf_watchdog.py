@@ -81,6 +81,7 @@ class TestRfWatchdog(unittest.TestCase):
             "LTE_STATE": rf_watchdog.LTE_STATE,
             "MIB_OBS": rf_watchdog.MIB_OBS,
             "PAGING_OBS": rf_watchdog.PAGING_OBS,
+            "LOCK_PATH": rf_watchdog.LOCK_PATH,
             "ha_push": rf_watchdog.ha_push,
             "_hb": rf_watchdog._hb,
         }
@@ -95,6 +96,7 @@ class TestRfWatchdog(unittest.TestCase):
         rf_watchdog.LTE_STATE = self.lte_state_path
         rf_watchdog.MIB_OBS = self.mib_obs_path
         rf_watchdog.PAGING_OBS = self.paging_obs_path
+        rf_watchdog.LOCK_PATH = os.path.join(self.tmpdir, "run", "rf_watchdog.lock")
         rf_watchdog.ha_push = lambda *args, **kwargs: None
         rf_watchdog._hb = 0
         rf_watchdog.ALERT_T.clear()

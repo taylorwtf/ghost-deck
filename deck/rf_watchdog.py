@@ -3,7 +3,7 @@
 # Wi-Fi rules (LIVE now): NEW_BSSID, EVIL_TWIN (same SSID, diff BSSID, same/adjacent chan),
 # OPEN_CIPHER on named SSID. LTE rules (armed; active when sim=READY): UNSEEN_PCI_TAC,
 # RAT_DOWNGRADE, RSRP_DROP>15dB. BLE tracker rule dormant (STANDBY_STACK_LOCKED).
-import copy, json, math, os, queue, sqlite3, sys, threading, time, urllib.request
+import copy, errno, fcntl, json, math, os, queue, sqlite3, stat, sys, threading, time, urllib.request
 
 _DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 if _DECK_DIR and _DECK_DIR not in sys.path:
@@ -13,10 +13,11 @@ try:
 except ImportError:  # pragma: no cover - package import path
     from deck.rfdb_fleet import get_local_node_id, table_has_column
 try:
-    from state_io import RotatingJsonlWriter
+    from state_io import RotatingJsonlWriter, atomic_write_json
 except ImportError:  # pragma: no cover - package import path
-    from deck.state_io import RotatingJsonlWriter
+    from deck.state_io import RotatingJsonlWriter, atomic_write_json
 
+LOCK_PATH = "/root/deck/run/rf_watchdog.lock"
 DB = "/root/deck/rf.db"
 STATE = "/data/adb/edge-core/deck_state.json"
 BASE = "/root/deck/watchdog.json"
@@ -693,18 +694,23 @@ def run_cycle(base, alerts, dirty=False):
     if next_hb % 6 == 1:
         pending_pushes.append(("sensor.rfdeck_link", "LIVE", {"deck": "tb-x704v", "cycle": ts}))
     next_alerts = next_alerts[-200:]
-    tmp = OUT + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump({"ts": now(), "watch": "LIVE", "rules_active":
-                   ["NEW_BSSID", "EVIL_TWIN", "OPEN_CIPHER",
-                    "LTE:CELLWATCH_ACTIVE" if cells else "LTE:ARMED_NO_SIM"],
-                   "alerts": next_alerts[-50:], "baseline_bssids": len(next_base["bssids"])}, f)
-    os.replace(tmp, OUT)
+    atomic_write_json(
+        OUT,
+        {
+            "ts": now(),
+            "watch": "LIVE",
+            "rules_active": [
+                "NEW_BSSID",
+                "EVIL_TWIN",
+                "OPEN_CIPHER",
+                "LTE:CELLWATCH_ACTIVE" if cells else "LTE:ARMED_NO_SIM",
+            ],
+            "alerts": next_alerts[-50:],
+            "baseline_bssids": len(next_base["bssids"]),
+        },
+    )
     if next_dirty:
-        tmp = BASE + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(next_base, f)
-        os.replace(tmp, BASE)
+        atomic_write_json(BASE, next_base)
     if reset_stat is not None:
         try:
             cur_stat = os.stat(WD_RESET)
@@ -722,25 +728,76 @@ def run_cycle(base, alerts, dirty=False):
     return next_base, next_alerts, next_dirty
 
 
-def main():
-    base, dirty = load_base()
-    alerts = load_alerts()
-    consec_errs = 0
-    while True:
+def acquire_lock(lock_path=None):
+    """Acquire a non-blocking kernel flock on lock_path and write the current PID."""
+    path = lock_path or os.environ.get("RF_WATCHDOG_LOCK_PATH", LOCK_PATH)
+    lock_dir = os.path.dirname(path)
+    if lock_dir:
+        if os.path.islink(lock_dir):
+            raise OSError(errno.ELOOP, "Refusing symlink lock directory", lock_dir)
+        os.makedirs(lock_dir, mode=0o700, exist_ok=True)
+        if os.path.islink(lock_dir):
+            raise OSError(errno.ELOOP, "Refusing symlink lock directory", lock_dir)
+        os.chmod(lock_dir, 0o700)
+
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "Refusing non-regular lockfile", path)
+        os.fchmod(fd, 0o600)
         try:
-            base, alerts, _ = run_cycle(base, alerts, dirty=dirty)
-            dirty = False
-            consec_errs = 0
-            delay = CYCLE
-        except Exception as exc:
-            consec_errs += 1
-            delay = min(LOOP_BACKOFF_MAX, LOOP_BACKOFF_BASE * (2 ** (consec_errs - 1)))
-            print(
-                f"{now()} rf_watchdog cycle error ({type(exc).__name__}): {exc}; retrying in {delay:.1f}s",
-                file=sys.stderr,
-                flush=True,
-            )
-        time.sleep(delay)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                os.close(fd)
+                return None
+            raise
+
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, ("%d\n" % os.getpid()).encode("ascii"))
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def main(lock_path=None):
+    target_lock = lock_path or os.environ.get("RF_WATCHDOG_LOCK_PATH", LOCK_PATH)
+    try:
+        lock_fd = acquire_lock(target_lock)
+    except OSError as exc:
+        print(
+            f"[rf_watchdog] failed to open lockfile {target_lock}: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+        sys.exit(1)
+    if lock_fd is None:
+        print(f"[rf_watchdog] another instance holds {target_lock} — exiting", flush=True)
+        sys.exit(0)
+    try:
+        base, dirty = load_base()
+        alerts = load_alerts()
+        consec_errs = 0
+        while True:
+            try:
+                base, alerts, _ = run_cycle(base, alerts, dirty=dirty)
+                dirty = False
+                consec_errs = 0
+                delay = CYCLE
+            except Exception as exc:
+                consec_errs += 1
+                delay = min(LOOP_BACKOFF_MAX, LOOP_BACKOFF_BASE * (2 ** (consec_errs - 1)))
+                print(
+                    f"{now()} rf_watchdog cycle error ({type(exc).__name__}): {exc}; retrying in {delay:.1f}s",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            time.sleep(delay)
+    finally:
+        os.close(lock_fd)
 
 if __name__ == "__main__":
     main()

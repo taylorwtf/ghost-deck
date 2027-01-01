@@ -27,7 +27,9 @@ class TestRfCollectorRetention(unittest.TestCase):
         self.tmpdir = tempfile.mkdtemp(prefix="rf_collector_retention_")
         self.db_path = os.path.join(self.tmpdir, "rf.db")
         self._orig_db = rf_collector.DB
+        self._orig_lock = rf_collector.LOCK_PATH
         rf_collector.DB = self.db_path
+        rf_collector.LOCK_PATH = os.path.join(self.tmpdir, "run", "rf_collector.lock")
         self.db = rf_collector.db_init()
 
     def tearDown(self):
@@ -36,6 +38,7 @@ class TestRfCollectorRetention(unittest.TestCase):
         except Exception:
             pass
         rf_collector.DB = self._orig_db
+        rf_collector.LOCK_PATH = self._orig_lock
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def _index_names(self):

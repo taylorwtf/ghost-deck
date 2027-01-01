@@ -707,14 +707,14 @@ S2_OUT=$(
   sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
 )
 S2_RC=$?
-wait_for_lines "$STATE_DIR/chroot.log" 6 || true
+wait_for_lines "$STATE_DIR/chroot.log" 1 || true
 CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
 
 assert_eq "stage2 with running deck_supervisor.py exits 0" "0" "$S2_RC"
 assert_not_contains "stage2 skips launching duplicate deck_supervisor.py" "deck_supervisor.py" "$CHROOT_LOG_CONTENT"
-assert_eq "stage2 launches only the 6 missing chroot commands" "6" "$(wc -l < "$STATE_DIR/chroot.log" | tr -d ' ')"
-assert_contains "stage2 still launches missing lte_watch.py" "lte_watch.py" "$CHROOT_LOG_CONTENT"
-assert_contains "stage2 still launches missing rf_collector.py" "rf_collector.py" "$CHROOT_LOG_CONTENT"
+assert_eq "stage2 launches only launch_keep.sh (1 chroot command)" "1" "$(wc -l < "$STATE_DIR/chroot.log" | tr -d ' ')"
+assert_not_contains "stage2 does not launch supervisor-owned lte_watch.py" "lte_watch.py" "$CHROOT_LOG_CONTENT"
+assert_not_contains "stage2 does not launch supervisor-owned rf_collector.py" "rf_collector.py" "$CHROOT_LOG_CONTENT"
 assert_contains "stage2 still launches missing launch_keep.sh" "launch_keep.sh" "$CHROOT_LOG_CONTENT"
 teardown_case
 
@@ -780,7 +780,7 @@ S2_OUT=$(
   sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
 )
 S2_RC=$?
-wait_for_lines "$STATE_DIR/chroot.log" 6 || true
+wait_for_lines "$STATE_DIR/chroot.log" 1 || true
 
 assert_eq "Stage 2 completion exits 0" "0" "$S2_RC"
 assert_eq "Stage 2 completion writes HEALTHY to stage2-health.state" "HEALTHY" "$(get_health_field "$STAGE2_HEALTH_FILE" status)"
@@ -792,11 +792,11 @@ teardown_case
 # ==============================================================================
 # 11. stage2-service.sh: refused daemon launches report DEGRADED
 # ==============================================================================
-# 11a. Single refused daemon (rf_watchdog)
+# 11a. Single refused Stage 2 launch (launch_keep.sh symlink)
 setup_stage2_case "stage2_refuse_single_daemon"
-rm -f "$DECK_DIR/rf_watchdog.py"
-printf '#!/bin/sh\n' > "$CASE_DIR/decoy.py"
-ln -s "$CASE_DIR/decoy.py" "$DECK_DIR/rf_watchdog.py"
+rm -f "$DECK_DIR/launch_keep.sh"
+printf '#!/bin/sh\n' > "$CASE_DIR/decoy.sh"
+ln -s "$CASE_DIR/decoy.sh" "$DECK_DIR/launch_keep.sh"
 
 S2_OUT=$(
   STAGE2_NO_EXEC_LOG=1 \
@@ -817,23 +817,16 @@ S2_OUT=$(
   WIFI_SOCKETS_DST="$WIFI_DST" \
   sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
 )
-wait_for_lines "$STATE_DIR/chroot.log" 5 || true
 
 assert_eq "single refused daemon writes phase=stage2_daemons" "stage2_daemons" "$(get_health_field "$STAGE2_HEALTH_FILE" phase)"
 assert_eq "single refused daemon writes status=DEGRADED" "DEGRADED" "$(get_health_field "$STAGE2_HEALTH_FILE" status)"
 assert_eq "single refused daemon records consecutive_failures=1" "1" "$(get_health_field "$STAGE2_HEALTH_FILE" consecutive_failures)"
-assert_contains "single refused daemon records rf_watchdog in last_error" "rf_watchdog" "$(get_health_field "$STAGE2_HEALTH_FILE" last_error)"
+assert_contains "single refused daemon records launch_keep.sh in last_error" "launch_keep.sh" "$(get_health_field "$STAGE2_HEALTH_FILE" last_error)"
 teardown_case
 
-# 11b. All 6 Stage 2 launches refused
+# 11b. World-writable Stage 2 launch refused (and core daemons not launched by Stage 2)
 setup_stage2_case "stage2_refuse_all_daemons"
-chmod 777 \
-  "$DECK_DIR/lte/lte_watch.py" \
-  "$DECK_DIR/rf_collector.py" \
-  "$DECK_DIR/rf_watchdog.py" \
-  "$DECK_DIR/usb_pull.py" \
-  "$DECK_DIR/lte_decode.py" \
-  "$DECK_DIR/launch_keep.sh"
+chmod 777 "$DECK_DIR/launch_keep.sh"
 
 S2_OUT=$(
   STAGE2_NO_EXEC_LOG=1 \
@@ -858,10 +851,9 @@ S2_OUT=$(
 S2_ALL_ERR=$(get_health_field "$STAGE2_HEALTH_FILE" last_error)
 assert_eq "all refused daemons writes phase=stage2_daemons" "stage2_daemons" "$(get_health_field "$STAGE2_HEALTH_FILE" phase)"
 assert_eq "all refused daemons writes status=DEGRADED" "DEGRADED" "$(get_health_field "$STAGE2_HEALTH_FILE" status)"
-assert_eq "all refused daemons records consecutive_failures=6" "6" "$(get_health_field "$STAGE2_HEALTH_FILE" consecutive_failures)"
-for _t in lte_watch rf_collector rf_watchdog usb_pull lte_decode launch_keep.sh; do
-  assert_contains "all refused daemons last_error includes $_t" "$_t" "$S2_ALL_ERR"
-done
+assert_eq "all refused daemons records consecutive_failures=1" "1" "$(get_health_field "$STAGE2_HEALTH_FILE" consecutive_failures)"
+assert_contains "all refused daemons last_error includes launch_keep.sh" "launch_keep.sh" "$S2_ALL_ERR"
+assert_eq "all refused daemons invokes chroot 0 times" "0" "$(wc -l < "$STATE_DIR/chroot.log" | tr -d ' ')"
 teardown_case
 
 # ==============================================================================
@@ -1818,8 +1810,9 @@ PKILL_LOG=$(cat "$STATE_DIR/pkill.log")
 assert_contains "trusted restart_chroot stops deck_supervisor.py by exact command" "-f /usr/bin/python3 -u /root/deck/deck_supervisor.py" "$PKILL_LOG"
 assert_contains "trusted restart_chroot stops deck_server.py by exact command" "-f /usr/bin/python3 -u /root/deck/deck_server.py" "$PKILL_LOG"
 assert_contains "trusted restart_chroot stops sshd -p 2222 by exact command" "-f sshd -p 2222" "$PKILL_LOG"
-PKILL_LINES=$(wc -l < "$STATE_DIR/pkill.log" | tr -d ' ')
-assert_eq "trusted restart_chroot invokes pkill exactly once per daemon (3 total)" "3" "$PKILL_LINES"
+assert_contains "Stage 1 evicts hq_ftm before launching deck_supervisor.py" "-f hq_ftm" "$PKILL_LOG"
+PKILL_DAEMON_LINES=$(grep -v -- '^-f hq_ftm$' "$STATE_DIR/pkill.log" | wc -l | tr -d ' ')
+assert_eq "trusted restart_chroot invokes daemon teardown pkill exactly once per daemon (3 total)" "3" "$PKILL_DAEMON_LINES"
 
 PROC_MOUNT_CALLS=$(grep -c "^$CH/proc$" "$STATE_DIR/mount.log" || true)
 assert_eq "trusted restart_chroot runs prep() and repairs missing /proc mount" "2" "$PROC_MOUNT_CALLS"
@@ -1887,8 +1880,8 @@ BOOT_MAX_LOOPS=2
 
 main_loop 2>/dev/null
 
-PKILL_LINES=$(wc -l < "$STATE_DIR/pkill.log" | tr -d ' ')
-assert_eq "symlinked restart_chroot.req invokes pkill 0 times" "0" "$PKILL_LINES"
+PKILL_DAEMON_LINES=$(grep -v -- '^-f hq_ftm$' "$STATE_DIR/pkill.log" | wc -l | tr -d ' ')
+assert_eq "symlinked restart_chroot.req invokes daemon teardown pkill 0 times" "0" "$PKILL_DAEMON_LINES"
 WD_LAUNCHES=$(grep -c "deck_supervisor.py" "$STATE_DIR/chroot.log" || true)
 SSHD_LAUNCHES=$(grep -c "sshd -p 2222" "$STATE_DIR/chroot.log" || true)
 assert_eq "symlinked restart_chroot.req leaves deck_supervisor.py untouched (1 initial launch)" "1" "$WD_LAUNCHES"
@@ -1946,8 +1939,8 @@ BOOT_MAX_LOOPS=2
 
 main_loop 2>/dev/null
 
-PKILL_LINES=$(wc -l < "$STATE_DIR/pkill.log" | tr -d ' ')
-assert_eq "world-writable restart_chroot.req invokes pkill 0 times" "0" "$PKILL_LINES"
+PKILL_DAEMON_LINES=$(grep -v -- '^-f hq_ftm$' "$STATE_DIR/pkill.log" | wc -l | tr -d ' ')
+assert_eq "world-writable restart_chroot.req invokes daemon teardown pkill 0 times" "0" "$PKILL_DAEMON_LINES"
 KMSG_CONTENT=$(cat "$KMSG")
 assert_contains "world-writable restart_chroot.req logs trust refusal" "REFUSED restart_chroot request:" "$KMSG_CONTENT"
 assert_contains "world-writable restart_chroot.req refusal mentions unsafe mode" "unsafe mode" "$KMSG_CONTENT"
@@ -2018,12 +2011,101 @@ BOOT_MAX_LOOPS=2
 
 main_loop 2>/dev/null
 
-PKILL_LINES=$(wc -l < "$STATE_DIR/pkill.log" | tr -d ' ')
-assert_eq "non-root restart_chroot.req invokes pkill 0 times" "0" "$PKILL_LINES"
+PKILL_DAEMON_LINES=$(grep -v -- '^-f hq_ftm$' "$STATE_DIR/pkill.log" | wc -l | tr -d ' ')
+assert_eq "non-root restart_chroot.req invokes daemon teardown pkill 0 times" "0" "$PKILL_DAEMON_LINES"
 KMSG_CONTENT=$(cat "$KMSG")
 assert_contains "non-root restart_chroot.req logs trust refusal" "REFUSED restart_chroot request:" "$KMSG_CONTENT"
 assert_contains "non-root restart_chroot.req refusal mentions expected 0" "expected 0" "$KMSG_CONTENT"
 assert_eq "non-root restart_chroot.req leaves health HEALTHY" "HEALTHY" "$(get_health_field "$BOOT_HEALTH_FILE" status)"
+teardown_case
+
+# ==============================================================================
+# 18. 99-deck.sh host-side singleton lock (permissions, contention, symlinks)
+# ==============================================================================
+# 18a. Acquiring lock creates 0700 dir and 0600 lockfile; second instance exits 0 without running loop
+setup_case "stage1_singleton_lock_contention"
+cat > "$PROC_MOUNTS" <<EOF
+proc $CH/proc proc rw 0 0
+tmpfs $CH/dev tmpfs rw 0 0
+devpts $CH/dev/pts devpts rw 0 0
+tmpfs $CH/data/misc/wifi/sockets tmpfs rw 0 0
+EOF
+
+S1_LOCK_DIR="$EDGE_CORE_DIR/run"
+S1_LOCK_FILE="$S1_LOCK_DIR/99-deck.lock"
+mkdir -p "$S1_LOCK_DIR"
+chmod 700 "$S1_LOCK_DIR"
+: > "$S1_LOCK_FILE"
+chmod 600 "$S1_LOCK_FILE"
+
+# Hold exclusive flock on S1_LOCK_FILE in a background helper process
+S1_HOLDER_READY="$STATE_DIR/holder_ready"
+S1_HOLDER_STOP="$STATE_DIR/holder_stop"
+python3 - "$S1_LOCK_FILE" "$S1_HOLDER_READY" "$S1_HOLDER_STOP" <<'PY' &
+import fcntl, os, sys, time
+lock_path, ready_path, stop_path = sys.argv[1], sys.argv[2], sys.argv[3]
+fd = os.open(lock_path, os.O_RDWR)
+fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+with open(ready_path, "w") as fh:
+    fh.write("ready\n")
+deadline = time.time() + 10.0
+while time.time() < deadline and not os.path.exists(stop_path):
+    time.sleep(0.05)
+os.close(fd)
+PY
+S1_HOLDER_PID=$!
+_wait_i=0
+while [ ! -f "$S1_HOLDER_READY" ] && [ "$_wait_i" -lt 40 ]; do
+  /bin/sleep 0.05
+  _wait_i=$((_wait_i + 1))
+done
+
+BOOT_LOCK_FILE="$S1_LOCK_FILE"
+BOOT_MAX_LOOPS=1
+main_loop 2>/dev/null
+S1_CONTEND_RC=$?
+: > "$S1_HOLDER_STOP"
+wait "$S1_HOLDER_PID" 2>/dev/null || true
+
+assert_eq "contended 99-deck.sh main_loop exits 0" "0" "$S1_CONTEND_RC"
+assert_eq "contended 99-deck.sh does not invoke chroot" "0" "$(wc -l < "$STATE_DIR/chroot.log" | tr -d ' ')"
+assert_contains "contended 99-deck.sh logs duplicate instance message" "another 99-deck.sh instance holds" "$(cat "$KMSG")"
+
+# Once released, acquiring lock creates/keeps 0700 dir and 0600 file and runs normally
+rm -rf "$S1_LOCK_DIR"
+BOOT_LOCK_FILE="$S1_LOCK_FILE"
+BOOT_MAX_LOOPS=1
+main_loop 2>/dev/null
+S1_OK_RC=$?
+assert_eq "uncontended 99-deck.sh main_loop exits 0" "0" "$S1_OK_RC"
+assert_eq "99-deck.sh creates lock dir with mode 700" "700" "$("$REAL_STAT" -c '%a' "$S1_LOCK_DIR")"
+assert_eq "99-deck.sh creates lockfile with mode 600" "600" "$("$REAL_STAT" -c '%a' "$S1_LOCK_FILE")"
+teardown_case
+
+# 18b. Symlinked lockfile and symlinked lock dir are refused without clobbering canary
+setup_case "stage1_singleton_lock_symlink_refused"
+S1_CANARY="$STATE_DIR/lock_canary.txt"
+printf 'CANARY-DO-NOT-CLOBBER\n' > "$S1_CANARY"
+mkdir -p "$EDGE_CORE_DIR/run"
+chmod 700 "$EDGE_CORE_DIR/run"
+ln -s "$S1_CANARY" "$EDGE_CORE_DIR/run/99-deck.lock"
+
+BOOT_LOCK_FILE="$EDGE_CORE_DIR/run/99-deck.lock"
+BOOT_MAX_LOOPS=1
+main_loop 2>/dev/null
+S1_SYM_RC=$?
+assert_eq "symlinked 99-deck.lock fails closed with rc=1" "1" "$S1_SYM_RC"
+assert_eq "symlinked 99-deck.lock leaves canary untouched" "CANARY-DO-NOT-CLOBBER" "$(cat "$S1_CANARY")"
+assert_eq "symlinked 99-deck.lock does not invoke chroot" "0" "$(wc -l < "$STATE_DIR/chroot.log" | tr -d ' ')"
+
+rm -rf "$EDGE_CORE_DIR/run"
+mkdir -p "$STATE_DIR/real_run"
+ln -s "$STATE_DIR/real_run" "$EDGE_CORE_DIR/run"
+BOOT_LOCK_FILE="$EDGE_CORE_DIR/run/99-deck.lock"
+main_loop 2>/dev/null
+S1_SYMDIR_RC=$?
+assert_eq "symlinked 99-deck lock dir fails closed with rc=1" "1" "$S1_SYMDIR_RC"
+assert_eq "symlinked 99-deck lock dir does not invoke chroot" "0" "$(wc -l < "$STATE_DIR/chroot.log" | tr -d ' ')"
 teardown_case
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
