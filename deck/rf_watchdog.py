@@ -4,6 +4,7 @@
 # OPEN_CIPHER on named SSID. LTE rules (armed; active when sim=READY): UNSEEN_PCI_TAC,
 # RAT_DOWNGRADE, RSRP_DROP>15dB. BLE tracker rule dormant (STANDBY_STACK_LOCKED).
 import copy, json, math, os, queue, sqlite3, sys, threading, time, urllib.request
+from datetime import datetime
 
 _DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 if _DECK_DIR and _DECK_DIR not in sys.path:
@@ -126,8 +127,11 @@ def fresh(rule, key, cool=900, alert_t=None):
     import hashlib
     target = ALERT_T if alert_t is None else alert_t
     k = rule + "|" + hashlib.sha1(str(key).encode()).hexdigest()[:12]
-    t = time.time()
-    if t - target.get(k, 0) < cool:
+    t = time.monotonic()
+    expired = [ek for ek, et in target.items() if t - et >= cool]
+    for ek in expired:
+        del target[ek]
+    if k in target:
         return False
     target[k] = t
     return True
@@ -141,7 +145,7 @@ def _same_file_stat(st1, st2):
         and st1.st_size == st2.st_size
     )
 
-def now(): return time.strftime("%FT%T%z")
+def now(): return datetime.now().astimezone().isoformat(timespec="milliseconds")
 
 
 def format_ledger_alert(alert):
