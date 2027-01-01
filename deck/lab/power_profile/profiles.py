@@ -67,6 +67,10 @@ from deck.lab.power_profile.probe import (
     run_capability_probe,
     sample_telemetry,
 )
+from deck.lab.power_profile.safety import (
+    SafetyMonitor,
+    SafetyThresholds,
+)
 
 # Profile preference tables (first available governor in kernel list wins)
 PROFILE_SPECS: Dict[str, Dict[str, Any]] = {
@@ -597,6 +601,7 @@ class PowerProfileSession:
         access_fn: Callable[[str, int], bool] = os.access,
         write_fn: Callable[[str, str], Tuple[bool, Optional[str]]] = safe_write_text,
         install_signals: bool = True,
+        safety_thresholds: Optional[SafetyThresholds] = None,
     ) -> None:
         if profile not in PROFILES:
             raise ValueError(f"Unsupported profile {profile!r}; expected one of {PROFILES}")
@@ -635,6 +640,7 @@ class PowerProfileSession:
         self.access_fn = access_fn
         self.write_fn = write_fn
         self.install_signals = install_signals
+        self.safety_thresholds = safety_thresholds
 
         self._restore_lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -918,9 +924,12 @@ class PowerProfileSession:
             sample_count = 0
             mw_deltas: List[float] = []
             temp_deltas: List[float] = []
+            safety_monitor = SafetyMonitor(thresholds=self.safety_thresholds)
+            safety_trip_info: Optional[Dict[str, Any]] = None
 
             while not self._stop_event.is_set():
                 snap = sample_telemetry(sys_root=self.sys_root)
+                safety_eval = safety_monitor.evaluate(telemetry=snap)
                 delta_mw = _compute_delta(snap["mW"], baseline_telemetry["mW"])
                 delta_temp = _compute_delta(
                     snap["max_temp_c"], baseline_telemetry["max_temp_c"]
@@ -940,6 +949,9 @@ class PowerProfileSession:
                             "delta_mW": delta_mw,
                             "max_temp_c": snap["max_temp_c"],
                             "delta_max_temp_c": delta_temp,
+                            "voltage_mv": safety_eval.voltage_mv,
+                            "battery_temp_c": safety_eval.battery_temp_c,
+                            "safety_tripped": safety_eval.tripped,
                             "cpu_governors": snap["cpu_governors"],
                             "devfreq_governors": snap["devfreq_governors"],
                             "utc": snap["utc"],
@@ -948,6 +960,43 @@ class PowerProfileSession:
                 except OSError:
                     pass
                 sample_count += 1
+
+                if safety_eval.tripped:
+                    trip_reason = safety_eval.primary_reason or "unknown"
+                    trigger = f"safety_trip:{trip_reason}"
+                    self._exit_reason = trigger
+                    safety_trip_info = {
+                        "reason": trip_reason,
+                        "reasons": list(safety_eval.reasons),
+                        "trigger": trigger,
+                        "sample_index": sample_count - 1,
+                        "utc": snap["utc"],
+                        "evaluation": safety_eval.to_dict(),
+                    }
+                    self.restore_baseline(trigger=trigger)
+                    try:
+                        append_jsonl(
+                            self.log_path,
+                            {
+                                "event": "safety_trip",
+                                "profile": self.profile,
+                                "trigger": trigger,
+                                "reason": trip_reason,
+                                "reasons": list(safety_eval.reasons),
+                                "sample_index": sample_count - 1,
+                                "voltage_mv": safety_eval.voltage_mv,
+                                "dv_drop_mv": safety_eval.dv_drop_mv,
+                                "battery_temp_c": safety_eval.battery_temp_c,
+                                "soc_temp_c": safety_eval.soc_temp_c,
+                                "battery_health": safety_eval.battery_health,
+                                "usb_online": safety_eval.usb_online,
+                                "details": safety_eval.details,
+                                "utc": snap["utc"],
+                            },
+                        )
+                    except OSError:
+                        pass
+                    break
 
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -980,6 +1029,9 @@ class PowerProfileSession:
                     if temp_deltas
                     else None
                 ),
+                "safety_tripped": safety_trip_info is not None,
+                "safety_trip": safety_trip_info,
+                "safety_summary": safety_monitor.summary(),
                 "restore": restore_res,
             }
         finally:
