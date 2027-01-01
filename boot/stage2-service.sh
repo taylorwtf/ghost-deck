@@ -426,118 +426,135 @@ _s2_log() {
 
 TRUST_ERR="${TRUST_ERR:-}"
 
-_s2_get_uid() {
-  _path="$1"
-  _out=$(stat -c '%u' "$_path" 2>/dev/null) || _out=$(stat -f '%u' "$_path" 2>/dev/null) || return 1
-  case "$_out" in
-    ''|*[!0-9]*) return 1 ;;
+# Fail-closed loader for canonical shared POSIX trust library (boot/lib-trust.sh).
+_s2_load_trust_lib() {
+  _tl_cand=""
+  if [ -n "${TRUST_LIB:-}" ]; then
+    _tl_cand="$TRUST_LIB"
+  else
+    _tl_sdir=""
+    case "$0" in
+      */*) _tl_sdir=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd) ;;
+    esac
+    _tl_pdir=""
+    if [ -z "$_tl_sdir" ] && [ -n "${1:-}" ]; then
+      case "$1" in
+        /*) _tl_pdir=$(dirname -- "$1") ;;
+      esac
+    fi
+    _tl_lib_pwd=""
+    if [ "${DECK_STAGE2_LIB_ONLY:-0}" = "1" ] || [ "${LIB_ONLY:-0}" = "1" ]; then
+      _tl_lib_pwd="${PWD:-}"
+    fi
+    for _tl_try in \
+      "${_tl_sdir:+$_tl_sdir/lib-trust.sh}" \
+      "/data/adb/lib-trust.sh" \
+      "/data/adb/service.d/lib-trust.sh" \
+      "${REPO_ROOT:+$REPO_ROOT/boot/lib-trust.sh}" \
+      "${_tl_sdir:+$(dirname -- "$_tl_sdir")/boot/lib-trust.sh}" \
+      "${_tl_pdir:+$_tl_pdir/lib-trust.sh}" \
+      "${_tl_lib_pwd:+$_tl_lib_pwd/boot/lib-trust.sh}"
+    do
+      [ -n "$_tl_try" ] || continue
+      if [ -e "$_tl_try" ] || [ -L "$_tl_try" ]; then
+        _tl_cand="$_tl_try"
+        break
+      fi
+    done
+  fi
+
+  if [ -z "$_tl_cand" ]; then
+    TRUST_ERR="shared trust library lib-trust.sh not found"
+    return 1
+  fi
+  case "$_tl_cand" in
+    /*) ;;
+    *)
+      TRUST_ERR="trust library $_tl_cand is not an absolute path"
+      return 1
+      ;;
   esac
-  printf '%s\n' "$_out"
+  _tl_dir=$(dirname -- "$_tl_cand")
+  if [ -L "$_tl_dir" ] || [ ! -d "$_tl_dir" ]; then
+    TRUST_ERR="trust library parent $_tl_dir is missing or a symlink"
+    return 1
+  fi
+  if [ -L "$_tl_cand" ] || [ ! -f "$_tl_cand" ] || [ ! -r "$_tl_cand" ]; then
+    TRUST_ERR="trust library $_tl_cand is missing, unreadable, or a symlink"
+    return 1
+  fi
+
+  _tl_exp_uids=""
+  if [ -n "${TRUST_LIB_EXPECTED_UID:-}" ]; then
+    _tl_exp_uids="$TRUST_LIB_EXPECTED_UID"
+  else
+    _tl_cur_uid=$(id -u 2>/dev/null || printf '0')
+    case "$_tl_cur_uid" in
+      ''|*[!0-9]*|0) _tl_exp_uids="0" ;;
+      *) _tl_exp_uids="0 $_tl_cur_uid" ;;
+    esac
+  fi
+
+  for _tl_chk in "$_tl_dir" "$_tl_cand"; do
+    _tl_u=$(stat -c '%u' "$_tl_chk" 2>/dev/null) || _tl_u=$(stat -f '%u' "$_tl_chk" 2>/dev/null) || {
+      TRUST_ERR="failed to stat uid for trust library path $_tl_chk"
+      return 1
+    }
+    _tl_uid_ok=0
+    for _tl_au in $_tl_exp_uids; do
+      if [ "$_tl_u" = "$_tl_au" ]; then
+        _tl_uid_ok=1
+        break
+      fi
+    done
+    if [ "$_tl_uid_ok" -ne 1 ]; then
+      TRUST_ERR="trust library path $_tl_chk owned by uid $_tl_u (expected $_tl_exp_uids)"
+      return 1
+    fi
+    _tl_m=$(stat -c '%a' "$_tl_chk" 2>/dev/null) || _tl_m=$(stat -f '%Lp' "$_tl_chk" 2>/dev/null) || {
+      TRUST_ERR="failed to stat mode for trust library path $_tl_chk"
+      return 1
+    }
+    case "$_tl_m" in
+      ''|*[!0-7]*)
+        TRUST_ERR="trust library path $_tl_chk has invalid mode $_tl_m"
+        return 1
+        ;;
+    esac
+    case "00$_tl_m" in
+      *[2367]?|*[2367])
+        TRUST_ERR="trust library path $_tl_chk has unsafe mode $_tl_m (group/world-writable)"
+        return 1
+        ;;
+    esac
+  done
+
+  # shellcheck source=./lib-trust.sh
+  . "$_tl_cand"
+}
+
+if [ -n "${TRUST_LIB:-}" ] || ! command -v mode_has_group_or_world_write >/dev/null 2>&1 || ! command -v verify_trusted_dir >/dev/null 2>&1 || ! command -v verify_trusted_file >/dev/null 2>&1 || ! command -v verify_trusted_log >/dev/null 2>&1 || ! command -v get_uid >/dev/null 2>&1 || ! command -v get_mode >/dev/null 2>&1; then
+  if ! _s2_load_trust_lib "${1:-}"; then
+    stage2_kmsg_log "[STAGE2] REFUSED: ${TRUST_ERR:-trust library unavailable}"
+    printf '[STAGE2] REFUSED: %s\n' "${TRUST_ERR:-trust library unavailable}" >&2
+    return 1 2>/dev/null || exit 1
+  fi
+fi
+
+_s2_get_uid() {
+  get_uid "$1"
 }
 
 _s2_get_mode() {
-  _path="$1"
-  _out=$(stat -c '%a' "$_path" 2>/dev/null) || _out=$(stat -f '%Lp' "$_path" 2>/dev/null) || return 1
-  case "$_out" in
-    ''|*[!0-7]*) return 1 ;;
-  esac
-  printf '%s\n' "$_out"
+  get_mode "$1"
 }
 
 _s2_verify_trusted_dir() {
-  _dir="$1"
-  _expected_uid="${2:-0}"
-  TRUST_ERR=""
-
-  if [ -z "$_dir" ]; then
-    TRUST_ERR="empty directory path"
-    return 1
-  fi
-  if [ -L "$_dir" ]; then
-    TRUST_ERR="directory $_dir is a symlink"
-    return 1
-  fi
-  if [ ! -d "$_dir" ]; then
-    TRUST_ERR="directory $_dir does not exist"
-    return 1
-  fi
-
-  _uid=$(_s2_get_uid "$_dir") || {
-    TRUST_ERR="failed to stat uid for directory $_dir"
-    return 1
-  }
-  if [ "$_uid" != "$_expected_uid" ]; then
-    TRUST_ERR="directory $_dir owned by uid $_uid (expected $_expected_uid)"
-    return 1
-  fi
-
-  _mode=$(_s2_get_mode "$_dir") || {
-    TRUST_ERR="failed to stat mode for directory $_dir"
-    return 1
-  }
-  case "$_mode" in
-    *[2367]?|*[2367])
-      TRUST_ERR="directory $_dir has unsafe mode $_mode (group/world-writable)"
-      return 1
-      ;;
-  esac
-
-  return 0
+  verify_trusted_dir "$1" "${2:-0}"
 }
 
 _s2_verify_trusted_file() {
-  _file="$1"
-  _expected_uid="${2:-0}"
-  TRUST_ERR=""
-
-  if [ -z "$_file" ]; then
-    TRUST_ERR="empty file path"
-    return 1
-  fi
-  case "$_file" in
-    /*) ;;
-    *)
-      TRUST_ERR="file $_file is not an absolute path"
-      return 1
-      ;;
-  esac
-
-  _parent=$(dirname "$_file")
-  if ! _s2_verify_trusted_dir "$_parent" "$_expected_uid"; then
-    TRUST_ERR="parent $TRUST_ERR"
-    return 1
-  fi
-
-  if [ -L "$_file" ]; then
-    TRUST_ERR="file $_file is a symlink"
-    return 1
-  fi
-  if [ ! -f "$_file" ]; then
-    TRUST_ERR="file $_file is not a regular file"
-    return 1
-  fi
-
-  _uid=$(_s2_get_uid "$_file") || {
-    TRUST_ERR="failed to stat uid for file $_file"
-    return 1
-  }
-  if [ "$_uid" != "$_expected_uid" ]; then
-    TRUST_ERR="file $_file owned by uid $_uid (expected $_expected_uid)"
-    return 1
-  fi
-
-  _mode=$(_s2_get_mode "$_file") || {
-    TRUST_ERR="failed to stat mode for file $_file"
-    return 1
-  }
-  case "$_mode" in
-    *[2367]?|*[2367])
-      TRUST_ERR="file $_file has unsafe mode $_mode (group/world-writable)"
-      return 1
-      ;;
-  esac
-
-  return 0
+  verify_trusted_file "$1" "${2:-0}" "file" 1
 }
 
 # Reject symlinks on a mount target (and any intermediate components under $CH).
@@ -644,72 +661,16 @@ _s2_write_health() {
     mkdir -p "$_s2h_dir" 2>/dev/null && chmod 700 "$_s2h_dir" 2>/dev/null || true
   fi
 
-  if [ -L "$_s2h_dir" ] || [ ! -d "$_s2h_dir" ]; then
-    stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_file): untrusted parent directory $_s2h_dir"
+  if ! verify_trusted_dir "$_s2h_dir" "$_s2h_uid"; then
+    stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_file): $TRUST_ERR"
     return 1
   fi
-
-  _s2h_duid=$(stat -c '%u' "$_s2h_dir" 2>/dev/null) || _s2h_duid=$(stat -f '%u' "$_s2h_dir" 2>/dev/null) || {
-    stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_file): failed to stat parent uid"
-    return 1
-  }
-  case "$_s2h_duid" in
-    ''|*[!0-9]*) stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_file): invalid parent uid"; return 1 ;;
-  esac
-  if [ "$_s2h_duid" != "$_s2h_uid" ]; then
-    stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_file): parent uid $_s2h_duid != $_s2h_uid"
-    return 1
-  fi
-
-  _s2h_dmode=$(stat -c '%a' "$_s2h_dir" 2>/dev/null) || _s2h_dmode=$(stat -f '%Lp' "$_s2h_dir" 2>/dev/null) || {
-    stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_file): failed to stat parent mode"
-    return 1
-  }
-  case "$_s2h_dmode" in
-    ''|*[!0-7]*) stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_file): invalid parent mode"; return 1 ;;
-  esac
-  case "$_s2h_dmode" in
-    *[2367]?|*[2367])
-      stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_file): unsafe parent mode $_s2h_dmode"
-      return 1
-      ;;
-  esac
 
   _s2h_tmp="${_s2h_file}.tmp.$$"
   for _s2h_f in "$_s2h_file" "$_s2h_tmp"; do
-    if [ -L "$_s2h_f" ]; then
-      stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_f): symlink"
+    if ! verify_trusted_log "$_s2h_f" "$_s2h_uid"; then
+      stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_f): $TRUST_ERR"
       return 1
-    fi
-    if [ -e "$_s2h_f" ]; then
-      if [ ! -f "$_s2h_f" ]; then
-        stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_f): not a regular file"
-        return 1
-      fi
-      _s2h_fuid=$(stat -c '%u' "$_s2h_f" 2>/dev/null) || _s2h_fuid=$(stat -f '%u' "$_s2h_f" 2>/dev/null) || {
-        stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_f): failed to stat uid"
-        return 1
-      }
-      case "$_s2h_fuid" in
-        ''|*[!0-9]*) stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_f): invalid uid"; return 1 ;;
-      esac
-      if [ "$_s2h_fuid" != "$_s2h_uid" ]; then
-        stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_f): uid $_s2h_fuid != $_s2h_uid"
-        return 1
-      fi
-      _s2h_fmode=$(stat -c '%a' "$_s2h_f" 2>/dev/null) || _s2h_fmode=$(stat -f '%Lp' "$_s2h_f" 2>/dev/null) || {
-        stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_f): failed to stat mode"
-        return 1
-      }
-      case "$_s2h_fmode" in
-        ''|*[!0-7]*) stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_f): invalid mode"; return 1 ;;
-      esac
-      case "$_s2h_fmode" in
-        *[2367]?|*[2367])
-          stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_f): unsafe mode $_s2h_fmode"
-          return 1
-          ;;
-      esac
     fi
   done
 

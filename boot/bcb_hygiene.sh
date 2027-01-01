@@ -43,126 +43,130 @@ BCB_PARSED_CMD=""
 
 TRUST_ERR="${TRUST_ERR:-}"
 
-# Private bootstrap trust helpers used before sourcing 99-deck.sh.
-# Keeping these under _bcb_* names leaves verify_trusted_dir undefined until a
-# verified 99-deck.sh is sourced (or the built-in fallbacks below are installed).
-_bcb_get_uid() {
-  _path="$1"
-  _out=$(stat -c '%u' "$_path" 2>/dev/null) || _out=$(stat -f '%u' "$_path" 2>/dev/null) || return 1
-  case "$_out" in
-    ''|*[!0-9]*) return 1 ;;
-  esac
-  printf '%s\n' "$_out"
-}
-
-_bcb_get_mode() {
-  _path="$1"
-  _out=$(stat -c '%a' "$_path" 2>/dev/null) || _out=$(stat -f '%Lp' "$_path" 2>/dev/null) || return 1
-  case "$_out" in
-    ''|*[!0-7]*) return 1 ;;
-  esac
-  printf '%s\n' "$_out"
-}
-
-_bcb_verify_trusted_dir() {
-  _dir="$1"
-  _expected_uid="${2:-0}"
-  TRUST_ERR=""
-
-  if [ -z "$_dir" ]; then
-    TRUST_ERR="empty directory path"
-    return 1
-  fi
-  if [ -L "$_dir" ]; then
-    TRUST_ERR="directory $_dir is a symlink"
-    return 1
-  fi
-  if [ ! -d "$_dir" ]; then
-    TRUST_ERR="directory $_dir does not exist"
-    return 1
+# Fail-closed loader for canonical shared POSIX trust library (boot/lib-trust.sh).
+_bcb_load_trust_lib() {
+  _tl_cand=""
+  if [ -n "${TRUST_LIB:-}" ]; then
+    _tl_cand="$TRUST_LIB"
+  else
+    _tl_sdir=""
+    case "$0" in
+      */*) _tl_sdir=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd) ;;
+    esac
+    _tl_pdir=""
+    if [ -z "$_tl_sdir" ] && [ -n "${1:-}" ]; then
+      case "$1" in
+        /*) _tl_pdir=$(dirname -- "$1") ;;
+      esac
+    fi
+    _tl_lib_pwd=""
+    if [ "${BCB_HYGIENE_LIB_ONLY:-0}" = "1" ] || [ "${LIB_ONLY:-0}" = "1" ]; then
+      _tl_lib_pwd="${PWD:-}"
+    fi
+    for _tl_try in \
+      "${_tl_sdir:+$_tl_sdir/lib-trust.sh}" \
+      "/data/adb/lib-trust.sh" \
+      "${REPO_ROOT:+$REPO_ROOT/boot/lib-trust.sh}" \
+      "${_tl_sdir:+$(dirname -- "$_tl_sdir")/boot/lib-trust.sh}" \
+      "${_tl_pdir:+$_tl_pdir/lib-trust.sh}" \
+      "${_tl_lib_pwd:+$_tl_lib_pwd/boot/lib-trust.sh}"
+    do
+      [ -n "$_tl_try" ] || continue
+      if [ -e "$_tl_try" ] || [ -L "$_tl_try" ]; then
+        _tl_cand="$_tl_try"
+        break
+      fi
+    done
   fi
 
-  _uid=$(_bcb_get_uid "$_dir") || {
-    TRUST_ERR="failed to stat uid for directory $_dir"
-    return 1
-  }
-  if [ "$_uid" != "$_expected_uid" ]; then
-    TRUST_ERR="directory $_dir owned by uid $_uid (expected $_expected_uid)"
+  if [ -z "$_tl_cand" ]; then
+    TRUST_ERR="shared trust library lib-trust.sh not found"
     return 1
   fi
-
-  _mode=$(_bcb_get_mode "$_dir") || {
-    TRUST_ERR="failed to stat mode for directory $_dir"
-    return 1
-  }
-  case "$_mode" in
-    *[2367]?|*[2367])
-      TRUST_ERR="directory $_dir has unsafe mode $_mode (group/world-writable)"
-      return 1
-      ;;
-  esac
-
-  return 0
-}
-
-_bcb_verify_trusted_file() {
-  _file="$1"
-  _expected_uid="${2:-0}"
-  TRUST_ERR=""
-
-  if [ -z "$_file" ]; then
-    TRUST_ERR="empty file path"
-    return 1
-  fi
-  case "$_file" in
+  case "$_tl_cand" in
     /*) ;;
     *)
-      TRUST_ERR="file $_file is not an absolute path"
+      TRUST_ERR="trust library $_tl_cand is not an absolute path"
       return 1
       ;;
   esac
-
-  _parent=$(dirname "$_file")
-  if ! _bcb_verify_trusted_dir "$_parent" "$_expected_uid"; then
-    TRUST_ERR="parent $TRUST_ERR"
+  _tl_dir=$(dirname -- "$_tl_cand")
+  if [ -L "$_tl_dir" ] || [ ! -d "$_tl_dir" ]; then
+    TRUST_ERR="trust library parent $_tl_dir is missing or a symlink"
+    return 1
+  fi
+  if [ -L "$_tl_cand" ] || [ ! -f "$_tl_cand" ] || [ ! -r "$_tl_cand" ]; then
+    TRUST_ERR="trust library $_tl_cand is missing, unreadable, or a symlink"
     return 1
   fi
 
-  if [ -L "$_file" ]; then
-    TRUST_ERR="file $_file is a symlink"
-    return 1
-  fi
-  if [ ! -f "$_file" ]; then
-    TRUST_ERR="file $_file is not a regular file"
-    return 1
-  fi
-
-  _uid=$(_bcb_get_uid "$_file") || {
-    TRUST_ERR="failed to stat uid for file $_file"
-    return 1
-  }
-  if [ "$_uid" != "$_expected_uid" ]; then
-    TRUST_ERR="file $_file owned by uid $_uid (expected $_expected_uid)"
-    return 1
+  _tl_exp_uids=""
+  if [ -n "${TRUST_LIB_EXPECTED_UID:-}" ]; then
+    _tl_exp_uids="$TRUST_LIB_EXPECTED_UID"
+  else
+    _tl_cur_uid=$(id -u 2>/dev/null || printf '0')
+    case "$_tl_cur_uid" in
+      ''|*[!0-9]*|0) _tl_exp_uids="0" ;;
+      *) _tl_exp_uids="0 $_tl_cur_uid" ;;
+    esac
   fi
 
-  _mode=$(_bcb_get_mode "$_file") || {
-    TRUST_ERR="failed to stat mode for file $_file"
-    return 1
-  }
-  case "$_mode" in
-    *[2367]?|*[2367])
-      TRUST_ERR="file $_file has unsafe mode $_mode (group/world-writable)"
+  for _tl_chk in "$_tl_dir" "$_tl_cand"; do
+    _tl_u=$(stat -c '%u' "$_tl_chk" 2>/dev/null) || _tl_u=$(stat -f '%u' "$_tl_chk" 2>/dev/null) || {
+      TRUST_ERR="failed to stat uid for trust library path $_tl_chk"
       return 1
-      ;;
-  esac
+    }
+    _tl_uid_ok=0
+    for _tl_au in $_tl_exp_uids; do
+      if [ "$_tl_u" = "$_tl_au" ]; then
+        _tl_uid_ok=1
+        break
+      fi
+    done
+    if [ "$_tl_uid_ok" -ne 1 ]; then
+      TRUST_ERR="trust library path $_tl_chk owned by uid $_tl_u (expected $_tl_exp_uids)"
+      return 1
+    fi
+    _tl_m=$(stat -c '%a' "$_tl_chk" 2>/dev/null) || _tl_m=$(stat -f '%Lp' "$_tl_chk" 2>/dev/null) || {
+      TRUST_ERR="failed to stat mode for trust library path $_tl_chk"
+      return 1
+    }
+    case "$_tl_m" in
+      ''|*[!0-7]*)
+        TRUST_ERR="trust library path $_tl_chk has invalid mode $_tl_m"
+        return 1
+        ;;
+    esac
+    case "00$_tl_m" in
+      *[2367]?|*[2367])
+        TRUST_ERR="trust library path $_tl_chk has unsafe mode $_tl_m (group/world-writable)"
+        return 1
+        ;;
+    esac
+  done
 
-  return 0
+  # shellcheck source=./lib-trust.sh
+  . "$_tl_cand"
 }
 
-# Reuse verify_trusted_dir / verify_trusted_log / get_uid / boot_log from boot/99-deck.sh
+if [ -n "${TRUST_LIB:-}" ] || ! command -v mode_has_group_or_world_write >/dev/null 2>&1 || ! command -v verify_trusted_dir >/dev/null 2>&1 || ! command -v verify_trusted_file >/dev/null 2>&1 || ! command -v verify_trusted_log >/dev/null 2>&1 || ! command -v get_uid >/dev/null 2>&1 || ! command -v get_mode >/dev/null 2>&1; then
+  if ! _bcb_load_trust_lib "${1:-}"; then
+    _bcb_tl_msg="[BCB] ERROR: REFUSED trust library: TRUST_ERR=${TRUST_ERR:-trust library unavailable}"
+    printf '%s\n' "$_bcb_tl_msg" >&2
+    if [ -n "${BCB_KMSG_PATH:-}" ] && [ ! -L "$BCB_KMSG_PATH" ]; then
+      if [ -c "$BCB_KMSG_PATH" ] && [ -w "$BCB_KMSG_PATH" ]; then
+        printf '<6>%s\n' "$_bcb_tl_msg" >> "$BCB_KMSG_PATH" 2>/dev/null || true
+      elif [ "${BCB_ALLOW_REGULAR_FILE_FOR_TEST:-0}" = "1" ] && [ -f "$BCB_KMSG_PATH" ] && [ -w "$BCB_KMSG_PATH" ]; then
+        printf '<6>%s\n' "$_bcb_tl_msg" >> "$BCB_KMSG_PATH" 2>/dev/null || true
+      fi
+    fi
+    return 1 2>/dev/null || exit 1
+  fi
+fi
+
+# Reuse boot_log / rotate_log / verify_trusted_script from boot/99-deck.sh
 # when not already sourced by the caller.
-if ! command -v verify_trusted_dir >/dev/null 2>&1; then
+if ! command -v verify_trusted_script >/dev/null 2>&1; then
   _bcb_boot_lib="${BCB_BOOT_LIB:-}"
   if [ -z "$_bcb_boot_lib" ]; then
     _bcb_script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd)
@@ -177,7 +181,7 @@ if ! command -v verify_trusted_dir >/dev/null 2>&1; then
     case "$_bcb_boot_lib" in
       /*)
         if [ -e "$_bcb_boot_lib" ] || [ -L "$_bcb_boot_lib" ]; then
-          if _bcb_verify_trusted_file "$_bcb_boot_lib" "$BCB_EXPECTED_UID" && [ -r "$_bcb_boot_lib" ]; then
+          if verify_trusted_file "$_bcb_boot_lib" "$BCB_EXPECTED_UID" "file" 1 && [ -r "$_bcb_boot_lib" ]; then
             DECK_BOOT_LIB_ONLY=1
             # shellcheck source=./99-deck.sh
             . "$_bcb_boot_lib"
@@ -206,84 +210,6 @@ if ! command -v verify_trusted_dir >/dev/null 2>&1; then
       fi
     fi
   fi
-fi
-
-# Minimal fail-closed fallbacks if 99-deck.sh was not found at runtime.
-if ! command -v get_uid >/dev/null 2>&1; then
-  get_uid() {
-    _path="$1"
-    _out=$(stat -c '%u' "$_path" 2>/dev/null) || _out=$(stat -f '%u' "$_path" 2>/dev/null) || return 1
-    case "$_out" in
-      ''|*[!0-9]*) return 1 ;;
-    esac
-    printf '%s\n' "$_out"
-  }
-fi
-
-if ! command -v get_mode >/dev/null 2>&1; then
-  get_mode() {
-    _path="$1"
-    _out=$(stat -c '%a' "$_path" 2>/dev/null) || _out=$(stat -f '%Lp' "$_path" 2>/dev/null) || return 1
-    case "$_out" in
-      ''|*[!0-7]*) return 1 ;;
-    esac
-    printf '%s\n' "$_out"
-  }
-fi
-
-if ! command -v verify_trusted_dir >/dev/null 2>&1; then
-  verify_trusted_dir() {
-    _dir="$1"
-    _expected_uid="${2:-0}"
-    TRUST_ERR=""
-    if [ -z "$_dir" ]; then TRUST_ERR="empty directory path"; return 1; fi
-    if [ -L "$_dir" ]; then TRUST_ERR="directory $_dir is a symlink"; return 1; fi
-    if [ ! -d "$_dir" ]; then TRUST_ERR="directory $_dir does not exist"; return 1; fi
-    _uid=$(get_uid "$_dir") || { TRUST_ERR="failed to stat uid for directory $_dir"; return 1; }
-    if [ "$_uid" != "$_expected_uid" ]; then
-      TRUST_ERR="directory $_dir owned by uid $_uid (expected $_expected_uid)"
-      return 1
-    fi
-    _mode=$(get_mode "$_dir") || { TRUST_ERR="failed to stat mode for directory $_dir"; return 1; }
-    case "$_mode" in
-      *[2367]?|*[2367])
-        TRUST_ERR="directory $_dir has unsafe mode $_mode (group/world-writable)"
-        return 1
-        ;;
-    esac
-    return 0
-  }
-fi
-
-if ! command -v verify_trusted_log >/dev/null 2>&1; then
-  verify_trusted_log() {
-    _log="$1"
-    _expected_uid="${2:-0}"
-    TRUST_ERR=""
-    if [ -z "$_log" ]; then TRUST_ERR="empty log path"; return 1; fi
-    _parent=$(dirname "$_log")
-    if ! verify_trusted_dir "$_parent" "$_expected_uid"; then
-      TRUST_ERR="log parent $TRUST_ERR"
-      return 1
-    fi
-    if [ -L "$_log" ]; then TRUST_ERR="log $_log is a symlink"; return 1; fi
-    if [ -e "$_log" ]; then
-      if [ ! -f "$_log" ]; then TRUST_ERR="log $_log is not a regular file"; return 1; fi
-      _uid=$(get_uid "$_log") || { TRUST_ERR="failed to stat uid for log $_log"; return 1; }
-      if [ "$_uid" != "$_expected_uid" ]; then
-        TRUST_ERR="log $_log owned by uid $_uid (expected $_expected_uid)"
-        return 1
-      fi
-      _mode=$(get_mode "$_log") || { TRUST_ERR="failed to stat mode for log $_log"; return 1; }
-      case "$_mode" in
-        *[2367]?|*[2367])
-          TRUST_ERR="log $_log has unsafe mode $_mode (group/world-writable)"
-          return 1
-          ;;
-      esac
-    fi
-    return 0
-  }
 fi
 
 if ! command -v rotate_log >/dev/null 2>&1; then
@@ -717,28 +643,9 @@ wait_for_boot_completed() {
 }
 
 # Check whether a numeric UID is present in a whitespace-separated allowlist
-# of numeric UIDs. Fails closed on empty, whitespace-only, or non-numeric lists.
+# of numeric UIDs. Delegates to canonical uid_in_list from boot/lib-trust.sh.
 bcb_uid_in_list() {
-  _uil_uid="$1"
-  _uil_allowed="$2"
-  case "$_uil_uid" in
-    ''|*[!0-9]*) return 1 ;;
-  esac
-  case "$_uil_allowed" in
-    ''|*[!0-9[:space:]]*) return 1 ;;
-  esac
-  _uil_seen=0
-  _uil_matched=0
-  for _uil_cand in $_uil_allowed; do
-    case "$_uil_cand" in
-      ''|*[!0-9]*) return 1 ;;
-    esac
-    _uil_seen=1
-    if [ "$_uil_uid" = "$_uil_cand" ]; then
-      _uil_matched=1
-    fi
-  done
-  [ "$_uil_seen" -eq 1 ] && [ "$_uil_matched" -eq 1 ]
+  uid_in_list "$1" "$2"
 }
 
 # Requirement 3: Resolve /dev/block/bootdevice/by-name/misc and verify trusted block device.

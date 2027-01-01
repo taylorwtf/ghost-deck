@@ -16,6 +16,7 @@ set -eu
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 RC_SRC="$SCRIPT_DIR/overlay.d/init.deck_adb.rc"
 RESTORE_SRC="$SCRIPT_DIR/restore-adb-keys.sh"
+TRUST_LIB_SRC="$SCRIPT_DIR/lib-trust.sh"
 
 BOOT_IMG=""
 KEYS_FILE=""
@@ -197,6 +198,7 @@ done
 [ -f "$BOOT_IMG" ] || die "boot image not found: $BOOT_IMG"
 [ -f "$RC_SRC" ] || die "missing repo file: $RC_SRC"
 [ -f "$RESTORE_SRC" ] || die "missing repo file: $RESTORE_SRC"
+[ -f "$TRUST_LIB_SRC" ] || die "missing repo file: $TRUST_LIB_SRC"
 
 BOOT_IMG_ABS=$(resolve_existing_path "$BOOT_IMG")
 KEYS_FILE_ABS=$(resolve_existing_path "$KEYS_FILE")
@@ -274,12 +276,14 @@ mkdir -p "$UNPACK_DIR"
     "mkdir 0750 overlay.d" \
     "mkdir 0750 overlay.d/sbin" \
     "add 0644 overlay.d/init.deck_adb.rc $RC_SRC" \
+    "add 0750 overlay.d/sbin/lib-trust.sh $TRUST_LIB_SRC" \
     "add 0750 overlay.d/sbin/restore-adb-keys.sh $RESTORE_SRC" \
     "add 0600 overlay.d/sbin/deck_adb_keys $STAGED_KEYS"
 
   # Step 3: Verify injected overlay.d entries exist in ramdisk.cpio
   for _entry in \
     overlay.d/init.deck_adb.rc \
+    overlay.d/sbin/lib-trust.sh \
     overlay.d/sbin/restore-adb-keys.sh \
     overlay.d/sbin/deck_adb_keys; do
     "$MAGISKBOOT_ABS" cpio ramdisk.cpio "exists $_entry" || \

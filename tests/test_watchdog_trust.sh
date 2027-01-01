@@ -829,14 +829,32 @@ done
 unset MOCK_STAT_UID MOCK_STAT_DEFAULT_MODE MOCK_STAT_MODE MOCK_STAT_TARGET
 PATH="$ORIG_PATH"
 
-# 15. Static regression check: block leading-zero octal arithmetic in $(( ... )) across boot/*.sh and deck/lab/wifi_motion_lab_ctl.sh
-OCTAL_ARITH_HITS=$(grep -En '(&[[:space:]]*0[0-7]+|\$\(\([^)]*([^0-9a-zA-Z_]|^)0([0-7]|\$))' "$REPO_ROOT"/boot/*.sh "$REPO_ROOT"/deck/lab/wifi_motion_lab_ctl.sh || true)
+# 15. Static regression check: block leading-zero octal arithmetic in $(( ... )) across boot/*.sh, deck/*.sh, and deck/lab/*.sh
+OCTAL_ARITH_HITS=$(grep -En '(&[[:space:]]*0[0-7]+|\$\(\([^)]*([^0-9a-zA-Z_]|^)0([0-7]|\$))' "$REPO_ROOT"/boot/*.sh "$REPO_ROOT"/deck/*.sh "$REPO_ROOT"/deck/lab/*.sh || true)
 if [ -z "$OCTAL_ARITH_HITS" ]; then
   PASS=$((PASS + 1))
-  printf 'PASS: static check confirms zero leading-zero octal arithmetic in boot/*.sh and deck/lab/wifi_motion_lab_ctl.sh\n'
+  printf 'PASS: static check confirms zero leading-zero octal arithmetic in boot/*.sh, deck/*.sh, and deck/lab/*.sh\n'
 else
   FAIL=$((FAIL + 1))
-  printf 'FAIL: leading-zero octal arithmetic detected in boot/*.sh or deck/lab/wifi_motion_lab_ctl.sh:\n%s\n' "$OCTAL_ARITH_HITS" >&2
+  printf 'FAIL: leading-zero octal arithmetic detected in boot/*.sh, deck/*.sh, or deck/lab/*.sh:\n%s\n' "$OCTAL_ARITH_HITS" >&2
+fi
+
+# 15b. Static consolidation check: only boot/lib-trust.sh defines get_uid, get_mode, and mode_has_group_or_world_write
+# (boot/flash-modem.sh embeds a self-contained remote adb su -c string for host-to-device verification).
+DUP_TRUST_HITS=$(grep -En '^[[:space:]]*(get_uid|get_mode|mode_has_group_or_world_write)\(\)' \
+  "$REPO_ROOT"/boot/99-deck.sh \
+  "$REPO_ROOT"/boot/10-a506-zap-pil.sh \
+  "$REPO_ROOT"/boot/bcb_hygiene.sh \
+  "$REPO_ROOT"/boot/restore-adb-keys.sh \
+  "$REPO_ROOT"/boot/stage2-service.sh \
+  "$REPO_ROOT"/deck/deck_watchdog.sh \
+  "$REPO_ROOT"/deck/lab/wifi_motion_lab_ctl.sh || true)
+if [ -z "$DUP_TRUST_HITS" ]; then
+  PASS=$((PASS + 1))
+  printf 'PASS: static check confirms zero duplicated get_uid/get_mode/mode_has_group_or_world_write definitions across boot and deck scripts\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: duplicated trust helper definitions detected:\n%s\n' "$DUP_TRUST_HITS" >&2
 fi
 
 # 16. Optional capability-checked sensor_daemon helpers in deck/deck_watchdog.sh
@@ -1300,6 +1318,154 @@ else
   printf 'FAIL: deck_watchdog _release_rotate_lock deleted lock or decoy through symlinked owner\n' >&2
 fi
 rm -rf "$WD_OWN_LOCK" "$WD_DECOY_OWNER"
+
+# 18. Direct unit tests for boot/lib-trust.sh and deck/deck_watchdog.sh mode matrix
+# shellcheck source=../boot/lib-trust.sh
+. "$REPO_ROOT/boot/lib-trust.sh"
+
+for _m in 755 750 700 644 640 600 0755 0750 0700 0644 0640 0600 2750 2755 000 0; do
+  if mode_has_group_or_world_write "$_m"; then
+    FAIL=$((FAIL + 1))
+    printf 'FAIL: mode_has_group_or_world_write wrongly flagged safe mode %s as unsafe\n' "$_m" >&2
+  else
+    PASS=$((PASS + 1))
+    printf 'PASS: mode_has_group_or_world_write accepts safe mode %s\n' "$_m"
+  fi
+done
+
+for _m in 777 776 775 770 720 664 602 020 002 20 2 0777 0776 0775 0770 0720 0664 0602 0020 0002 2770 2752 "" "0888" "rwxr-xr-x" "755a"; do
+  if mode_has_group_or_world_write "$_m"; then
+    PASS=$((PASS + 1))
+    printf 'PASS: mode_has_group_or_world_write rejects unsafe/invalid mode "%s"\n' "$_m"
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL: mode_has_group_or_world_write wrongly accepted unsafe/invalid mode "%s"\n' "$_m" >&2
+  fi
+done
+
+assert_pass "uid_in_list matches single UID 0" uid_in_list "0" "0"
+assert_pass "uid_in_list matches UID 1000 in multi-UID allowlist" uid_in_list "1000" "0 1000"
+assert_fail "uid_in_list rejects UID 2000 not in allowlist" uid_in_list "2000" "0 1000"
+assert_fail "uid_in_list fails closed on empty allowlist" uid_in_list "0" ""
+assert_fail "uid_in_list fails closed on non-numeric allowlist" uid_in_list "0" "0 root"
+assert_fail "uid_in_list fails closed on non-numeric UID" uid_in_list "root" "0"
+
+# Mode-matrix test for deck/deck_watchdog.sh (verifies 0022 arithmetic removal)
+DECK_WATCHDOG_LIB_ONLY=1
+# shellcheck source=../deck/deck_watchdog.sh
+. "$REPO_ROOT/deck/deck_watchdog.sh"
+
+PATH="$MODE_MOCK_BIN:$ORIG_PATH"
+hash -r 2>/dev/null || true
+MOCK_STAT_UID="0"
+MOCK_STAT_DEFAULT_MODE="0700"
+export MOCK_STAT_UID MOCK_STAT_DEFAULT_MODE
+
+for _m in 755 750 700 644 640 600 0755 0750 0700 0644 0640 0600 2755; do
+  MOCK_STAT_MODE="$_m"
+  export MOCK_STAT_MODE
+  MOCK_STAT_TARGET="$MODE_TEST_DIR"
+  export MOCK_STAT_TARGET
+  assert_pass "deck_watchdog.sh verify_trusted_dir accepts safe mode $_m" \
+    verify_trusted_dir "$MODE_TEST_DIR" 0
+  MOCK_STAT_TARGET="$MODE_TEST_SCRIPT"
+  export MOCK_STAT_TARGET
+  assert_pass "deck_watchdog.sh verify_trusted_script accepts safe mode $_m" \
+    verify_trusted_script "$MODE_TEST_SCRIPT" 0
+  MOCK_STAT_TARGET="$MODE_TEST_LOG"
+  export MOCK_STAT_TARGET
+  assert_pass "deck_watchdog.sh verify_trusted_log accepts safe mode $_m" \
+    verify_trusted_log "$MODE_TEST_LOG" 0
+done
+
+for _m in 777 0777 0770 0720 0664 0602 0020 0002; do
+  MOCK_STAT_MODE="$_m"
+  export MOCK_STAT_MODE
+  MOCK_STAT_TARGET="$MODE_TEST_DIR"
+  export MOCK_STAT_TARGET
+  assert_fail "deck_watchdog.sh verify_trusted_dir rejects unsafe mode $_m" \
+    verify_trusted_dir "$MODE_TEST_DIR" 0
+  MOCK_STAT_TARGET="$MODE_TEST_SCRIPT"
+  export MOCK_STAT_TARGET
+  assert_fail "deck_watchdog.sh verify_trusted_script rejects unsafe mode $_m" \
+    verify_trusted_script "$MODE_TEST_SCRIPT" 0
+  MOCK_STAT_TARGET="$MODE_TEST_LOG"
+  export MOCK_STAT_TARGET
+  assert_fail "deck_watchdog.sh verify_trusted_log rejects unsafe mode $_m" \
+    verify_trusted_log "$MODE_TEST_LOG" 0
+done
+
+unset MOCK_STAT_UID MOCK_STAT_DEFAULT_MODE MOCK_STAT_MODE MOCK_STAT_TARGET
+PATH="$ORIG_PATH"
+hash -r 2>/dev/null || true
+
+# 19. Fail-closed runtime tests when TRUST_LIB is missing or untrusted across all 6 scripts
+TL_FAIL_DIR="$TMPDIR_ROOT/trust_lib_fail_closed"
+mkdir -p "$TL_FAIL_DIR/safe_dir" "$TL_FAIL_DIR/world_dir"
+chmod 700 "$TL_FAIL_DIR/safe_dir"
+chmod 777 "$TL_FAIL_DIR/world_dir"
+
+TL_PWN_MARKER="$TL_FAIL_DIR/pwned_marker"
+cat > "$TL_FAIL_DIR/safe_dir/evil_world_lib.sh" <<EOF
+printf 'pwned\n' > "$TL_PWN_MARKER"
+EOF
+chmod 777 "$TL_FAIL_DIR/safe_dir/evil_world_lib.sh"
+
+cat > "$TL_FAIL_DIR/safe_dir/evil_target_lib.sh" <<EOF
+printf 'pwned\n' > "$TL_PWN_MARKER"
+EOF
+chmod 600 "$TL_FAIL_DIR/safe_dir/evil_target_lib.sh"
+ln -s "$TL_FAIL_DIR/safe_dir/evil_target_lib.sh" "$TL_FAIL_DIR/safe_dir/sym_lib.sh"
+
+cat > "$TL_FAIL_DIR/world_dir/lib-trust.sh" <<EOF
+printf 'pwned\n' > "$TL_PWN_MARKER"
+EOF
+chmod 600 "$TL_FAIL_DIR/world_dir/lib-trust.sh"
+
+for _fc_spec in \
+  "boot/99-deck.sh:DECK_BOOT_LIB_ONLY" \
+  "boot/10-a506-zap-pil.sh:LIB_ONLY" \
+  "boot/bcb_hygiene.sh:BCB_HYGIENE_LIB_ONLY" \
+  "boot/restore-adb-keys.sh:ADB_KEYS_RESTORE_LIB_ONLY" \
+  "deck/deck_watchdog.sh:DECK_WATCHDOG_LIB_ONLY" \
+  "deck/lab/wifi_motion_lab_ctl.sh:DECK_LAB_CTL_LIB_ONLY"
+do
+  _fc_rel="${_fc_spec%%:*}"
+  _fc_var="${_fc_spec#*:}"
+  _fc_path="$REPO_ROOT/$_fc_rel"
+
+  assert_fail "$_fc_rel fails closed when TRUST_LIB is missing" \
+    env TRUST_LIB="$TL_FAIL_DIR/safe_dir/nonexistent-lib-trust.sh" "$_fc_var=1" \
+    sh -c '. "$1"' _ "$_fc_path" >/dev/null 2>&1
+
+  assert_fail "$_fc_rel fails closed when TRUST_LIB is relative path" \
+    env TRUST_LIB="boot/lib-trust.sh" "$_fc_var=1" \
+    sh -c '. "$1"' _ "$_fc_path" >/dev/null 2>&1
+
+  assert_fail "$_fc_rel fails closed when TRUST_LIB is world-writable (0777)" \
+    env TRUST_LIB="$TL_FAIL_DIR/safe_dir/evil_world_lib.sh" "$_fc_var=1" \
+    sh -c '. "$1"' _ "$_fc_path" >/dev/null 2>&1
+
+  assert_fail "$_fc_rel fails closed when TRUST_LIB is a symlink" \
+    env TRUST_LIB="$TL_FAIL_DIR/safe_dir/sym_lib.sh" "$_fc_var=1" \
+    sh -c '. "$1"' _ "$_fc_path" >/dev/null 2>&1
+
+  assert_fail "$_fc_rel fails closed when TRUST_LIB parent dir is world-writable (0777)" \
+    env TRUST_LIB="$TL_FAIL_DIR/world_dir/lib-trust.sh" "$_fc_var=1" \
+    sh -c '. "$1"' _ "$_fc_path" >/dev/null 2>&1
+
+  assert_fail "$_fc_rel fails closed when TRUST_LIB UID mismatches TRUST_LIB_EXPECTED_UID" \
+    env TRUST_LIB="$REPO_ROOT/boot/lib-trust.sh" TRUST_LIB_EXPECTED_UID="$((CURRENT_UID + 1))" "$_fc_var=1" \
+    sh -c '. "$1"' _ "$_fc_path" >/dev/null 2>&1
+done
+
+if [ ! -e "$TL_PWN_MARKER" ]; then
+  PASS=$((PASS + 1))
+  printf 'PASS: untrusted TRUST_LIB refusal tests executed 0 payload commands\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: untrusted TRUST_LIB payload was executed!\n' >&2
+fi
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

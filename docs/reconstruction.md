@@ -43,14 +43,15 @@ The Magisk app's file-patch flow was also unusable (SAF picker couldn't show
    pass `--magiskboot /path/to/magiskboot`.)
    Internally this runs `KEEPVERITY=false KEEPFORCEENCRYPT=false
    PATCHVBMETAFLAG=false sh boot_patch.sh boot.img` and then injects
-   `overlay.d/init.deck_adb.rc`, `overlay.d/sbin/restore-adb-keys.sh`, and
-   `overlay.d/sbin/deck_adb_keys` into `ramdisk.cpio`.
+   `overlay.d/init.deck_adb.rc`, `overlay.d/sbin/lib-trust.sh`,
+   `overlay.d/sbin/restore-adb-keys.sh`, and `overlay.d/sbin/deck_adb_keys`
+   into `ramdisk.cpio`.
 3. Verify the patched ramdisk before flashing (`magiskboot unpack new-boot.img`):
    - `/init` in the patched ramdisk equals `magiskinit` (~681 KB)
    - `overlay.d/sbin/{magisk32,magisk64,stub}.xz` are present
-   - `overlay.d/init.deck_adb.rc`, `overlay.d/sbin/restore-adb-keys.sh`, and
-     `overlay.d/sbin/deck_adb_keys` are present (`magiskboot cpio ramdisk.cpio
-     "exists <path>"`)
+   - `overlay.d/init.deck_adb.rc`, `overlay.d/sbin/lib-trust.sh`,
+     `overlay.d/sbin/restore-adb-keys.sh`, and `overlay.d/sbin/deck_adb_keys`
+     are present (`magiskboot cpio ramdisk.cpio "exists <path>"`)
 4. `fastboot flash boot new-boot.img` — 0.5 s, boots clean, `su` works
    immediately (uid=0, Magisk 27.0), and `post-fs-data` restores
    `/data/misc/adb/adb_keys` (`0640`, `system:shell`, `u:object_r:adb_keys_file:s0`)
@@ -197,7 +198,8 @@ sha256sum a506_zap.mdt a506_zap.b00 a506_zap.b01 a506_zap.b02 > a506_zap.sha256
 
 ### Early-boot hook deployment (`post-fs-data.d`)
 
-Deploy `boot/10-a506-zap-pil.sh` to `/data/adb/post-fs-data.d/10-a506-zap-pil.sh`
+Deploy `boot/lib-trust.sh` to `/data/adb/lib-trust.sh` (`chown 0:0`, `chmod 0644`)
+and `boot/10-a506-zap-pil.sh` to `/data/adb/post-fs-data.d/10-a506-zap-pil.sh`
 (`chown 0:0`, `chmod 0755`). During Magisk `post-fs-data` (before GPU driver
 init), the hook:
 
@@ -234,10 +236,11 @@ sh boot/flash-modem.sh --verify-only
 
 If a tablet is already stuck at the boot logo after a modem reflash without the
 hook staged, boot TWRP / recovery with `adb`, push the verified msm-variant
-`a506_zap.{mdt,b00,b01,b02}`, `a506_zap.sha256`, and `boot/10-a506-zap-pil.sh`
-into `/data/adb/a506_zap/` and `/data/adb/post-fs-data.d/`, set ownership/modes
-(`0700` dir, `0644` firmware/manifest, `0755` hook), and reboot so the hook
-restores `/firmware/image` automatically.
+`a506_zap.{mdt,b00,b01,b02}`, `a506_zap.sha256`, `boot/lib-trust.sh`, and
+`boot/10-a506-zap-pil.sh` into `/data/adb/a506_zap/`, `/data/adb/`, and
+`/data/adb/post-fs-data.d/`, set ownership/modes (`0700` dir, `0644`
+firmware/manifest/library, `0755` hook), and reboot so the hook restores
+`/firmware/image` automatically.
 
 <a id="gpu-firmware-recovery-a506_zap-logo-hang"></a>
 ### Manual fallback: direct `/firmware/image` restore (without `10-a506-zap-pil.sh`)
@@ -298,8 +301,9 @@ manual `dd` clears are error-prone.
 
 ### Automated boot-time hygiene (`boot/bcb_hygiene.sh`)
 
-Deploy `boot/bcb_hygiene.sh` to `/data/adb/bcb_hygiene.sh` (`root:root`, mode
-`0700` — outside `/data/adb/service.d/` so Magisk does not run it directly).
+Deploy `boot/lib-trust.sh` to `/data/adb/lib-trust.sh` (`root:root`, mode
+`0644`) and `boot/bcb_hygiene.sh` to `/data/adb/bcb_hygiene.sh` (`root:root`,
+mode `0700` — outside `/data/adb/service.d/` so Magisk does not run it directly).
 `boot/99-deck.sh` verifies it with `verify_trusted_script` and launches it once
 per boot in the background so chroot mounts, `deck_supervisor.py`, and `sshd`
 never block:

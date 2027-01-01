@@ -140,12 +140,14 @@ Run these steps from your workstation (using regular files, never adb shell dd):
   1. Generate manifest locally from verified msm-variant GPU firmware:
      sha256sum a506_zap.mdt a506_zap.b00 a506_zap.b01 a506_zap.b02 > a506_zap.sha256
 
-  2. Push the staged bundle and post-fs-data.d hook to /data/local/tmp:
+  2. Push the staged bundle, shared trust library, and post-fs-data.d hook to /data/local/tmp:
      adb push a506_zap.mdt a506_zap.b00 a506_zap.b01 a506_zap.b02 a506_zap.sha256 /data/local/tmp/
+     adb push boot/lib-trust.sh /data/local/tmp/lib-trust.sh
      adb push boot/10-a506-zap-pil.sh /data/local/tmp/10-a506-zap-pil.sh
 
   3. Install as root with safe permissions:
      adb shell "su -c 'mkdir -p $DEVICE_STAGE_DIR && mv /data/local/tmp/a506_zap.* $DEVICE_STAGE_DIR/ && chown -R 0:0 $DEVICE_STAGE_DIR && chmod 0700 $DEVICE_STAGE_DIR && chmod 0644 $DEVICE_STAGE_DIR/a506_zap.*'"
+     adb shell "su -c 'mv /data/local/tmp/lib-trust.sh /data/adb/lib-trust.sh && chown 0:0 /data/adb/lib-trust.sh && chmod 0644 /data/adb/lib-trust.sh'"
      adb shell "su -c 'mkdir -p /data/adb/post-fs-data.d && mv /data/local/tmp/10-a506-zap-pil.sh $DEVICE_HOOK_PATH && chown 0:0 $DEVICE_HOOK_PATH && chmod 0755 $DEVICE_HOOK_PATH'"
 
   See docs/reconstruction.md for full modem-reflash recovery details.

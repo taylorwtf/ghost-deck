@@ -849,6 +849,7 @@ assert_pass "patch-boot-adb-keys.sh succeeds on stock boot.img with --magisk-dir
 
 MANIFEST_OUT=$(cat "$OUT_BOOT")
 assert_contains "patched boot.img contains overlay.d/init.deck_adb.rc" "$MANIFEST_OUT" "FILE 0644 overlay.d/init.deck_adb.rc"
+assert_contains "patched boot.img contains overlay.d/sbin/lib-trust.sh" "$MANIFEST_OUT" "FILE 0750 overlay.d/sbin/lib-trust.sh"
 assert_contains "patched boot.img contains overlay.d/sbin/restore-adb-keys.sh" "$MANIFEST_OUT" "FILE 0750 overlay.d/sbin/restore-adb-keys.sh"
 assert_contains "patched boot.img contains overlay.d/sbin/deck_adb_keys" "$MANIFEST_OUT" "FILE 0600 overlay.d/sbin/deck_adb_keys"
 assert_contains "patched boot.img preserves overlay.d/sbin/magisk64.xz" "$MANIFEST_OUT" "FILE 0644 overlay.d/sbin/magisk64.xz"
@@ -897,6 +898,7 @@ assert_pass "patch-boot-adb-keys.sh accepts pre-patched Magisk boot.img without 
 
 PREPATCHED_MANIFEST=$(cat "$PREPATCHED_OUT")
 assert_contains "pre-patched boot.img contains overlay.d/init.deck_adb.rc" "$PREPATCHED_MANIFEST" "FILE 0644 overlay.d/init.deck_adb.rc"
+assert_contains "pre-patched boot.img contains overlay.d/sbin/lib-trust.sh" "$PREPATCHED_MANIFEST" "FILE 0750 overlay.d/sbin/lib-trust.sh"
 assert_contains "pre-patched boot.img contains overlay.d/sbin/restore-adb-keys.sh" "$PREPATCHED_MANIFEST" "FILE 0750 overlay.d/sbin/restore-adb-keys.sh"
 assert_contains "pre-patched boot.img contains overlay.d/sbin/deck_adb_keys" "$PREPATCHED_MANIFEST" "FILE 0600 overlay.d/sbin/deck_adb_keys"
 assert_contains "pre-patched boot.img preserves overlay.d/sbin/magisk32.xz" "$PREPATCHED_MANIFEST" "FILE 0644 overlay.d/sbin/magisk32.xz"
@@ -968,6 +970,7 @@ assert_pass "patch-boot-adb-keys.sh succeeds on same-path --boot and --out for p
 INPLACE_OUT=$(cat "$INPLACE_BOOT")
 assert_contains "in-place repacked boot.img contains original payload" "$INPLACE_OUT" "PREPATCHED_INPLACE_BOOT_IMAGE"
 assert_contains "in-place repacked boot.img preserves overlay.d/sbin/magisk64.xz" "$INPLACE_OUT" "FILE 0644 overlay.d/sbin/magisk64.xz"
+assert_contains "in-place repacked boot.img contains overlay.d/sbin/lib-trust.sh" "$INPLACE_OUT" "FILE 0750 overlay.d/sbin/lib-trust.sh"
 assert_contains "in-place repacked boot.img contains overlay.d/sbin/deck_adb_keys" "$INPLACE_OUT" "FILE 0600 overlay.d/sbin/deck_adb_keys"
 INPLACE_FILES=$(ls -A "$INPLACE_DIR" | tr '\n' ' ')
 assert_eq "no leftover temporary staging files after in-place repack" "boot.img " "$INPLACE_FILES"

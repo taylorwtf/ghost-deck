@@ -31,181 +31,139 @@ log_adb_restore() {
   printf '[ADB-KEYS] %s\n' "$_log_msg" >&2
 }
 
-# Portable lstat helpers supporting Toybox, BusyBox, GNU coreutils (-c) and BSD (-f).
-# Uses lstat semantics (does not follow symlinks). Fails closed on unexpected output.
-get_uid() {
-  _gu_path="$1"
-  _gu_out=$(stat -c '%u' "$_gu_path" 2>/dev/null) || _gu_out=$(stat -f '%u' "$_gu_path" 2>/dev/null) || return 1
-  case "$_gu_out" in
-    ''|*[!0-9]*) return 1 ;;
-  esac
-  printf '%s\n' "$_gu_out"
-}
-
-get_gid() {
-  _gg_path="$1"
-  _gg_out=$(stat -c '%g' "$_gg_path" 2>/dev/null) || _gg_out=$(stat -f '%g' "$_gg_path" 2>/dev/null) || return 1
-  case "$_gg_out" in
-    ''|*[!0-9]*) return 1 ;;
-  esac
-  printf '%s\n' "$_gg_out"
-}
-
-get_mode() {
-  _gm_path="$1"
-  _gm_out=$(stat -c '%a' "$_gm_path" 2>/dev/null) || _gm_out=$(stat -f '%Lp' "$_gm_path" 2>/dev/null) || return 1
-  case "$_gm_out" in
-    ''|*[!0-7]*) return 1 ;;
-  esac
-  printf '%s\n' "$_gm_out"
-}
-
-uid_in_list() {
-  _uil_uid="$1"
-  _uil_allowed="$2"
-  for _uil_cand in $_uil_allowed; do
-    if [ "$_uil_uid" = "$_uil_cand" ]; then
-      return 0
+# Fail-closed loader for canonical shared POSIX trust library (boot/lib-trust.sh).
+# Early-boot overlay.d script: never depends on /data/local/linux chroot paths.
+_adb_load_trust_lib() {
+  _tl_cand=""
+  if [ -n "${TRUST_LIB:-}" ]; then
+    _tl_cand="$TRUST_LIB"
+  else
+    _tl_sdir=""
+    case "$0" in
+      */*) _tl_sdir=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd) ;;
+    esac
+    _tl_pdir=""
+    if [ -z "$_tl_sdir" ] && [ -n "${1:-}" ]; then
+      case "$1" in
+        /*) _tl_pdir=$(dirname -- "$1") ;;
+      esac
     fi
-  done
-  return 1
-}
-
-verify_trusted_dir() {
-  _vtd_dir="$1"
-  _vtd_allowed="${2:-0}"
-  TRUST_ERR=""
-
-  if [ -z "$_vtd_dir" ]; then
-    TRUST_ERR="empty directory path"
-    return 1
-  fi
-  if [ -L "$_vtd_dir" ]; then
-    TRUST_ERR="directory $_vtd_dir is a symlink"
-    return 1
-  fi
-  if [ ! -d "$_vtd_dir" ]; then
-    TRUST_ERR="directory $_vtd_dir does not exist"
-    return 1
-  fi
-
-  _vtd_uid=$(get_uid "$_vtd_dir") || {
-    TRUST_ERR="failed to stat uid for directory $_vtd_dir"
-    return 1
-  }
-  if ! uid_in_list "$_vtd_uid" "$_vtd_allowed"; then
-    TRUST_ERR="directory $_vtd_dir owned by uid $_vtd_uid (expected $_vtd_allowed)"
-    return 1
+    _tl_lib_pwd=""
+    if [ "${ADB_KEYS_RESTORE_LIB_ONLY:-0}" = "1" ] || [ "${LIB_ONLY:-0}" = "1" ]; then
+      _tl_lib_pwd="${PWD:-}"
+    fi
+    for _tl_try in \
+      "${_tl_sdir:+$_tl_sdir/lib-trust.sh}" \
+      "/sbin/lib-trust.sh" \
+      "/data/adb/lib-trust.sh" \
+      "${REPO_ROOT:+$REPO_ROOT/boot/lib-trust.sh}" \
+      "${_tl_sdir:+$(dirname -- "$_tl_sdir")/boot/lib-trust.sh}" \
+      "${_tl_pdir:+$_tl_pdir/lib-trust.sh}" \
+      "${_tl_lib_pwd:+$_tl_lib_pwd/boot/lib-trust.sh}"
+    do
+      [ -n "$_tl_try" ] || continue
+      if [ -e "$_tl_try" ] || [ -L "$_tl_try" ]; then
+        _tl_cand="$_tl_try"
+        break
+      fi
+    done
   fi
 
-  _vtd_mode=$(get_mode "$_vtd_dir") || {
-    TRUST_ERR="failed to stat mode for directory $_vtd_dir"
+  if [ -z "$_tl_cand" ]; then
+    TRUST_ERR="shared trust library lib-trust.sh not found"
     return 1
-  }
-  case "$_vtd_mode" in
-    *[2367]?|*[2367])
-      TRUST_ERR="directory $_vtd_dir has unsafe mode $_vtd_mode (group/world-writable)"
+  fi
+  case "$_tl_cand" in
+    /*) ;;
+    *)
+      TRUST_ERR="trust library $_tl_cand is not an absolute path"
       return 1
       ;;
   esac
+  _tl_dir=$(dirname -- "$_tl_cand")
+  if [ -L "$_tl_dir" ] || [ ! -d "$_tl_dir" ]; then
+    TRUST_ERR="trust library parent $_tl_dir is missing or a symlink"
+    return 1
+  fi
+  if [ -L "$_tl_cand" ] || [ ! -f "$_tl_cand" ] || [ ! -r "$_tl_cand" ]; then
+    TRUST_ERR="trust library $_tl_cand is missing, unreadable, or a symlink"
+    return 1
+  fi
 
-  return 0
+  _tl_exp_uids=""
+  if [ -n "${TRUST_LIB_EXPECTED_UID:-}" ]; then
+    _tl_exp_uids="$TRUST_LIB_EXPECTED_UID"
+  else
+    _tl_cur_uid=$(id -u 2>/dev/null || printf '0')
+    case "$_tl_cur_uid" in
+      ''|*[!0-9]*|0) _tl_exp_uids="0" ;;
+      *) _tl_exp_uids="0 $_tl_cur_uid" ;;
+    esac
+  fi
+
+  for _tl_chk in "$_tl_dir" "$_tl_cand"; do
+    _tl_u=$(stat -c '%u' "$_tl_chk" 2>/dev/null) || _tl_u=$(stat -f '%u' "$_tl_chk" 2>/dev/null) || {
+      TRUST_ERR="failed to stat uid for trust library path $_tl_chk"
+      return 1
+    }
+    _tl_uid_ok=0
+    for _tl_au in $_tl_exp_uids; do
+      if [ "$_tl_u" = "$_tl_au" ]; then
+        _tl_uid_ok=1
+        break
+      fi
+    done
+    if [ "$_tl_uid_ok" -ne 1 ]; then
+      TRUST_ERR="trust library path $_tl_chk owned by uid $_tl_u (expected $_tl_exp_uids)"
+      return 1
+    fi
+    _tl_m=$(stat -c '%a' "$_tl_chk" 2>/dev/null) || _tl_m=$(stat -f '%Lp' "$_tl_chk" 2>/dev/null) || {
+      TRUST_ERR="failed to stat mode for trust library path $_tl_chk"
+      return 1
+    }
+    case "$_tl_m" in
+      ''|*[!0-7]*)
+        TRUST_ERR="trust library path $_tl_chk has invalid mode $_tl_m"
+        return 1
+        ;;
+    esac
+    case "00$_tl_m" in
+      *[2367]?|*[2367])
+        TRUST_ERR="trust library path $_tl_chk has unsafe mode $_tl_m (group/world-writable)"
+        return 1
+        ;;
+    esac
+  done
+
+  # shellcheck source=./lib-trust.sh
+  . "$_tl_cand"
 }
+
+if [ -n "${TRUST_LIB:-}" ] || ! command -v mode_has_group_or_world_write >/dev/null 2>&1 || ! command -v verify_trusted_dir >/dev/null 2>&1 || ! command -v verify_trusted_file >/dev/null 2>&1 || ! command -v verify_trusted_log >/dev/null 2>&1 || ! command -v get_uid >/dev/null 2>&1 || ! command -v get_gid >/dev/null 2>&1 || ! command -v get_mode >/dev/null 2>&1 || ! command -v uid_in_list >/dev/null 2>&1; then
+  if ! _adb_load_trust_lib "${1:-}"; then
+    log_adb_restore e "REFUSED ADB key restore: ${TRUST_ERR:-trust library unavailable}"
+    return 1 2>/dev/null || exit 1
+  fi
+fi
 
 verify_trusted_source() {
   _vts_src="$1"
   _vts_uid="${2:-$ADB_SRC_EXPECTED_UID}"
-  TRUST_ERR=""
-
-  if [ -z "$_vts_src" ]; then
-    TRUST_ERR="empty source path"
-    return 1
-  fi
-
-  _vts_parent=$(dirname "$_vts_src")
-  if ! verify_trusted_dir "$_vts_parent" "$_vts_uid"; then
-    TRUST_ERR="source parent $TRUST_ERR"
-    return 1
-  fi
-
-  if [ -L "$_vts_src" ]; then
-    TRUST_ERR="source $_vts_src is a symlink"
-    return 1
-  fi
-  if [ ! -f "$_vts_src" ]; then
-    TRUST_ERR="source $_vts_src is not a regular file"
+  if ! verify_trusted_file "$_vts_src" "$_vts_uid" "source"; then
+    case "$TRUST_ERR" in
+      parent\ *) TRUST_ERR="source $TRUST_ERR" ;;
+    esac
     return 1
   fi
   if [ ! -r "$_vts_src" ]; then
     TRUST_ERR="source $_vts_src is not readable"
     return 1
   fi
-
-  _vts_fuid=$(get_uid "$_vts_src") || {
-    TRUST_ERR="failed to stat uid for source $_vts_src"
-    return 1
-  }
-  if ! uid_in_list "$_vts_fuid" "$_vts_uid"; then
-    TRUST_ERR="source $_vts_src owned by uid $_vts_fuid (expected $_vts_uid)"
-    return 1
-  fi
-
-  _vts_mode=$(get_mode "$_vts_src") || {
-    TRUST_ERR="failed to stat mode for source $_vts_src"
-    return 1
-  }
-  case "$_vts_mode" in
-    *[2367]?|*[2367])
-      TRUST_ERR="source $_vts_src has unsafe mode $_vts_mode (group/world-writable)"
-      return 1
-      ;;
-  esac
-
   return 0
 }
 
 verify_trusted_adb_keys_target() {
-  _vtk_dst="$1"
-  _vtk_allowed="${2:-$ADB_TARGET_EXPECTED_UIDS}"
-  TRUST_ERR=""
-
-  if [ -z "$_vtk_dst" ]; then
-    TRUST_ERR="empty target path"
-    return 1
-  fi
-
-  # Check symlink before existence so dangling symlinks are also rejected.
-  if [ -L "$_vtk_dst" ]; then
-    TRUST_ERR="target $_vtk_dst is a symlink"
-    return 1
-  fi
-
-  if [ -e "$_vtk_dst" ]; then
-    if [ ! -f "$_vtk_dst" ]; then
-      TRUST_ERR="target $_vtk_dst is not a regular file"
-      return 1
-    fi
-    _vtk_uid=$(get_uid "$_vtk_dst") || {
-      TRUST_ERR="failed to stat uid for target $_vtk_dst"
-      return 1
-    }
-    if ! uid_in_list "$_vtk_uid" "$_vtk_allowed"; then
-      TRUST_ERR="target $_vtk_dst owned by uid $_vtk_uid (expected $_vtk_allowed)"
-      return 1
-    fi
-    _vtk_mode=$(get_mode "$_vtk_dst") || {
-      TRUST_ERR="failed to stat mode for target $_vtk_dst"
-      return 1
-    }
-    case "$_vtk_mode" in
-      *[2367]?|*[2367])
-        TRUST_ERR="target $_vtk_dst has unsafe mode $_vtk_mode (group/world-writable)"
-        return 1
-        ;;
-    esac
-  fi
-
-  return 0
+  verify_trusted_log "$1" "${2:-$ADB_TARGET_EXPECTED_UIDS}" "target" "none"
 }
 
 ensure_adb_dir() {

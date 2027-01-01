@@ -51,171 +51,125 @@ WIFISCAN_DST="${WIFISCAN_DST:-}"
 TRUST_ERR=""
 MOUNT_ERR=""
 
-# Portable stat helpers supporting Toybox, BusyBox, GNU coreutils (-c) and BSD (-f).
-# Uses lstat semantics (does not follow symlinks). Fails closed on unexpected output.
-get_uid() {
-  _path="$1"
-  _out=$(stat -c '%u' "$_path" 2>/dev/null) || _out=$(stat -f '%u' "$_path" 2>/dev/null) || return 1
-  case "$_out" in
-    ''|*[!0-9]*) return 1 ;;
-  esac
-  printf '%s\n' "$_out"
-}
-
-get_gid() {
-  _path="$1"
-  _out=$(stat -c '%g' "$_path" 2>/dev/null) || _out=$(stat -f '%g' "$_path" 2>/dev/null) || return 1
-  case "$_out" in
-    ''|*[!0-9]*) return 1 ;;
-  esac
-  printf '%s\n' "$_out"
-}
-
-get_mode() {
-  _path="$1"
-  _out=$(stat -c '%a' "$_path" 2>/dev/null) || _out=$(stat -f '%Lp' "$_path" 2>/dev/null) || return 1
-  case "$_out" in
-    ''|*[!0-7]*) return 1 ;;
-  esac
-  printf '%s\n' "$_out"
-}
-
-verify_trusted_dir() {
-  _dir="$1"
-  _expected_uid="${2:-0}"
-  TRUST_ERR=""
-
-  if [ -z "$_dir" ]; then
-    TRUST_ERR="empty directory path"
-    return 1
-  fi
-  if [ -L "$_dir" ]; then
-    TRUST_ERR="directory $_dir is a symlink"
-    return 1
-  fi
-  if [ ! -d "$_dir" ]; then
-    TRUST_ERR="directory $_dir does not exist"
-    return 1
+# Fail-closed loader for canonical shared POSIX trust library (boot/lib-trust.sh).
+_boot99_load_trust_lib() {
+  _tl_cand=""
+  if [ -n "${TRUST_LIB:-}" ]; then
+    _tl_cand="$TRUST_LIB"
+  else
+    _tl_sdir=""
+    case "$0" in
+      */*) _tl_sdir=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd) ;;
+    esac
+    _tl_pdir=""
+    if [ -z "$_tl_sdir" ] && [ -n "${1:-}" ]; then
+      case "$1" in
+        /*) _tl_pdir=$(dirname -- "$1") ;;
+      esac
+    fi
+    _tl_lib_pwd=""
+    if [ "${DECK_BOOT_LIB_ONLY:-0}" = "1" ] || [ "${LIB_ONLY:-0}" = "1" ]; then
+      _tl_lib_pwd="${PWD:-}"
+    fi
+    for _tl_try in \
+      "${_tl_sdir:+$_tl_sdir/lib-trust.sh}" \
+      "/data/adb/lib-trust.sh" \
+      "/data/adb/service.d/lib-trust.sh" \
+      "${REPO_ROOT:+$REPO_ROOT/boot/lib-trust.sh}" \
+      "${_tl_sdir:+$(dirname -- "$_tl_sdir")/boot/lib-trust.sh}" \
+      "${_tl_pdir:+$_tl_pdir/lib-trust.sh}" \
+      "${_tl_lib_pwd:+$_tl_lib_pwd/boot/lib-trust.sh}"
+    do
+      [ -n "$_tl_try" ] || continue
+      if [ -e "$_tl_try" ] || [ -L "$_tl_try" ]; then
+        _tl_cand="$_tl_try"
+        break
+      fi
+    done
   fi
 
-  _uid=$(get_uid "$_dir") || {
-    TRUST_ERR="failed to stat uid for directory $_dir"
-    return 1
-  }
-  if [ "$_uid" != "$_expected_uid" ]; then
-    TRUST_ERR="directory $_dir owned by uid $_uid (expected $_expected_uid)"
+  if [ -z "$_tl_cand" ]; then
+    TRUST_ERR="shared trust library lib-trust.sh not found"
     return 1
   fi
-
-  _mode=$(get_mode "$_dir") || {
-    TRUST_ERR="failed to stat mode for directory $_dir"
-    return 1
-  }
-  case "$_mode" in
-    *[2367]?|*[2367])
-      TRUST_ERR="directory $_dir has unsafe mode $_mode (group/world-writable)"
+  case "$_tl_cand" in
+    /*) ;;
+    *)
+      TRUST_ERR="trust library $_tl_cand is not an absolute path"
       return 1
       ;;
   esac
-
-  return 0
-}
-
-verify_trusted_script() {
-  _script="$1"
-  _expected_uid="${2:-0}"
-  TRUST_ERR=""
-
-  if [ -z "$_script" ]; then
-    TRUST_ERR="empty script path"
+  _tl_dir=$(dirname -- "$_tl_cand")
+  if [ -L "$_tl_dir" ] || [ ! -d "$_tl_dir" ]; then
+    TRUST_ERR="trust library parent $_tl_dir is missing or a symlink"
+    return 1
+  fi
+  if [ -L "$_tl_cand" ] || [ ! -f "$_tl_cand" ] || [ ! -r "$_tl_cand" ]; then
+    TRUST_ERR="trust library $_tl_cand is missing, unreadable, or a symlink"
     return 1
   fi
 
-  _parent=$(dirname "$_script")
-  if ! verify_trusted_dir "$_parent" "$_expected_uid"; then
-    TRUST_ERR="parent $TRUST_ERR"
-    return 1
-  fi
-
-  if [ -L "$_script" ]; then
-    TRUST_ERR="script $_script is a symlink"
-    return 1
-  fi
-  if [ ! -f "$_script" ]; then
-    TRUST_ERR="script $_script is not a regular file"
-    return 1
-  fi
-
-  _uid=$(get_uid "$_script") || {
-    TRUST_ERR="failed to stat uid for script $_script"
-    return 1
-  }
-  if [ "$_uid" != "$_expected_uid" ]; then
-    TRUST_ERR="script $_script owned by uid $_uid (expected $_expected_uid)"
-    return 1
-  fi
-
-  _mode=$(get_mode "$_script") || {
-    TRUST_ERR="failed to stat mode for script $_script"
-    return 1
-  }
-  case "$_mode" in
-    *[2367]?|*[2367])
-      TRUST_ERR="script $_script has unsafe mode $_mode (group/world-writable)"
-      return 1
-      ;;
-  esac
-
-  return 0
-}
-
-verify_trusted_log() {
-  _log="$1"
-  _expected_uid="${2:-0}"
-  TRUST_ERR=""
-
-  if [ -z "$_log" ]; then
-    TRUST_ERR="empty log path"
-    return 1
-  fi
-
-  _parent=$(dirname "$_log")
-  if ! verify_trusted_dir "$_parent" "$_expected_uid"; then
-    TRUST_ERR="log parent $TRUST_ERR"
-    return 1
-  fi
-
-  if [ -L "$_log" ]; then
-    TRUST_ERR="log $_log is a symlink"
-    return 1
-  fi
-
-  if [ -e "$_log" ]; then
-    if [ ! -f "$_log" ]; then
-      TRUST_ERR="log $_log is not a regular file"
-      return 1
-    fi
-    _uid=$(get_uid "$_log") || {
-      TRUST_ERR="failed to stat uid for log $_log"
-      return 1
-    }
-    if [ "$_uid" != "$_expected_uid" ]; then
-      TRUST_ERR="log $_log owned by uid $_uid (expected $_expected_uid)"
-      return 1
-    fi
-    _mode=$(get_mode "$_log") || {
-      TRUST_ERR="failed to stat mode for log $_log"
-      return 1
-    }
-    case "$_mode" in
-      *[2367]?|*[2367])
-        TRUST_ERR="log $_log has unsafe mode $_mode (group/world-writable)"
-        return 1
-        ;;
+  _tl_exp_uids=""
+  if [ -n "${TRUST_LIB_EXPECTED_UID:-}" ]; then
+    _tl_exp_uids="$TRUST_LIB_EXPECTED_UID"
+  else
+    _tl_cur_uid=$(id -u 2>/dev/null || printf '0')
+    case "$_tl_cur_uid" in
+      ''|*[!0-9]*|0) _tl_exp_uids="0" ;;
+      *) _tl_exp_uids="0 $_tl_cur_uid" ;;
     esac
   fi
 
-  return 0
+  for _tl_chk in "$_tl_dir" "$_tl_cand"; do
+    _tl_u=$(stat -c '%u' "$_tl_chk" 2>/dev/null) || _tl_u=$(stat -f '%u' "$_tl_chk" 2>/dev/null) || {
+      TRUST_ERR="failed to stat uid for trust library path $_tl_chk"
+      return 1
+    }
+    _tl_uid_ok=0
+    for _tl_au in $_tl_exp_uids; do
+      if [ "$_tl_u" = "$_tl_au" ]; then
+        _tl_uid_ok=1
+        break
+      fi
+    done
+    if [ "$_tl_uid_ok" -ne 1 ]; then
+      TRUST_ERR="trust library path $_tl_chk owned by uid $_tl_u (expected $_tl_exp_uids)"
+      return 1
+    fi
+    _tl_m=$(stat -c '%a' "$_tl_chk" 2>/dev/null) || _tl_m=$(stat -f '%Lp' "$_tl_chk" 2>/dev/null) || {
+      TRUST_ERR="failed to stat mode for trust library path $_tl_chk"
+      return 1
+    }
+    case "$_tl_m" in
+      ''|*[!0-7]*)
+        TRUST_ERR="trust library path $_tl_chk has invalid mode $_tl_m"
+        return 1
+        ;;
+    esac
+    case "00$_tl_m" in
+      *[2367]?|*[2367])
+        TRUST_ERR="trust library path $_tl_chk has unsafe mode $_tl_m (group/world-writable)"
+        return 1
+        ;;
+    esac
+  done
+
+  # shellcheck source=./lib-trust.sh
+  . "$_tl_cand"
+}
+
+if [ -n "${TRUST_LIB:-}" ] || ! command -v mode_has_group_or_world_write >/dev/null 2>&1 || ! command -v verify_trusted_dir >/dev/null 2>&1 || ! command -v verify_trusted_file >/dev/null 2>&1 || ! command -v verify_trusted_log >/dev/null 2>&1 || ! command -v get_uid >/dev/null 2>&1 || ! command -v get_mode >/dev/null 2>&1; then
+  if ! _boot99_load_trust_lib "${1:-}"; then
+    printf '[BOOT] REFUSED: %s\n' "${TRUST_ERR:-trust library unavailable}" >&2
+    if [ -n "${KMSG:-}" ] && [ ! -L "$KMSG" ] && [ -w "$KMSG" ] && { [ -c "$KMSG" ] || [ -f "$KMSG" ]; }; then
+      printf '[ghost-deck] [BOOT] REFUSED: %s\n' "${TRUST_ERR:-trust library unavailable}" >> "$KMSG" 2>/dev/null || true
+    fi
+    return 1 2>/dev/null || exit 1
+  fi
+fi
+
+verify_trusted_script() {
+  verify_trusted_file "$1" "${2:-0}" "script"
 }
 
 # Verify $CH, $CH/root, and $CH/root/deck are real root-owned directories before calling chroot.

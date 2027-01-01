@@ -184,6 +184,8 @@ A backup that skips any of these produces a chroot where every dynamic binary fa
 ```
 deck/                    ->  /root/deck
                              (inside the chroot)
+boot/lib-trust.sh        ->  /data/adb/lib-trust.sh (0644)
+                             and /root/deck/lib-trust.sh (0644)
 boot/10-a506-zap-pil.sh  ->  /data/adb/post-fs-data.d/10-a506-zap-pil.sh
                              (chmod 755)
 boot/99-deck.sh          ->  /data/adb/service.d/99-deck.sh
@@ -258,6 +260,7 @@ ls -la /root/deck/logs/pstore/
 ├── docs/
 │   └── reconstruction.md             # rebuild-from-dead-device notes + traps
 ├── boot/                             # deployed under /data/adb (Android side)
+│   ├── lib-trust.sh                  # shared POSIX trust library (mksh-safe)
 │   ├── 10-a506-zap-pil.sh            # post-fs-data.d: a506_zap verify/restore
 │   ├── a506_zap.sha256.template      # SHA-256 manifest template (no blobs)
 │   ├── bcb_hygiene.sh                # one-shot BCB inspection + clear

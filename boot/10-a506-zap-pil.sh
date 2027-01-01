@@ -30,163 +30,169 @@ PIL_SEGMENTS="a506_zap.mdt a506_zap.b00 a506_zap.b01 a506_zap.b02"
 PIL_ERR=""
 PIL_LAST_STATUS=""
 
-# Portable stat helpers supporting Toybox, BusyBox, GNU coreutils (-c) and BSD (-f).
-# Uses lstat semantics (does not follow symlinks). Fails closed on unexpected output.
-pil_get_uid() {
-  _uid_path="$1"
-  _uid_out=$(stat -c '%u' "$_uid_path" 2>/dev/null) || _uid_out=$(stat -f '%u' "$_uid_path" 2>/dev/null) || return 1
-  case "$_uid_out" in
-    ''|*[!0-9]*) return 1 ;;
-  esac
-  printf '%s\n' "$_uid_out"
-}
-
-pil_get_mode() {
-  _mode_path="$1"
-  _mode_out=$(stat -c '%a' "$_mode_path" 2>/dev/null) || _mode_out=$(stat -f '%Lp' "$_mode_path" 2>/dev/null) || return 1
-  case "$_mode_out" in
-    ''|*[!0-7]*) return 1 ;;
-  esac
-  printf '%s\n' "$_mode_out"
-}
-
-pil_verify_trusted_dir() {
-  _td_dir="$1"
-  _td_expected_uid="${2:-$PIL_EXPECTED_UID}"
-  PIL_ERR=""
-
-  if [ -z "$_td_dir" ]; then
-    PIL_ERR="empty directory path"
-    return 1
-  fi
-  if [ -L "$_td_dir" ]; then
-    PIL_ERR="directory $_td_dir is a symlink"
-    return 1
-  fi
-  if [ ! -d "$_td_dir" ]; then
-    PIL_ERR="directory $_td_dir does not exist"
-    return 1
-  fi
-
-  _td_uid=$(pil_get_uid "$_td_dir") || {
-    PIL_ERR="failed to stat uid for directory $_td_dir"
-    return 1
-  }
-  if [ "$_td_uid" != "$_td_expected_uid" ]; then
-    PIL_ERR="directory $_td_dir owned by uid $_td_uid (expected $_td_expected_uid)"
-    return 1
+# Fail-closed loader for canonical shared POSIX trust library (boot/lib-trust.sh).
+_pil_load_trust_lib() {
+  _tl_cand=""
+  if [ -n "${TRUST_LIB:-}" ]; then
+    _tl_cand="$TRUST_LIB"
+  else
+    _tl_sdir=""
+    case "$0" in
+      */*) _tl_sdir=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd) ;;
+    esac
+    _tl_pdir=""
+    if [ -z "$_tl_sdir" ] && [ -n "${1:-}" ]; then
+      case "$1" in
+        /*) _tl_pdir=$(dirname -- "$1") ;;
+      esac
+    fi
+    _tl_lib_pwd=""
+    if [ "${PIL_LIB_ONLY:-0}" = "1" ] || [ "${LIB_ONLY:-0}" = "1" ]; then
+      _tl_lib_pwd="${PWD:-}"
+    fi
+    for _tl_try in \
+      "${_tl_sdir:+$_tl_sdir/lib-trust.sh}" \
+      "/data/adb/lib-trust.sh" \
+      "/data/adb/post-fs-data.d/lib-trust.sh" \
+      "${REPO_ROOT:+$REPO_ROOT/boot/lib-trust.sh}" \
+      "${_tl_sdir:+$(dirname -- "$_tl_sdir")/boot/lib-trust.sh}" \
+      "${_tl_pdir:+$_tl_pdir/lib-trust.sh}" \
+      "${_tl_lib_pwd:+$_tl_lib_pwd/boot/lib-trust.sh}"
+    do
+      [ -n "$_tl_try" ] || continue
+      if [ -e "$_tl_try" ] || [ -L "$_tl_try" ]; then
+        _tl_cand="$_tl_try"
+        break
+      fi
+    done
   fi
 
-  _td_mode=$(pil_get_mode "$_td_dir") || {
-    PIL_ERR="failed to stat mode for directory $_td_dir"
+  if [ -z "$_tl_cand" ]; then
+    PIL_ERR="shared trust library lib-trust.sh not found"
+    TRUST_ERR="$PIL_ERR"
     return 1
-  }
-  case "$_td_mode" in
-    *[2367]?|*[2367])
-      PIL_ERR="directory $_td_dir has unsafe mode $_td_mode (group/world-writable)"
+  fi
+  case "$_tl_cand" in
+    /*) ;;
+    *)
+      PIL_ERR="trust library $_tl_cand is not an absolute path"
+      TRUST_ERR="$PIL_ERR"
       return 1
       ;;
   esac
+  _tl_dir=$(dirname -- "$_tl_cand")
+  if [ -L "$_tl_dir" ] || [ ! -d "$_tl_dir" ]; then
+    PIL_ERR="trust library parent $_tl_dir is missing or a symlink"
+    TRUST_ERR="$PIL_ERR"
+    return 1
+  fi
+  if [ -L "$_tl_cand" ] || [ ! -f "$_tl_cand" ] || [ ! -r "$_tl_cand" ]; then
+    PIL_ERR="trust library $_tl_cand is missing, unreadable, or a symlink"
+    TRUST_ERR="$PIL_ERR"
+    return 1
+  fi
 
+  _tl_exp_uids=""
+  if [ -n "${TRUST_LIB_EXPECTED_UID:-}" ]; then
+    _tl_exp_uids="$TRUST_LIB_EXPECTED_UID"
+  else
+    _tl_cur_uid=$(id -u 2>/dev/null || printf '0')
+    case "$_tl_cur_uid" in
+      ''|*[!0-9]*|0) _tl_exp_uids="0" ;;
+      *) _tl_exp_uids="0 $_tl_cur_uid" ;;
+    esac
+  fi
+
+  for _tl_chk in "$_tl_dir" "$_tl_cand"; do
+    _tl_u=$(stat -c '%u' "$_tl_chk" 2>/dev/null) || _tl_u=$(stat -f '%u' "$_tl_chk" 2>/dev/null) || {
+      PIL_ERR="failed to stat uid for trust library path $_tl_chk"
+      TRUST_ERR="$PIL_ERR"
+      return 1
+    }
+    _tl_uid_ok=0
+    for _tl_au in $_tl_exp_uids; do
+      if [ "$_tl_u" = "$_tl_au" ]; then
+        _tl_uid_ok=1
+        break
+      fi
+    done
+    if [ "$_tl_uid_ok" -ne 1 ]; then
+      PIL_ERR="trust library path $_tl_chk owned by uid $_tl_u (expected $_tl_exp_uids)"
+      TRUST_ERR="$PIL_ERR"
+      return 1
+    fi
+    _tl_m=$(stat -c '%a' "$_tl_chk" 2>/dev/null) || _tl_m=$(stat -f '%Lp' "$_tl_chk" 2>/dev/null) || {
+      PIL_ERR="failed to stat mode for trust library path $_tl_chk"
+      TRUST_ERR="$PIL_ERR"
+      return 1
+    }
+    case "$_tl_m" in
+      ''|*[!0-7]*)
+        PIL_ERR="trust library path $_tl_chk has invalid mode $_tl_m"
+        TRUST_ERR="$PIL_ERR"
+        return 1
+        ;;
+    esac
+    case "00$_tl_m" in
+      *[2367]?|*[2367])
+        PIL_ERR="trust library path $_tl_chk has unsafe mode $_tl_m (group/world-writable)"
+        TRUST_ERR="$PIL_ERR"
+        return 1
+        ;;
+    esac
+  done
+
+  # shellcheck source=./lib-trust.sh
+  . "$_tl_cand"
+}
+
+if [ -n "${TRUST_LIB:-}" ] || ! command -v mode_has_group_or_world_write >/dev/null 2>&1 || ! command -v verify_trusted_dir >/dev/null 2>&1 || ! command -v verify_trusted_file >/dev/null 2>&1 || ! command -v verify_trusted_log >/dev/null 2>&1 || ! command -v get_uid >/dev/null 2>&1 || ! command -v get_mode >/dev/null 2>&1; then
+  if ! _pil_load_trust_lib "${1:-}"; then
+    printf 'a506_zap_pil: REFUSED: %s\n' "${PIL_ERR:-trust library unavailable}" >&2
+    if [ -n "${PIL_KMSG_PATH:-}" ] && [ ! -L "$PIL_KMSG_PATH" ] && [ -w "$PIL_KMSG_PATH" ] && { [ -c "$PIL_KMSG_PATH" ] || [ -f "$PIL_KMSG_PATH" ]; }; then
+      printf 'a506_zap_pil: REFUSED: %s\n' "${PIL_ERR:-trust library unavailable}" >> "$PIL_KMSG_PATH" 2>/dev/null || true
+    fi
+    return 1 2>/dev/null || exit 1
+  fi
+fi
+
+# Thin adapters preserving pil_* API and PIL_ERR error variable contract.
+pil_get_uid() {
+  get_uid "$1"
+}
+
+pil_get_mode() {
+  get_mode "$1"
+}
+
+pil_verify_trusted_dir() {
+  PIL_ERR=""
+  if ! verify_trusted_dir "$1" "${2:-$PIL_EXPECTED_UID}"; then
+    PIL_ERR="$TRUST_ERR"
+    return 1
+  fi
   return 0
 }
 
 pil_verify_trusted_file() {
-  _tf_file="$1"
-  _tf_expected_uid="${2:-$PIL_EXPECTED_UID}"
   PIL_ERR=""
-
-  if [ -z "$_tf_file" ]; then
-    PIL_ERR="empty file path"
+  if ! verify_trusted_file "$1" "${2:-$PIL_EXPECTED_UID}" "file"; then
+    PIL_ERR="$TRUST_ERR"
     return 1
   fi
-
-  _tf_parent=$(dirname "$_tf_file")
-  if ! pil_verify_trusted_dir "$_tf_parent" "$_tf_expected_uid"; then
-    PIL_ERR="parent $PIL_ERR"
-    return 1
-  fi
-
-  if [ -L "$_tf_file" ]; then
-    PIL_ERR="file $_tf_file is a symlink"
-    return 1
-  fi
-  if [ ! -f "$_tf_file" ]; then
-    PIL_ERR="file $_tf_file is not a regular file"
-    return 1
-  fi
-
-  _tf_uid=$(pil_get_uid "$_tf_file") || {
-    PIL_ERR="failed to stat uid for file $_tf_file"
-    return 1
-  }
-  if [ "$_tf_uid" != "$_tf_expected_uid" ]; then
-    PIL_ERR="file $_tf_file owned by uid $_tf_uid (expected $_tf_expected_uid)"
-    return 1
-  fi
-
-  _tf_mode=$(pil_get_mode "$_tf_file") || {
-    PIL_ERR="failed to stat mode for file $_tf_file"
-    return 1
-  }
-  case "$_tf_mode" in
-    *[2367]?|*[2367])
-      PIL_ERR="file $_tf_file has unsafe mode $_tf_mode (group/world-writable)"
-      return 1
-      ;;
-  esac
-
   return 0
 }
 
 pil_verify_trusted_target() {
-  _tt_file="$1"
-  _tt_expected_uid="${2:-$PIL_EXPECTED_UID}"
   PIL_ERR=""
-
-  if [ -z "$_tt_file" ]; then
+  if [ -z "$1" ]; then
     PIL_ERR="empty target path"
     return 1
   fi
-
-  _tt_parent=$(dirname "$_tt_file")
-  if ! pil_verify_trusted_dir "$_tt_parent" "$_tt_expected_uid"; then
-    PIL_ERR="parent $PIL_ERR"
+  if ! verify_trusted_log "$1" "${2:-$PIL_EXPECTED_UID}" "file" "parent"; then
+    PIL_ERR="$TRUST_ERR"
     return 1
   fi
-
-  if [ -L "$_tt_file" ]; then
-    PIL_ERR="file $_tt_file is a symlink"
-    return 1
-  fi
-
-  if [ -e "$_tt_file" ]; then
-    if [ ! -f "$_tt_file" ]; then
-      PIL_ERR="file $_tt_file is not a regular file"
-      return 1
-    fi
-
-    _tt_uid=$(pil_get_uid "$_tt_file") || {
-      PIL_ERR="failed to stat uid for file $_tt_file"
-      return 1
-    }
-    if [ "$_tt_uid" != "$_tt_expected_uid" ]; then
-      PIL_ERR="file $_tt_file owned by uid $_tt_uid (expected $_tt_expected_uid)"
-      return 1
-    fi
-
-    _tt_mode=$(pil_get_mode "$_tt_file") || {
-      PIL_ERR="failed to stat mode for file $_tt_file"
-      return 1
-    }
-    case "$_tt_mode" in
-      *[2367]?|*[2367])
-        PIL_ERR="file $_tt_file has unsafe mode $_tt_mode (group/world-writable)"
-        return 1
-        ;;
-    esac
-  fi
-
   return 0
 }
 
