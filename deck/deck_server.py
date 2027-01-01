@@ -6339,6 +6339,7 @@ _RFMAP_CACHE_LOCK = threading.Lock()
 _RFMAP_CACHE = {
     "key": None,
     "built_at": 0.0,
+    "freshness": None,
     "gate_report": None,
     "state_raw": None,
     "state_err": None,
@@ -6349,6 +6350,7 @@ def invalidate_rfmap_cache():
     with _RFMAP_CACHE_LOCK:
         _RFMAP_CACHE["key"] = None
         _RFMAP_CACHE["built_at"] = 0.0
+        _RFMAP_CACHE["freshness"] = None
         _RFMAP_CACHE["gate_report"] = None
         _RFMAP_CACHE["state_raw"] = None
         _RFMAP_CACHE["state_err"] = None
@@ -6413,6 +6415,32 @@ def _rfmap_finite_float(value):
     return v if math.isfinite(v) else None
 
 
+def _rfmap_freshness_state(state_raw, ts_now, stale_limit):
+    """Classify wall-clock staleness/skew of sample_ts and ts for cache invalidation."""
+    if not isinstance(state_raw, dict):
+        return None
+    sample_ts = _rfmap_finite_float(state_raw.get("sample_ts"))
+    if sample_ts is None:
+        sample_state = None
+    else:
+        sample_delta = ts_now - sample_ts
+        sample_state = (
+            sample_delta > stale_limit,
+            sample_delta < -RFMAP_FUTURE_SKEW_S,
+            sample_ts > 0.0 and sample_delta < -stale_limit,
+        )
+    state_ts = _rfmap_finite_float(state_raw.get("ts"))
+    if state_ts is None or state_ts <= 0.0:
+        ts_state = None
+    else:
+        state_delta = ts_now - state_ts
+        ts_state = (
+            state_delta > stale_limit,
+            state_delta < -stale_limit,
+        )
+    return (sample_state, ts_state)
+
+
 def _rfmap_standby_rooms(canonical_rooms, reason):
     out = []
     for rid, name in canonical_rooms:
@@ -6450,6 +6478,7 @@ def get_rfmap_snapshot(now=None, out_dir=None, max_stale_s=None):
         _rfmap_stat_sig(cal_path),
         _rfmap_stat_sig(state_path),
         _rfmap_stat_sig(soak_path),
+        stale_limit,
     )
 
     canonical_rooms = _RFMAP_DEFAULT_ROOMS
@@ -6458,14 +6487,17 @@ def get_rfmap_snapshot(now=None, out_dir=None, max_stale_s=None):
     state_err = None
 
     with _RFMAP_CACHE_LOCK:
+        cached_state_raw = _RFMAP_CACHE["state_raw"]
         cache_hit = (
             _RFMAP_CACHE["key"] == sig
             and _RFMAP_CACHE["gate_report"] is not None
             and abs(ts_now - _RFMAP_CACHE["built_at"]) < RFMAP_CACHE_TTL_S
+            and _rfmap_freshness_state(cached_state_raw, ts_now, stale_limit)
+            == _RFMAP_CACHE["freshness"]
         )
         if cache_hit:
             gate_report = _RFMAP_CACHE["gate_report"]
-            state_raw = _RFMAP_CACHE["state_raw"]
+            state_raw = cached_state_raw
             state_err = _RFMAP_CACHE["state_err"]
 
     if gate_report is None:
@@ -6495,6 +6527,9 @@ def get_rfmap_snapshot(now=None, out_dir=None, max_stale_s=None):
         with _RFMAP_CACHE_LOCK:
             _RFMAP_CACHE["key"] = sig
             _RFMAP_CACHE["built_at"] = ts_now
+            _RFMAP_CACHE["freshness"] = _rfmap_freshness_state(
+                state_raw, ts_now, stale_limit
+            )
             _RFMAP_CACHE["gate_report"] = gate_report
             _RFMAP_CACHE["state_raw"] = state_raw
             _RFMAP_CACHE["state_err"] = state_err

@@ -265,6 +265,174 @@ class TestRfmapApiContract(unittest.TestCase):
             deck_server.get_rfmap_snapshot(now=now + 1.0)
             self.assertEqual(eval_spy.call_count, 1)
 
+    def _write_graduated_fixture(self, now: float, sample_ts: float | None = None, state_ts: float | None = None) -> None:
+        fp, cal, bssids = _build_5room_fixture()
+        write_json_atomic(self.tmpdir / "room_calibration.json", cal)
+        scorer = RoomOccupancyScorer(floorplan=fp, calibration=cal)
+        obs = {b: {"rssi_dbm": -60.0, "variance_dbm2": 0.02} for b in bssids}
+        obs[bssids[4]] = {"rssi_dbm": -52.5, "variance_dbm2": 32.0}
+        s_ts = (now - 1.0) if sample_ts is None else sample_ts
+        t_ts = now if state_ts is None else state_ts
+        state = scorer.score(obs, sample_ts=s_ts, now=t_ts)
+        write_json_atomic(self.tmpdir / "occupancy_state.json", state)
+        write_json_atomic(
+            self.tmpdir / "latest_soak.json",
+            {
+                "status": "PASS",
+                "duration_nominal_sec": 1200.0,
+                "elapsed_sec": 1205.0,
+                "peak_total_rss_mb": 190.0,
+                "new_oom_events": [],
+                "production_restarts": 0,
+            },
+        )
+
+    def test_4s_poll_crossing_stale_boundary_invalidates_cached_gates(self) -> None:
+        base_now = 1_750_000_000.0
+        self._write_graduated_fixture(base_now, sample_ts=base_now - 1.0, state_ts=base_now)
+
+        with mock.patch.object(
+            rfmap_gates, "evaluate_all_gates", wraps=rfmap_gates.evaluate_all_gates
+        ) as eval_spy:
+            # 29s sample age: fresh (< 30s)
+            fresh = deck_server.get_rfmap_snapshot(now=base_now + 28.0)
+            self.assertEqual(fresh["overall_state"], "OCCUPIED")
+            self.assertTrue(fresh["graduation_ready"])
+            fresh_gates = {g["gate"]: g for g in fresh["gates"]}
+            self.assertEqual(fresh_gates[2]["status"], "PASS")
+            self.assertEqual(fresh_gates[4]["status"], "READY")
+            self.assertEqual(eval_spy.call_count, 1)
+
+            # 4s later (within 5s RFMAP_CACHE_TTL_S): sample age 33s > 30s -> must invalidate
+            stale = deck_server.get_rfmap_snapshot(now=base_now + 32.0)
+            self.assertEqual(eval_spy.call_count, 2)
+            self.assertEqual(stale["overall_state"], "STANDBY")
+            self.assertEqual(stale["reason"], "STALE_RF_INPUT")
+            self.assertFalse(stale["graduation_ready"])
+            stale_gates = {g["gate"]: g for g in stale["gates"]}
+            self.assertEqual(stale_gates[2]["status"], "FAIL")
+            self.assertEqual(stale_gates[4]["status"], "BLOCKED")
+
+            # Verify cached result matches uncached evaluation
+            deck_server.invalidate_rfmap_cache()
+            uncached = deck_server.get_rfmap_snapshot(now=base_now + 32.0)
+            self.assertEqual(stale, uncached)
+
+    def test_max_stale_s_override_does_not_collide_in_cache(self) -> None:
+        base_now = 1_750_000_000.0
+        self._write_graduated_fixture(base_now, sample_ts=base_now - 1.0, state_ts=base_now)
+
+        with mock.patch.object(
+            rfmap_gates, "evaluate_all_gates", wraps=rfmap_gates.evaluate_all_gates
+        ) as eval_spy:
+            # At +15s, age is 16s: fresh under 30s limit, stale under 10s limit
+            snap_30 = deck_server.get_rfmap_snapshot(now=base_now + 15.0, max_stale_s=30.0)
+            self.assertEqual(snap_30["overall_state"], "OCCUPIED")
+            self.assertTrue(snap_30["graduation_ready"])
+            self.assertEqual(eval_spy.call_count, 1)
+
+            snap_10 = deck_server.get_rfmap_snapshot(now=base_now + 15.0, max_stale_s=10.0)
+            self.assertEqual(eval_spy.call_count, 2)
+            self.assertEqual(snap_10["overall_state"], "STANDBY")
+            self.assertEqual(snap_10["reason"], "STALE_RF_INPUT")
+            self.assertFalse(snap_10["graduation_ready"])
+            gates_10 = {g["gate"]: g for g in snap_10["gates"]}
+            self.assertEqual(gates_10[2]["status"], "FAIL")
+            self.assertEqual(gates_10[4]["status"], "BLOCKED")
+
+    def test_state_ts_expiry_transition_invalidates_cache(self) -> None:
+        base_now = 1_750_000_000.0
+        # sample_ts is 4s older than ts so sample_ts goes stale before ts
+        self._write_graduated_fixture(base_now, sample_ts=base_now - 4.0, state_ts=base_now)
+
+        with mock.patch.object(
+            rfmap_gates, "evaluate_all_gates", wraps=rfmap_gates.evaluate_all_gates
+        ) as eval_spy:
+            # At +29s: sample_ts age is 33s (stale), ts age is 29s (still fresh)
+            first = deck_server.get_rfmap_snapshot(now=base_now + 29.0)
+            self.assertEqual(eval_spy.call_count, 1)
+            g2_first = {g["gate"]: g for g in first["gates"]}[2]
+            self.assertEqual(g2_first["status"], "FAIL")
+            self.assertIn("sample_ts is stale", g2_first["reason"])
+            self.assertNotIn("occupancy_state ts is stale", g2_first["reason"])
+
+            # 2s later (within 5s TTL): ts age is 31s (> 30s) -> must re-evaluate
+            second = deck_server.get_rfmap_snapshot(now=base_now + 31.0)
+            self.assertEqual(eval_spy.call_count, 2)
+            g2_second = {g["gate"]: g for g in second["gates"]}[2]
+            self.assertEqual(g2_second["status"], "FAIL")
+            self.assertIn("occupancy_state ts is stale", g2_second["reason"])
+
+    def test_backward_clock_and_future_skew_transitions_invalidate_cache(self) -> None:
+        base_now = 1_750_000_000.0
+        self._write_graduated_fixture(base_now, sample_ts=base_now, state_ts=base_now)
+
+        with mock.patch.object(
+            rfmap_gates, "evaluate_all_gates", wraps=rfmap_gates.evaluate_all_gates
+        ) as eval_spy:
+            # Stale at +31s, then clock steps backward 3s to +28s (fresh again)
+            stale = deck_server.get_rfmap_snapshot(now=base_now + 31.0)
+            self.assertFalse(stale["graduation_ready"])
+            self.assertEqual(stale["reason"], "STALE_RF_INPUT")
+            self.assertEqual(eval_spy.call_count, 1)
+
+            recovered = deck_server.get_rfmap_snapshot(now=base_now + 28.0)
+            self.assertEqual(eval_spy.call_count, 2)
+            self.assertTrue(recovered["graduation_ready"])
+            self.assertEqual(recovered["overall_state"], "OCCUPIED")
+
+            # Crossing -RFMAP_FUTURE_SKEW_S (-5s) within 5s TTL
+            deck_server.invalidate_rfmap_cache()
+            near_skew = deck_server.get_rfmap_snapshot(now=base_now - 4.0)
+            self.assertEqual(near_skew["overall_state"], "OCCUPIED")
+            self.assertEqual(eval_spy.call_count, 3)
+
+            skewed = deck_server.get_rfmap_snapshot(now=base_now - 6.0)
+            self.assertEqual(eval_spy.call_count, 4)
+            self.assertEqual(skewed["overall_state"], "STANDBY")
+            self.assertEqual(skewed["reason"], "STALE_RF_INPUT")
+
+            # Crossing -stale_limit (-30s) within 5s TTL triggers Gate 2 future-skew FAIL
+            deck_server.invalidate_rfmap_cache()
+            before_gate_skew = deck_server.get_rfmap_snapshot(now=base_now - 29.0)
+            self.assertTrue(before_gate_skew["graduation_ready"])
+            self.assertEqual(eval_spy.call_count, 5)
+
+            after_gate_skew = deck_server.get_rfmap_snapshot(now=base_now - 31.0)
+            self.assertEqual(eval_spy.call_count, 6)
+            self.assertFalse(after_gate_skew["graduation_ready"])
+            g2_skew = {g["gate"]: g for g in after_gate_skew["gates"]}[2]
+            self.assertEqual(g2_skew["status"], "FAIL")
+
+    def test_steady_state_cache_reuse_in_fresh_stale_and_malformed_states(self) -> None:
+        base_now = 1_750_000_000.0
+        self._write_graduated_fixture(base_now, sample_ts=base_now - 1.0, state_ts=base_now)
+
+        with mock.patch.object(
+            rfmap_gates, "evaluate_all_gates", wraps=rfmap_gates.evaluate_all_gates
+        ) as eval_spy:
+            # Steady fresh period (within 5s TTL) reuses cache
+            deck_server.get_rfmap_snapshot(now=base_now + 1.0)
+            deck_server.get_rfmap_snapshot(now=base_now + 4.0)
+            self.assertEqual(eval_spy.call_count, 1)
+
+            # Steady stale period (both sample_ts and ts already > 30s) reuses cache
+            deck_server.get_rfmap_snapshot(now=base_now + 35.0)
+            deck_server.get_rfmap_snapshot(now=base_now + 38.0)
+            self.assertEqual(eval_spy.call_count, 2)
+
+            # Malformed state (state_raw is None) reuses cache within 5s TTL
+            (self.tmpdir / "occupancy_state.json").write_text("{bad json", encoding="utf-8")
+            deck_server.get_rfmap_snapshot(now=base_now + 40.0)
+            deck_server.get_rfmap_snapshot(now=base_now + 43.0)
+            self.assertEqual(eval_spy.call_count, 3)
+
+            # Dict lacking finite sample_ts and ts also reuses cache within 5s TTL
+            write_json_atomic(self.tmpdir / "occupancy_state.json", {"overall_state": "STANDBY"})
+            deck_server.get_rfmap_snapshot(now=base_now + 50.0)
+            deck_server.get_rfmap_snapshot(now=base_now + 53.0)
+            self.assertEqual(eval_spy.call_count, 4)
+
 
 class TestRfmapHttpAndIsolation(unittest.TestCase):
     def setUp(self) -> None:
