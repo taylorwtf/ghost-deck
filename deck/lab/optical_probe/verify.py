@@ -86,20 +86,34 @@ def _parse_positive_int(value: Any) -> Optional[int]:
     return value
 
 
-def load_jsonl_stream(base_path: str) -> List[Dict[str, Any]]:
+def load_jsonl_stream(
+    base_path: str,
+    *,
+    max_bytes: int = DEFAULT_MAX_JSONL_READ_BYTES,
+    prefer_newest: bool = False,
+) -> List[Dict[str, Any]]:
     """Load records from an active JSONL file and any rotated ``.N`` backups."""
-    records: List[Dict[str, Any]] = []
+    parsed_max_bytes = _parse_positive_int(max_bytes)
+    if parsed_max_bytes is None:
+        return []
+
     backups: List[tuple[int, str]] = []
     for candidate in glob.glob(f"{glob.escape(base_path)}.*"):
         suffix = candidate[len(base_path) + 1 :]
         if suffix.isdigit():
             backups.append((int(suffix), candidate))
-    # Oldest backup first, active file last
-    ordered_paths = [p for _, p in sorted(backups, reverse=True)]
-    ordered_paths.append(base_path)
 
-    remaining_bytes = DEFAULT_MAX_JSONL_READ_BYTES
-    for path in ordered_paths:
+    if prefer_newest:
+        # Inspect active file first, then newest-to-oldest backups (.1, .2, ..., .N)
+        candidate_paths = [base_path] + [p for _, p in sorted(backups)]
+    else:
+        # Oldest backup first, active file last
+        candidate_paths = [p for _, p in sorted(backups, reverse=True)]
+        candidate_paths.append(base_path)
+
+    remaining_bytes = parsed_max_bytes
+    selected: List[tuple[str, int]] = []
+    for path in candidate_paths:
         if remaining_bytes <= 0:
             break
         try:
@@ -110,13 +124,25 @@ def load_jsonl_stream(base_path: str) -> List[Dict[str, Any]]:
             continue
         if st.st_size > remaining_bytes:
             continue
+        selected.append((path, st.st_size))
+        remaining_bytes = max(0, remaining_bytes - st.st_size)
+
+    if prefer_newest:
+        # Load selected segments in chronological order (oldest selected backup first, active file last)
+        selected.reverse()
+
+    records: List[Dict[str, Any]] = []
+    load_remaining = parsed_max_bytes
+    for path, seg_size in selected:
+        if load_remaining <= 0:
+            break
         segment_records = load_jsonl(
             path,
             skip_invalid=True,
-            max_bytes=remaining_bytes,
+            max_bytes=load_remaining,
         )
         records.extend(segment_records)
-        remaining_bytes = max(0, remaining_bytes - st.st_size)
+        load_remaining = max(0, load_remaining - seg_size)
     return records
 
 
@@ -125,7 +151,7 @@ def deduplicate_live_samples(
 ) -> List[Dict[str, Any]]:
     """Return unique ``STATUS_LIVE`` records deduplicated by ``(backend, ts)``."""
     unique: List[Dict[str, Any]] = []
-    seen_keys: set[tuple[Any, float]] = set()
+    seen_keys: set[tuple[Optional[str], float]] = set()
     for rec in samples:
         if not isinstance(rec, dict):
             continue
@@ -136,7 +162,10 @@ def deduplicate_live_samples(
         parsed_ts = _parse_finite_float(rec.get("ts"))
         if parsed_ts is None or parsed_ts < 0.0:
             continue
-        key = (rec.get("backend"), parsed_ts)
+        backend = rec.get("backend")
+        if backend is not None and not isinstance(backend, str):
+            continue
+        key = (backend, parsed_ts)
         if key in seen_keys:
             continue
         seen_keys.add(key)
@@ -390,8 +419,22 @@ def run_verification(
     max_align_sec: float = DEFAULT_MAX_ALIGN_SEC,
     max_total_bytes: int = DEFAULT_MAX_JSONL_BYTES,
 ) -> Dict[str, Any]:
-    samples = load_jsonl_stream(samples_jsonl)
-    witness_records = load_jsonl_stream(witness_jsonl)
+    parsed_stream_budget = _parse_positive_int(max_total_bytes)
+    stream_max_bytes = (
+        parsed_stream_budget
+        if parsed_stream_budget is not None
+        else DEFAULT_MAX_JSONL_READ_BYTES
+    )
+    samples = load_jsonl_stream(
+        samples_jsonl,
+        max_bytes=stream_max_bytes,
+        prefer_newest=True,
+    )
+    witness_records = load_jsonl_stream(
+        witness_jsonl,
+        max_bytes=stream_max_bytes,
+        prefer_newest=True,
+    )
 
     luma_res = verify_luminance_delta(samples, min_delta=min_luma_delta)
     motion_res = verify_motion_energy_spike(
