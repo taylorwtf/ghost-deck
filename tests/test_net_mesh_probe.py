@@ -3195,6 +3195,258 @@ class TestTeardownAndDeadmanWatchdog(unittest.TestCase):
             signal.signal(signal.SIGINT, orig_sigint)
             signal.signal(signal.SIGTERM, orig_sigterm)
 
+    def test_verify_clean_teardown_accepts_confirmed_missing_device_stderr_variants(self) -> None:
+        plan = teardown.TeardownPlan(
+            wg_interfaces=["wg-lab0"],
+            wg_netns=["wg-lab-peer-1234"],
+            htb_interface="rndis0",
+            ip_path="/sbin/ip",
+            tc_path="/sbin/tc",
+        )
+        for stderr_msg in (
+            'Device "wg-lab0" does not exist.\n',
+            'CAN\'T FIND DEVICE "wg-lab0"',
+            "No Such Device",
+        ):
+            with self.subTest(stderr=stderr_msg):
+                def fake_run(
+                    cmd: Sequence[str],
+                    _timeout: float,
+                    msg: str = stderr_msg,
+                ) -> Tuple[int, str, str]:
+                    if cmd[1:3] == ["link", "show"]:
+                        return 1, "", msg
+                    if cmd[1:3] == ["netns", "list"]:
+                        return 0, "", ""
+                    if cmd[1:3] == ["qdisc", "show"]:
+                        return 0, "qdisc pfifo_fast 0: dev rndis0 root\n", ""
+                    return 0, "", ""
+
+                res = teardown.verify_clean_teardown(plan, run_cmd=fake_run)
+                self.assertTrue(res["clean"])
+                self.assertEqual(res["stale_pids"], [])
+                self.assertEqual(res["stale_interfaces"], [])
+                self.assertEqual(res["stale_netns"], [])
+                self.assertFalse(res["stale_htb_qdisc"])
+                self.assertEqual(res["remaining_ephemeral_files"], [])
+                self.assertEqual(res["verification_errors"], [])
+
+    def test_verify_clean_teardown_fails_closed_on_command_errors_across_all_checks(self) -> None:
+        plan = teardown.TeardownPlan(
+            wg_interfaces=["wg-lab0"],
+            wg_netns=["wg-lab-peer-1234"],
+            htb_interface="rndis0",
+            ip_path="/sbin/ip",
+            tc_path="/sbin/tc",
+        )
+        long_err = "E" * 400
+        error_cases = [
+            (124, "timed out after 5.0s"),
+            (126, "Permission denied"),
+            (127, "No such file or directory"),
+            (2, "does not exist"),
+            (1, ""),
+            (1, "Operation not permitted"),
+            (1, long_err),
+        ]
+
+        checks = [
+            ("wg_interface", ["link", "show"], "wg-lab0", ["/sbin/ip", "link", "show", "dev", "wg-lab0"]),
+            ("wg_netns", ["netns", "list"], "wg-lab-peer-1234", ["/sbin/ip", "netns", "list"]),
+            ("htb_qdisc", ["qdisc", "show"], "rndis0", ["/sbin/tc", "qdisc", "show", "dev", "rndis0"]),
+        ]
+
+        for check_name, match_slice, expected_target, expected_cmd in checks:
+            for err_rc, err_msg in error_cases:
+                with self.subTest(check=check_name, rc=err_rc, stderr=err_msg[:32]):
+                    def fake_run(
+                        cmd: Sequence[str],
+                        _timeout: float,
+                        target_slice: List[str] = match_slice,
+                        rc_val: int = err_rc,
+                        msg_val: str = err_msg,
+                    ) -> Tuple[int, str, str]:
+                        if list(cmd[1:3]) == target_slice:
+                            return rc_val, "", msg_val
+                        if cmd[1:3] == ["link", "show"]:
+                            return 1, "", "does not exist"
+                        if cmd[1:3] == ["netns", "list"]:
+                            return 0, "", ""
+                        if cmd[1:3] == ["qdisc", "show"]:
+                            return 0, "qdisc pfifo_fast 0: dev rndis0 root\n", ""
+                        return 0, "", ""
+
+                    res = teardown.verify_clean_teardown(plan, run_cmd=fake_run)
+                    self.assertFalse(res["clean"])
+                    self.assertEqual(res["stale_pids"], [])
+                    self.assertEqual(res["stale_interfaces"], [])
+                    self.assertEqual(res["stale_netns"], [])
+                    self.assertFalse(res["stale_htb_qdisc"])
+                    self.assertEqual(res["remaining_ephemeral_files"], [])
+                    self.assertEqual(len(res["verification_errors"]), 1)
+                    entry = res["verification_errors"][0]
+                    self.assertEqual(entry["check"], check_name)
+                    self.assertEqual(entry["target"], expected_target)
+                    self.assertEqual(entry["cmd"], expected_cmd)
+                    self.assertEqual(entry["returncode"], err_rc)
+                    self.assertEqual(entry["stderr"], err_msg.strip()[:256])
+                    self.assertLessEqual(len(entry["stderr"]), 256)
+
+    def test_teardown_manager_disarms_and_restores_signals_when_verification_fails(self) -> None:
+        orig_sigint = signal.getsignal(signal.SIGINT)
+        orig_sigterm = signal.getsignal(signal.SIGTERM)
+        plan = teardown.TeardownPlan(
+            wg_interfaces=["wg-lab0"],
+            wg_netns=["wg-lab-peer-1234"],
+            htb_interface="rndis0",
+            ip_path="/sbin/ip",
+            tc_path="/sbin/tc",
+        )
+
+        def fake_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            if cmd[1:3] == ["link", "show"]:
+                return 124, "", "timed out after 5.0s"
+            if cmd[1:3] == ["netns", "list"]:
+                return 0, "", ""
+            if cmd[1:3] == ["qdisc", "show"]:
+                return 0, "qdisc pfifo_fast 0: dev rndis0 root\n", ""
+            return 0, "", ""
+
+        mgr = teardown.TeardownManager(
+            plan,
+            duration_s=10,
+            runtime_dir=self.tmpdir,
+            run_cmd=fake_run,
+            install_signals=True,
+            enable_watchdog=True,
+        )
+        try:
+            wd_pid = mgr.arm()
+            self.assertIsNotNone(wd_pid)
+            res = mgr.teardown()
+            self.assertFalse(res["verification"]["clean"])
+            self.assertEqual(len(res["verification"]["verification_errors"]), 1)
+            self.assertIsNone(mgr._watchdog)
+            self.assertEqual(signal.getsignal(signal.SIGINT), orig_sigint)
+            self.assertEqual(signal.getsignal(signal.SIGTERM), orig_sigterm)
+        finally:
+            if mgr._watchdog is not None:
+                mgr._watchdog.disarm()
+                mgr._watchdog = None
+            signal.signal(signal.SIGINT, orig_sigint)
+            signal.signal(signal.SIGTERM, orig_sigterm)
+
+    def test_run_probe_reports_teardown_verification_failed_vs_incomplete(self) -> None:
+        fake_diag = os.path.join(self.tmpdir, "diag")
+        with open(fake_diag, "w", encoding="utf-8") as fh:
+            fh.write("diag")
+
+        def fake_which(name: str) -> Optional[str]:
+            return f"/usr/bin/{name}" if name in ("ip", "tc", "wg", "bridge") else None
+
+        def deck_ok(host: str, port: int) -> Dict[str, Any]:
+            _ = (host, port)
+            return {
+                "status": "HEALTHY",
+                "reachable": True,
+                "healthy": True,
+                "http_status": 200,
+                "latency_ms": 1.0,
+                "error": None,
+            }
+
+        def netlink_ok() -> Dict[str, Any]:
+            return {
+                "available": True,
+                "status": "OK",
+                "reason": "OK",
+                "family_id": 29,
+                "family_name": "wireguard",
+                "detail": "ok",
+            }
+
+        # Case 1: verification fails (rc=124 on ip link show) with no confirmed stale artifacts -> TEARDOWN_VERIFICATION_FAILED
+        def fake_run_verify_err(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            if cmd[1:] == ["-V"]:
+                return 0, "ip utility", ""
+            if cmd[1:4] == ["addr", "show", "dev"]:
+                return 0, "inet 10.77.77.2/24 brd 10.77.77.255 scope global rndis0\n", ""
+            if cmd[1:3] == ["link", "show"]:
+                return 124, "", "timed out after 5.0s"
+            if cmd[1:3] == ["netns", "list"]:
+                return 0, "", ""
+            return 0, "", ""
+
+        env_err = {
+            runtime.ENV_RUNTIME_ROOT: os.path.join(self.tmpdir, "rt_err"),
+            net_mesh_probe.ENV_OPT_IN: "1",
+        }
+        cfg = probe.ProbeConfig(
+            stage2_active=True,
+            duration_s=10,
+            diag_path=fake_diag,
+            install_signals=False,
+            enable_watchdog=False,
+        )
+        report_err = probe.run_probe(
+            cfg,
+            env=env_err,
+            which_fn=fake_which,
+            run_cmd=fake_run_verify_err,
+            deck_probe_fn=deck_ok,
+            netlink_probe_fn=netlink_ok,
+            wg_runner=lambda **_kw: {"status": "VERIFIED", "reason": "OK"},
+            htb_runner=lambda **_kw: {"status": "VERIFIED", "reason": "OK"},
+        )
+        self.assertEqual(report_err["status"], "STANDBY")
+        self.assertEqual(report_err["reason"], "TEARDOWN_VERIFICATION_FAILED")
+        self.assertEqual(report_err["stage2"]["status"], "STANDBY")
+        self.assertEqual(report_err["stage2"]["reason"], "TEARDOWN_VERIFICATION_FAILED")
+        verification_err = report_err["teardown"]["verification"]
+        self.assertFalse(verification_err["clean"])
+        self.assertEqual(verification_err["stale_interfaces"], [])
+        self.assertGreaterEqual(len(verification_err["verification_errors"]), 1)
+        self.assertEqual(verification_err["verification_errors"][0]["returncode"], 124)
+
+        with open(report_err["runtime_paths"]["report_path"], "r", encoding="utf-8") as fh:
+            persisted = json.load(fh)
+        self.assertEqual(persisted["status"], "STANDBY")
+        self.assertEqual(persisted["reason"], "TEARDOWN_VERIFICATION_FAILED")
+
+        # Case 2: confirmed stale interface remains alongside a verification error -> TEARDOWN_INCOMPLETE
+        def fake_run_stale_and_err(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            if cmd[1:] == ["-V"]:
+                return 0, "ip utility", ""
+            if cmd[1:4] == ["addr", "show", "dev"]:
+                return 0, "inet 10.77.77.2/24 brd 10.77.77.255 scope global rndis0\n", ""
+            if cmd[1:3] == ["link", "show"] and cmd[-1] == "wg-lab0":
+                return 0, "5: wg-lab0: <POINTOPOINT,NOARP,UP>\n", ""
+            if cmd[1:3] == ["link", "show"]:
+                return 124, "", "timed out after 5.0s"
+            if cmd[1:3] == ["netns", "list"]:
+                return 0, "", ""
+            return 0, "", ""
+
+        env_stale = {
+            runtime.ENV_RUNTIME_ROOT: os.path.join(self.tmpdir, "rt_stale"),
+            net_mesh_probe.ENV_OPT_IN: "1",
+        }
+        report_stale = probe.run_probe(
+            cfg,
+            env=env_stale,
+            which_fn=fake_which,
+            run_cmd=fake_run_stale_and_err,
+            deck_probe_fn=deck_ok,
+            netlink_probe_fn=netlink_ok,
+            wg_runner=lambda **_kw: {"status": "VERIFIED", "reason": "OK"},
+            htb_runner=lambda **_kw: {"status": "VERIFIED", "reason": "OK"},
+        )
+        self.assertEqual(report_stale["status"], "STANDBY")
+        self.assertEqual(report_stale["reason"], "TEARDOWN_INCOMPLETE")
+        self.assertEqual(report_stale["stage2"]["reason"], "TEARDOWN_INCOMPLETE")
+        self.assertFalse(report_stale["teardown"]["verification"]["clean"])
+        self.assertEqual(report_stale["teardown"]["verification"]["stale_interfaces"], ["wg-lab0"])
+
 
 class TestNonInterferenceAndLocalHttpBenchmark(unittest.TestCase):
     def setUp(self) -> None:

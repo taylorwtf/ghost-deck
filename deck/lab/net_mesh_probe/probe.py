@@ -631,9 +631,10 @@ def run_probe(
 
         wg_ok = bool(wg_result and wg_result.get("status") == "VERIFIED")
         htb_ok = bool(htb_result and htb_result.get("status") == "VERIFIED")
-        teardown_clean = bool(
-            teardown_res.get("verification", {}).get("clean", False)
-        )
+        verification = teardown_res.get("verification")
+        if not isinstance(verification, dict):
+            verification = {}
+        teardown_clean = bool(verification.get("clean", False))
         ni_ok = not ni_report["interference_detected"]
 
         if wg_ok and htb_ok and teardown_clean and ni_ok:
@@ -644,7 +645,18 @@ def run_probe(
             if not ni_ok:
                 s2_reason = "INTERFERENCE_DETECTED"
             elif not teardown_clean:
-                s2_reason = "TEARDOWN_INCOMPLETE"
+                has_stale_artifacts = bool(
+                    verification.get("stale_pids")
+                    or verification.get("stale_interfaces")
+                    or verification.get("stale_netns")
+                    or verification.get("stale_htb_qdisc")
+                    or verification.get("remaining_ephemeral_files")
+                )
+                has_verification_errors = bool(verification.get("verification_errors"))
+                if has_verification_errors and not has_stale_artifacts:
+                    s2_reason = "TEARDOWN_VERIFICATION_FAILED"
+                else:
+                    s2_reason = "TEARDOWN_INCOMPLETE"
             elif wg_result and wg_result.get("status") != "VERIFIED":
                 s2_reason = str(wg_result.get("reason") or "STANDBY")
             elif htb_result and htb_result.get("status") != "VERIFIED":

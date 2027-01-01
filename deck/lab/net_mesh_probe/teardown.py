@@ -257,12 +257,43 @@ def execute_teardown(
     }
 
 
+_MISSING_DEVICE_MARKERS = (
+    "does not exist",
+    "can't find device",
+    "no such device",
+)
+
+
+def _is_missing_device_stderr(stderr: str) -> bool:
+    lowered = (stderr or "").lower()
+    return any(marker in lowered for marker in _MISSING_DEVICE_MARKERS)
+
+
 def verify_clean_teardown(
     plan: TeardownPlan,
     *,
     run_cmd: CommandRunner = _default_run,
 ) -> Dict[str, Any]:
     """Verify zero stale ephemeral processes, interfaces, namespaces, or leftover HTB qdiscs remain."""
+    verification_errors: List[Dict[str, Any]] = []
+
+    def _record_error(
+        check: str,
+        target: str,
+        cmd: Sequence[str],
+        returncode: int,
+        stderr: str,
+    ) -> None:
+        verification_errors.append(
+            {
+                "check": check,
+                "target": target,
+                "cmd": list(cmd),
+                "returncode": returncode,
+                "stderr": (stderr or "").strip()[:256],
+            }
+        )
+
     stale_pids: List[int] = []
     seen_pids: set[int] = set()
     for raw_pid in plan.ephemeral_pids:
@@ -277,27 +308,39 @@ def verify_clean_teardown(
     for iface in plan.wg_interfaces:
         if not iface:
             continue
-        rc, _, _ = run_cmd([plan.ip_path, "link", "show", "dev", iface], 5.0)
+        cmd = [plan.ip_path, "link", "show", "dev", iface]
+        rc, _, err = run_cmd(cmd, 5.0)
         if rc == 0:
             stale_interfaces.append(iface)
+        elif rc == 1 and _is_missing_device_stderr(err):
+            continue
+        else:
+            _record_error("wg_interface", iface, cmd, rc, err)
 
     stale_netns: List[str] = []
     planned_netns = [ns for ns in plan.wg_netns if ns]
     if planned_netns:
-        rc, out, _ = run_cmd([plan.ip_path, "netns", "list"], 5.0)
+        cmd = [plan.ip_path, "netns", "list"]
+        rc, out, err = run_cmd(cmd, 5.0)
         if rc == 0:
             existing_netns = {
-                ln.strip().split()[0] for ln in out.splitlines() if ln.strip()
+                ln.strip().split()[0] for ln in (out or "").splitlines() if ln.strip()
             }
             for ns in planned_netns:
                 if ns in existing_netns:
                     stale_netns.append(ns)
+        else:
+            _record_error("wg_netns", ",".join(planned_netns), cmd, rc, err)
 
     stale_htb = False
     if plan.htb_interface and plan.htb_interface not in plan.wg_interfaces:
-        rc, out, _ = run_cmd([plan.tc_path, "qdisc", "show", "dev", plan.htb_interface], 5.0)
-        if rc == 0 and "qdisc htb 1:" in out:
-            stale_htb = True
+        cmd = [plan.tc_path, "qdisc", "show", "dev", plan.htb_interface]
+        rc, out, err = run_cmd(cmd, 5.0)
+        if rc == 0:
+            if "qdisc htb 1:" in (out or ""):
+                stale_htb = True
+        else:
+            _record_error("htb_qdisc", plan.htb_interface, cmd, rc, err)
 
     remaining_files = [p for p in plan.ephemeral_files if p and os.path.lexists(p)]
     clean = (
@@ -306,6 +349,7 @@ def verify_clean_teardown(
         and (not stale_netns)
         and (not stale_htb)
         and (not remaining_files)
+        and (not verification_errors)
     )
     return {
         "clean": clean,
@@ -314,6 +358,7 @@ def verify_clean_teardown(
         "stale_netns": stale_netns,
         "stale_htb_qdisc": stale_htb,
         "remaining_ephemeral_files": remaining_files,
+        "verification_errors": verification_errors,
     }
 
 
