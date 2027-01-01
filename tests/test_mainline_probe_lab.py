@@ -340,6 +340,7 @@ class TestOfflineDtsAndManifestValidation(unittest.TestCase):
             reg["verified"] = True
         for gpio in data["gpios"].values():
             gpio["verified"] = True
+        data["gpios"]["backlight_enable"]["placeholder"] = "tlmm 93 GPIO_ACTIVE_HIGH"
         data["init_sequence_placeholders"].update(
             {
                 "on_commands": ["0x11", "0x29"],
@@ -528,6 +529,12 @@ class TestOfflineDtsAndManifestValidation(unittest.TestCase):
             ("reset_empty_str", "reset_sequence", ["1 10", ""]),
             ("reset_whitespace", "reset_sequence", ["   "]),
             ("reset_null_item", "reset_sequence", ["1 10", None]),
+            ("reset_bool_true", "reset_sequence", [True]),
+            ("reset_bool_false", "reset_sequence", ["1 10", False]),
+            ("reset_empty_dict", "reset_sequence", [{}]),
+            ("reset_empty_nested_list", "reset_sequence", [[]]),
+            ("reset_non_empty_nested_list", "reset_sequence", [[1, 10]]),
+            ("reset_int_item", "reset_sequence", [1]),
         ]
         for label, field, value in command_cases:
             with self.subTest(case=label):
@@ -539,6 +546,198 @@ class TestOfflineDtsAndManifestValidation(unittest.TestCase):
                     any(field in e for e in res["errors"]),
                     msg=f"Expected '{field}' error for {label}, got {res['errors']}",
                 )
+
+        # Structured non-empty dict items in verified reset_sequence must pass
+        data_dict_reset = self._build_verified_manifest()
+        data_dict_reset["init_sequence_placeholders"]["reset_sequence"] = [
+            {"level": 1, "delay_ms": 10},
+            {"level": 0, "delay_ms": 10},
+            {"level": 1, "delay_ms": 20},
+        ]
+        res_dict_reset = self._write_and_validate_manifest("good_reset_dicts.json", data_dict_reset)
+        self.assertTrue(res_dict_reset["valid"], msg=f"Unexpected errors: {res_dict_reset['errors']}")
+
+    def test_verified_physical_rejects_invalid_dimensions_and_accepts_positive_numbers(self) -> None:
+        invalid_cases = [
+            ("width_missing", lambda d: d["physical"].pop("width_mm"), "physical.width_mm"),
+            ("height_missing", lambda d: d["physical"].pop("height_mm"), "physical.height_mm"),
+            ("width_null", lambda d: d["physical"].__setitem__("width_mm", None), "physical.width_mm"),
+            ("height_zero", lambda d: d["physical"].__setitem__("height_mm", 0), "physical.height_mm"),
+            ("width_negative", lambda d: d["physical"].__setitem__("width_mm", -10), "physical.width_mm"),
+            ("height_negative_float", lambda d: d["physical"].__setitem__("height_mm", -0.5), "physical.height_mm"),
+            ("width_bool_true", lambda d: d["physical"].__setitem__("width_mm", True), "physical.width_mm"),
+            ("height_bool_false", lambda d: d["physical"].__setitem__("height_mm", False), "physical.height_mm"),
+            ("width_string", lambda d: d["physical"].__setitem__("width_mm", "217"), "physical.width_mm"),
+            ("width_nan", lambda d: d["physical"].__setitem__("width_mm", float("nan")), "physical.width_mm"),
+            ("height_inf", lambda d: d["physical"].__setitem__("height_mm", float("inf")), "physical.height_mm"),
+            ("width_neg_inf", lambda d: d["physical"].__setitem__("width_mm", float("-inf")), "physical.width_mm"),
+        ]
+        for label, mutate, expected_token in invalid_cases:
+            with self.subTest(case=label):
+                data = self._build_verified_manifest()
+                mutate(data)
+                res = self._write_and_validate_manifest(f"bad_physical_{label}.json", data)
+                self.assertFalse(res["valid"], msg=f"Expected failure for {label}")
+                self.assertTrue(
+                    any(expected_token in e for e in res["errors"]),
+                    msg=f"Expected '{expected_token}' error for {label}, got {res['errors']}",
+                )
+
+        # Positive finite floats are valid physical dimensions
+        data_ok = self._build_verified_manifest()
+        data_ok["physical"]["width_mm"] = 216.96
+        data_ok["physical"]["height_mm"] = 135.6
+        res_ok = self._write_and_validate_manifest("good_physical_floats.json", data_ok)
+        self.assertTrue(res_ok["valid"], msg=f"Unexpected errors: {res_ok['errors']}")
+
+    def test_verified_dsi_rejects_invalid_fields_and_accepts_valid_lanes(self) -> None:
+        invalid_cases = [
+            ("lanes_missing", lambda d: d["dsi"].pop("lanes"), "dsi.lanes"),
+            ("lanes_null", lambda d: d["dsi"].__setitem__("lanes", None), "dsi.lanes"),
+            ("lanes_zero", lambda d: d["dsi"].__setitem__("lanes", 0), "dsi.lanes"),
+            ("lanes_negative", lambda d: d["dsi"].__setitem__("lanes", -2), "dsi.lanes"),
+            ("lanes_five", lambda d: d["dsi"].__setitem__("lanes", 5), "dsi.lanes"),
+            ("lanes_bool_true", lambda d: d["dsi"].__setitem__("lanes", True), "dsi.lanes"),
+            ("lanes_float", lambda d: d["dsi"].__setitem__("lanes", 4.0), "dsi.lanes"),
+            ("lanes_str", lambda d: d["dsi"].__setitem__("lanes", "4"), "dsi.lanes"),
+            ("format_missing", lambda d: d["dsi"].pop("format"), "dsi.format"),
+            ("format_null", lambda d: d["dsi"].__setitem__("format", None), "dsi.format"),
+            ("format_empty", lambda d: d["dsi"].__setitem__("format", ""), "dsi.format"),
+            ("format_whitespace", lambda d: d["dsi"].__setitem__("format", "   "), "dsi.format"),
+            ("format_int", lambda d: d["dsi"].__setitem__("format", 888), "dsi.format"),
+            ("mode_flags_missing", lambda d: d["dsi"].pop("mode_flags"), "dsi.mode_flags"),
+            ("mode_flags_null", lambda d: d["dsi"].__setitem__("mode_flags", None), "dsi.mode_flags"),
+            ("mode_flags_empty_list", lambda d: d["dsi"].__setitem__("mode_flags", []), "dsi.mode_flags"),
+            ("mode_flags_not_list", lambda d: d["dsi"].__setitem__("mode_flags", "MIPI_DSI_MODE_VIDEO"), "dsi.mode_flags"),
+            ("mode_flags_empty_entry", lambda d: d["dsi"].__setitem__("mode_flags", ["MIPI_DSI_MODE_VIDEO", ""]), "dsi.mode_flags"),
+            ("mode_flags_whitespace_entry", lambda d: d["dsi"].__setitem__("mode_flags", ["  "]), "dsi.mode_flags"),
+            ("mode_flags_non_str_entry", lambda d: d["dsi"].__setitem__("mode_flags", ["MIPI_DSI_MODE_VIDEO", 1]), "dsi.mode_flags"),
+            ("mode_flags_bool_entry", lambda d: d["dsi"].__setitem__("mode_flags", [True]), "dsi.mode_flags"),
+        ]
+        for label, mutate, expected_token in invalid_cases:
+            with self.subTest(case=label):
+                data = self._build_verified_manifest()
+                mutate(data)
+                res = self._write_and_validate_manifest(f"bad_dsi_{label}.json", data)
+                self.assertFalse(res["valid"], msg=f"Expected failure for {label}")
+                self.assertTrue(
+                    any(expected_token in e for e in res["errors"]),
+                    msg=f"Expected '{expected_token}' error for {label}, got {res['errors']}",
+                )
+
+        for lane_count in (1, 2, 3, 4):
+            with self.subTest(lanes=lane_count):
+                data_ok = self._build_verified_manifest()
+                data_ok["dsi"]["lanes"] = lane_count
+                res_ok = self._write_and_validate_manifest(f"good_dsi_lanes_{lane_count}.json", data_ok)
+                self.assertTrue(res_ok["valid"], msg=f"Unexpected errors: {res_ok['errors']}")
+
+    def test_verified_timings_refresh_hz_validation(self) -> None:
+        invalid_cases = [
+            ("missing", lambda d: d["timings"].pop("refresh_hz")),
+            ("null", lambda d: d["timings"].__setitem__("refresh_hz", None)),
+            ("zero", lambda d: d["timings"].__setitem__("refresh_hz", 0)),
+            ("negative", lambda d: d["timings"].__setitem__("refresh_hz", -60)),
+            ("bool_true", lambda d: d["timings"].__setitem__("refresh_hz", True)),
+            ("bool_false", lambda d: d["timings"].__setitem__("refresh_hz", False)),
+            ("string", lambda d: d["timings"].__setitem__("refresh_hz", "60")),
+            ("nan", lambda d: d["timings"].__setitem__("refresh_hz", float("nan"))),
+            ("inf", lambda d: d["timings"].__setitem__("refresh_hz", float("inf"))),
+            ("neg_inf", lambda d: d["timings"].__setitem__("refresh_hz", float("-inf"))),
+        ]
+        for label, mutate in invalid_cases:
+            with self.subTest(case=label):
+                data = self._build_verified_manifest()
+                mutate(data)
+                res = self._write_and_validate_manifest(f"bad_refresh_{label}.json", data)
+                self.assertFalse(res["valid"], msg=f"Expected failure for {label}")
+                self.assertTrue(
+                    any("timings.refresh_hz" in e for e in res["errors"]),
+                    msg=f"Expected timings.refresh_hz error for {label}, got {res['errors']}",
+                )
+
+        # Positive finite float refresh_hz is allowed when verified
+        data_ok = self._build_verified_manifest()
+        data_ok["timings"]["refresh_hz"] = 59.94
+        res_ok = self._write_and_validate_manifest("good_refresh_float.json", data_ok)
+        self.assertTrue(res_ok["valid"], msg=f"Unexpected errors: {res_ok['errors']}")
+
+    def test_verified_regulators_reject_missing_or_empty_fields(self) -> None:
+        invalid_cases = [
+            ("name_missing", lambda d: d["regulators"][0].pop("name"), "regulators[0].name"),
+            ("name_null", lambda d: d["regulators"][0].__setitem__("name", None), "regulators[0].name"),
+            ("name_empty", lambda d: d["regulators"][0].__setitem__("name", ""), "regulators[0].name"),
+            ("name_whitespace", lambda d: d["regulators"][0].__setitem__("name", "  "), "regulators[0].name"),
+            ("name_int", lambda d: d["regulators"][0].__setitem__("name", 5), "regulators[0].name"),
+            ("supply_missing", lambda d: d["regulators"][1].pop("supply_hint"), "regulators[1].supply_hint"),
+            ("supply_null", lambda d: d["regulators"][1].__setitem__("supply_hint", None), "regulators[1].supply_hint"),
+            ("supply_empty", lambda d: d["regulators"][1].__setitem__("supply_hint", ""), "regulators[1].supply_hint"),
+            ("supply_whitespace", lambda d: d["regulators"][1].__setitem__("supply_hint", "\t"), "regulators[1].supply_hint"),
+            ("supply_bool", lambda d: d["regulators"][1].__setitem__("supply_hint", True), "regulators[1].supply_hint"),
+        ]
+        for label, mutate, expected_token in invalid_cases:
+            with self.subTest(case=label):
+                data = self._build_verified_manifest()
+                mutate(data)
+                res = self._write_and_validate_manifest(f"bad_reg_{label}.json", data)
+                self.assertFalse(res["valid"], msg=f"Expected failure for {label}")
+                self.assertTrue(
+                    any(expected_token in e for e in res["errors"]),
+                    msg=f"Expected '{expected_token}' error for {label}, got {res['errors']}",
+                )
+
+    def test_verified_gpios_reject_missing_null_or_invalid_specs_and_accept_resolved_fields(self) -> None:
+        invalid_cases = [
+            ("prop_missing", lambda d: d["gpios"]["reset"].pop("property"), "gpios.reset.property"),
+            ("prop_null", lambda d: d["gpios"]["reset"].__setitem__("property", None), "gpios.reset.property"),
+            ("prop_empty", lambda d: d["gpios"]["reset"].__setitem__("property", ""), "gpios.reset.property"),
+            ("prop_whitespace", lambda d: d["gpios"]["reset"].__setitem__("property", "  "), "gpios.reset.property"),
+            ("prop_int", lambda d: d["gpios"]["reset"].__setitem__("property", 61), "gpios.reset.property"),
+            ("spec_null", lambda d: d["gpios"]["backlight_enable"].__setitem__("placeholder", None), "gpios.backlight_enable"),
+            ("spec_missing", lambda d: d["gpios"]["backlight_enable"].pop("placeholder"), "gpios.backlight_enable"),
+            ("spec_empty", lambda d: d["gpios"]["backlight_enable"].__setitem__("placeholder", ""), "gpios.backlight_enable"),
+            ("spec_whitespace", lambda d: d["gpios"]["backlight_enable"].__setitem__("placeholder", "   "), "gpios.backlight_enable"),
+            ("spec_int", lambda d: d["gpios"]["backlight_enable"].__setitem__("placeholder", 93), "gpios.backlight_enable"),
+            ("spec_bool", lambda d: d["gpios"]["backlight_enable"].__setitem__("placeholder", True), "gpios.backlight_enable"),
+            ("resolved_value_empty", lambda d: d["gpios"]["backlight_enable"].__setitem__("value", ""), "gpios.backlight_enable"),
+        ]
+        for label, mutate, expected_token in invalid_cases:
+            with self.subTest(case=label):
+                data = self._build_verified_manifest()
+                mutate(data)
+                res = self._write_and_validate_manifest(f"bad_gpio_{label}.json", data)
+                self.assertFalse(res["valid"], msg=f"Expected failure for {label}")
+                self.assertTrue(
+                    any(expected_token in e for e in res["errors"]),
+                    msg=f"Expected '{expected_token}' error for {label}, got {res['errors']}",
+                )
+
+        # Resolved 'value' or 'spec' field satisfies verified GPIO even if 'placeholder' is null/omitted
+        for field_name in ("value", "spec"):
+            with self.subTest(resolved_field=field_name):
+                data_ok = self._build_verified_manifest()
+                data_ok["gpios"]["backlight_enable"]["placeholder"] = None
+                data_ok["gpios"]["backlight_enable"][field_name] = "tlmm 93 GPIO_ACTIVE_HIGH"
+                res_ok = self._write_and_validate_manifest(f"good_gpio_{field_name}.json", data_ok)
+                self.assertTrue(res_ok["valid"], msg=f"Unexpected errors: {res_ok['errors']}")
+
+    def test_cli_validate_rejects_hollow_verified_manifest_with_null_gpio(self) -> None:
+        data = self._build_verified_manifest()
+        data["gpios"]["backlight_enable"]["placeholder"] = None
+        hollow_path = Path(self.tmpdir) / "hollow_verified.json"
+        hollow_path.write_text(json.dumps(data), encoding="utf-8")
+
+        runtime_root = os.path.join(self.tmpdir, "rt_hollow")
+        rc, out, _ = self._run_cli(
+            ["validate", "--panel-manifest", str(hollow_path)], runtime_root
+        )
+        self.assertEqual(rc, 1)
+        self.assertEqual(out["status"], pkg.STATUS_FAIL)
+        self.assertEqual(out["reason"], pkg.FAIL_ARTIFACT_VALIDATION)
+        self.assertFalse(out["artifacts"]["panel_manifest"]["valid"])
+        self.assertTrue(
+            any("gpios.backlight_enable" in e for e in out["artifacts"]["panel_manifest"]["errors"])
+        )
 
     def test_dts_with_zero_unverified_and_two_verified_markers_passes(self) -> None:
         graduated_dts = Path(self.tmpdir) / "graduated.dts"

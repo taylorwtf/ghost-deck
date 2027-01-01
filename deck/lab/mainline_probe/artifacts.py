@@ -8,6 +8,7 @@ offline without requiring ``dtc`` or network access.
 from __future__ import annotations
 
 import json
+import math
 import re
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -48,6 +49,23 @@ def _is_valid_utc_timestamp(value: str) -> bool:
     except ValueError:
         return False
     return parsed.tzinfo is not None and parsed.utcoffset() == timedelta(0)
+
+
+def _is_positive_number(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value > 0
+    )
+
+
+def _is_valid_reset_sequence_item(item: Any) -> bool:
+    if isinstance(item, str):
+        return bool(item.strip())
+    if isinstance(item, dict):
+        return len(item) > 0
+    return False
 
 
 def _strip_dts_comments(text: str) -> str:
@@ -221,6 +239,12 @@ def validate_panel_manifest(
             errors.append("physical.verified must be a boolean")
         else:
             physical_verified = raw_physical_verified
+        if physical_verified:
+            for dim_key in ("width_mm", "height_mm"):
+                if not _is_positive_number(physical.get(dim_key)):
+                    errors.append(
+                        f"Verified physical.{dim_key} must be a positive number"
+                    )
     elif "physical" in data:
         errors.append("physical section must be a JSON object")
 
@@ -232,6 +256,30 @@ def validate_panel_manifest(
             errors.append("dsi.verified must be a boolean")
         else:
             dsi_verified = raw_dsi_verified
+        if dsi_verified:
+            lanes = dsi.get("lanes")
+            if (
+                not isinstance(lanes, int)
+                or isinstance(lanes, bool)
+                or lanes < 1
+                or lanes > 4
+            ):
+                errors.append(
+                    "Verified dsi.lanes must be an integer between 1 and 4"
+                )
+            dsi_format = dsi.get("format")
+            if not isinstance(dsi_format, str) or not dsi_format.strip():
+                errors.append("Verified dsi.format must be a non-empty string")
+            mode_flags = dsi.get("mode_flags")
+            if not isinstance(mode_flags, list) or len(mode_flags) == 0:
+                errors.append("Verified dsi.mode_flags must be a non-empty list")
+            elif any(
+                not isinstance(flag, str) or not flag.strip()
+                for flag in mode_flags
+            ):
+                errors.append(
+                    "Verified dsi.mode_flags entries must be non-empty strings"
+                )
     elif "dsi" in data:
         errors.append("dsi section must be a JSON object")
 
@@ -268,6 +316,9 @@ def validate_panel_manifest(
                     errors.append(
                         f"ZERO-MOCK violation: unverified timings.{timing_key} must remain null"
                     )
+        if timings_verified:
+            if not _is_positive_number(timings.get("refresh_hz")):
+                errors.append("Verified timings.refresh_hz must be a positive number")
     elif "timings" in data:
         errors.append("timings section must be a JSON object")
 
@@ -288,6 +339,13 @@ def validate_panel_manifest(
                     regulators_flags.append(False)
                 else:
                     regulators_flags.append(raw_reg_verified)
+                    if raw_reg_verified:
+                        for reg_field in ("name", "supply_hint"):
+                            val = entry.get(reg_field)
+                            if not isinstance(val, str) or not val.strip():
+                                errors.append(
+                                    f"Verified regulators[{idx}].{reg_field} must be a non-empty string"
+                                )
     elif "regulators" in data:
         errors.append("regulators section must be a non-empty list")
 
@@ -308,6 +366,25 @@ def validate_panel_manifest(
                     gpios_flags.append(False)
                 else:
                     gpios_flags.append(raw_gpio_verified)
+                    if raw_gpio_verified:
+                        gpio_prop = entry.get("property")
+                        if not isinstance(gpio_prop, str) or not gpio_prop.strip():
+                            errors.append(
+                                f"Verified gpios.{gpio_name}.property must be a non-empty string"
+                            )
+                        gpio_spec = next(
+                            (
+                                entry.get(key)
+                                for key in ("value", "spec", "placeholder")
+                                if entry.get(key) is not None
+                            ),
+                            None,
+                        )
+                        if not isinstance(gpio_spec, str) or not gpio_spec.strip():
+                            errors.append(
+                                f"Verified gpios.{gpio_name} must specify a non-empty GPIO spec string "
+                                "in 'placeholder' (or 'value'/'spec')"
+                            )
     elif "gpios" in data:
         errors.append("gpios section must be a non-empty JSON object")
 
@@ -344,12 +421,10 @@ def validate_panel_manifest(
                 errors.append(
                     "Verified init_sequence_placeholders.reset_sequence must be a non-empty list"
                 )
-            elif any(
-                item is None or (isinstance(item, str) and not item.strip())
-                for item in reset_seq
-            ):
+            elif any(not _is_valid_reset_sequence_item(item) for item in reset_seq):
                 errors.append(
-                    "Verified init_sequence_placeholders.reset_sequence must not contain empty strings or null values"
+                    "Verified init_sequence_placeholders.reset_sequence entries must be "
+                    "non-empty strings or non-empty JSON objects"
                 )
         else:
             if (
