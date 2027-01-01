@@ -402,6 +402,7 @@ const STYLE = `
 .amap .rfmap-gate .gs-blocked{color:#f59e0b}
 .amap .rfmap-gate .gs-fail{color:${P.bad}}
 .amap .rfmap-note{font-size:0.625rem;color:${P.faint};line-height:1.35;margin:0}
+.amap .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
 .amap .hide{display:none!important}
 .amap main{flex:1 1 auto;display:flex;min-height:0}
 .amap #stage{flex:1 1 auto;position:relative;overflow:hidden;background:${P.stage}}
@@ -634,10 +635,11 @@ const SKELETON = `
       <g id="gGuides"></g><g id="gEdit"></g>
     </svg>
     <div id="toast"></div>
+    <div id="rfmapLive" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
     <div id="sheet" role="dialog" aria-modal="true" aria-hidden="true" tabindex="-1"></div>
   </div>
   <aside id="aside">
-    <section id="rfmapPanel" class="rfmap-panel hide" aria-live="polite"></section>
+    <section id="rfmapPanel" class="rfmap-panel hide"></section>
     <h2 id="trayTitle">Lights</h2>
     <div id="tray"></div>
     <div id="hint" tabindex="0"></div>
@@ -927,6 +929,7 @@ class MapCore {
     this._rfmapInFlight = false;
     this._rfmapData = null;
     this._rfmapErr = "";
+    this._rfmapLastLiveKey = "";
     this.sheetE = null;
     this.sheetRoom = null;
     this.sheetMode = null;
@@ -4614,7 +4617,10 @@ class MapCore {
     this._rfmapOn = false;
     this._rfmapPollGen += 1;
     this._rfmapInFlight = false;
+    this._rfmapLastLiveKey = "";
     this._rfmapClearTimer();
+    var live = this.el ? this.el("#rfmapLive") : null;
+    if (live) live.textContent = "";
   }
   toggleRfmap(forceState) {
     var next = typeof forceState === "boolean" ? forceState : !this._rfmapOn;
@@ -4633,7 +4639,10 @@ class MapCore {
     if (!next) {
       this._rfmapPollGen += 1;
       this._rfmapInFlight = false;
+      this._rfmapLastLiveKey = "";
       this._rfmapClearTimer();
+      var live = this.el ? this.el("#rfmapLive") : null;
+      if (live) live.textContent = "";
       if (panel) panel.classList.add("hide");
       if (this.gRfmap) {
         this.gRfmap.setAttribute("display", "none");
@@ -4802,6 +4811,62 @@ class MapCore {
       ? "RFMap poll error (" + this._rfmapErr + ") \u2014 STANDBY"
       : "Uncalibrated rooms stay in STANDBY";
     panel.appendChild(note);
+
+    var activeRoomId = d && typeof d.active_room === "string" ? d.active_room : "";
+    this._rfmapSyncLiveRegion(overall, activeRoomId, reason, calRooms, totRooms, gatesList, ageStale);
+  }
+  _rfmapSyncLiveRegion(overall, activeRoomId, reason, calRooms, totRooms, gatesList, ageStale) {
+    if (!this._rfmapOn) return;
+    if (!this._rfmapData && !this._rfmapErr) return;
+    var live = this.el ? this.el("#rfmapLive") : null;
+    if (!live) return;
+    var gateKeyParts = [];
+    var gateTextParts = [];
+    var i, gItem, gNum, gStat;
+    if (Array.isArray(gatesList)) {
+      for (i = 0; i < gatesList.length; i++) {
+        gItem = gatesList[i];
+        if (!gItem) continue;
+        gNum = String(gItem.gate || (i + 1));
+        gStat = String(gItem.status || "PENDING").toUpperCase();
+        gateKeyParts.push(gNum + ":" + gStat);
+        gateTextParts.push("G" + gNum + " " + gStat);
+      }
+    }
+    var errStr = this._rfmapErr ? String(this._rfmapErr) : "";
+    var key = [
+      overall,
+      activeRoomId,
+      reason,
+      String(calRooms),
+      String(totRooms),
+      gateKeyParts.join(","),
+      ageStale ? "1" : "0",
+      errStr
+    ].join("|");
+    if (key === this._rfmapLastLiveKey) return;
+    this._rfmapLastLiveKey = key;
+
+    var statusPart;
+    if (overall === "OCCUPIED") {
+      var actName = activeRoomId ? this._rfmapRoomName(activeRoomId) : "";
+      statusPart = actName ? "Occupied, " + actName : "Occupied";
+    } else if (overall === "QUIET") {
+      statusPart = "Quiet";
+    } else {
+      statusPart = "Standby (" + reason + ")";
+    }
+    var msg = "RF occupancy: " + statusPart + ".";
+    if (errStr) {
+      msg += " Poll error: " + errStr + ".";
+    } else if (ageStale) {
+      msg += " Data stale.";
+    }
+    msg += " " + String(calRooms) + " of " + String(totRooms) + " rooms calibrated.";
+    if (gateTextParts.length) {
+      msg += " Gates: " + gateTextParts.join(", ") + ".";
+    }
+    live.textContent = msg;
   }
   _rfmapRenderSvg() {
     var g = this.gRfmap;
