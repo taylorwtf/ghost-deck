@@ -2531,19 +2531,27 @@ class TestStageBWitnessGuardsAndVerification(unittest.TestCase):
                     motion_energy=1.5,
                 )
 
-        cap_bytes = 4096
+        cap_bytes = witness.MIN_TOTAL_JSONL_BYTES
         worker = witness.OpticalWitnessWorker(
             runtime_dir=self.runtime_dir,
             watchdog_state_path=str(self.wd_path),
             interval_sec=0.05,
-            max_total_bytes=cap_bytes,
+            max_total_bytes=4096,
             env={ENV_OPT_IN: "1"},
             backend=FastStaticBackend(),
+        )
+        # Sub-floor caps clamp to MIN_TOTAL_JSONL_BYTES to keep both rotating
+        # streams above the rotation-safe segment floor (backup_count=2).
+        self.assertEqual(worker.max_total_bytes, cap_bytes)
+        self.assertEqual(
+            worker.samples_writer.max_total_bytes + worker.witness_writer.max_total_bytes,
+            cap_bytes,
         )
         # Override sleep to avoid waiting during 60 cycles
         worker.interval_sec = 0.001
         summary = worker.run(max_cycles=60)
         self.assertEqual(summary["cycles"], 60)
+        self.assertEqual(summary["storage_cap_bytes"], cap_bytes)
         self.assertLessEqual(summary["storage_bytes"], cap_bytes)
 
     def test_sigterm_releases_lock_cleanly(self) -> None:
