@@ -1,7 +1,9 @@
 import importlib.util
+import json
 import os
 import select
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -309,6 +311,171 @@ class TestLteWatchUnixSocket(unittest.TestCase):
             content = f.read()
         self.assertIn("pgrep -f lte_watch.py >/dev/null", content)
         self.assertNotIn(":9999", content)
+
+    def test_main_sigterm_stops_qcsuper_unlinks_socket_closes_diag_and_exits_0(self):
+        ring_dir = os.path.join(self.tmpdir, "ring")
+        qcs_dir = os.path.join(self.tmpdir, "qcs")
+        os.makedirs(qcs_dir, exist_ok=True)
+        state_path = os.path.join(self.tmpdir, "lte_state.json")
+        sock_path = os.path.join(self.tmpdir, "run_sigterm", "diag.sock")
+        qcs_pid_file = os.path.join(self.tmpdir, "qcsuper.pid")
+        qcs_term_file = os.path.join(self.tmpdir, "qcsuper.termed")
+        diag_closed_file = os.path.join(self.tmpdir, "diag.closed")
+
+        stub_qcs = os.path.join(qcs_dir, "qcsuper.py")
+        with open(stub_qcs, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import os, signal, socket, sys, time\n"
+                "sock_arg = sys.argv[sys.argv.index('--tcp') + 1]\n"
+                "sock_path = sock_arg.split('unix:', 1)[1]\n"
+                "running = True\n"
+                "def _on_term(s, f):\n"
+                "    global running\n"
+                "    running = False\n"
+                "signal.signal(signal.SIGTERM, _on_term)\n"
+                "cli = None\n"
+                "deadline = time.monotonic() + 3.0\n"
+                "while time.monotonic() < deadline and running:\n"
+                "    try:\n"
+                "        cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+                "        cli.connect(sock_path)\n"
+                "        break\n"
+                "    except OSError:\n"
+                "        if cli is not None:\n"
+                "            cli.close()\n"
+                "            cli = None\n"
+                "        time.sleep(0.05)\n"
+                f"with open({qcs_pid_file!r}, 'w', encoding='utf-8') as f:\n"
+                "    f.write(str(os.getpid()))\n"
+                "while running:\n"
+                "    time.sleep(0.05)\n"
+                "if cli is not None:\n"
+                "    cli.close()\n"
+                f"with open({qcs_term_file!r}, 'w', encoding='utf-8') as f:\n"
+                "    f.write('terminated')\n"
+                "sys.exit(0)\n"
+            )
+
+        runner_code = (
+            "import os, socket, sys, threading\n"
+            f"sys.path.insert(0, {LTE_DIR!r})\n"
+            "import lte_watch\n"
+            f"lte_watch.RING = {ring_dir!r}\n"
+            f"lte_watch.QCS = {qcs_dir!r}\n"
+            f"lte_watch.STATE = {state_path!r}\n"
+            f"lte_watch.SOCK_PATH = {sock_path!r}\n"
+            "lte_watch.ALLOWED_UID = os.geteuid()\n"
+            "lte_watch.sim_state = lambda: 'ABSENT'\n"
+            "dev_s, bridge_s = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+            "def _watch_diag_close():\n"
+            "    try:\n"
+            "        while dev_s.recv(1024):\n"
+            "            pass\n"
+            "    except OSError:\n"
+            "        pass\n"
+            f"    with open({diag_closed_file!r}, 'w', encoding='utf-8') as f:\n"
+            "        f.write('closed')\n"
+            "    dev_s.close()\n"
+            "threading.Thread(target=_watch_diag_close, daemon=True).start()\n"
+            "def _open_diag(stop_event=None):\n"
+            "    fd = os.dup(bridge_s.fileno())\n"
+            "    bridge_s.close()\n"
+            "    return fd\n"
+            "lte_watch.open_diag = _open_diag\n"
+            "lte_watch.main()\n"
+        )
+
+        proc = subprocess.Popen(
+            [sys.executable, "-c", runner_code],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if os.path.exists(qcs_pid_file) and os.path.exists(sock_path):
+                    break
+                if proc.poll() is not None:
+                    self.fail(f"lte_watch exited early ({proc.returncode}): {proc.stderr.read()}")
+                time.sleep(0.05)
+            self.assertTrue(os.path.exists(qcs_pid_file), "stub qcsuper.py did not start")
+            self.assertTrue(os.path.exists(sock_path), "diag.sock was not created")
+
+            with open(qcs_pid_file, "r", encoding="utf-8") as fh:
+                qcs_pid = int(fh.read().strip())
+
+            t0 = time.monotonic()
+            proc.send_signal(signal.SIGTERM)
+            rc = proc.wait(timeout=6.0)
+            elapsed = time.monotonic() - t0
+
+            if rc != 0:
+                self.fail(f"expected exit 0, got {rc}, stderr={proc.stderr.read()}")
+            self.assertLess(elapsed, 6.0)
+            self.assertTrue(os.path.exists(qcs_term_file), "qcsuper.py did not receive SIGTERM")
+            with self.assertRaises(ProcessLookupError):
+                os.kill(qcs_pid, 0)
+            self.assertFalse(os.path.exists(sock_path), "diag.sock was not unlinked on SIGTERM")
+            self.assertTrue(os.path.exists(diag_closed_file), "/dev/diag fd was not closed")
+
+            with open(state_path, "r", encoding="utf-8") as fh:
+                saved = json.load(fh)
+            self.assertFalse(saved["diag_open"])
+            self.assertEqual(saved["status"], "STOPPED")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2)
+            proc.stdout.close()
+            proc.stderr.close()
+
+    def test_main_sigint_clean_shutdown_exits_0_and_restores_handlers(self):
+        ring_dir = os.path.join(self.tmpdir, "ring_sigint")
+        state_path = os.path.join(self.tmpdir, "lte_state_sigint.json")
+        dup_fd = os.dup(self.bridge_sock.fileno())
+        prev_term = signal.getsignal(signal.SIGTERM)
+        prev_int = signal.getsignal(signal.SIGINT)
+        started = threading.Event()
+
+        def _fake_serve_diag(fd, st, stop_event=None, exit_event=None, **kwargs):
+            started.set()
+            if stop_event is not None:
+                stop_event.wait(timeout=5.0)
+            if exit_event is not None:
+                exit_event.set()
+
+        def _fake_capture_window(cmd, timeout_s, cwd=None, stop_event=None):
+            if stop_event is not None:
+                stop_event.wait(timeout=5.0)
+            return False
+
+        def _send_sigint():
+            if started.wait(timeout=2.0):
+                os.kill(os.getpid(), signal.SIGINT)
+
+        sender = threading.Thread(target=_send_sigint, daemon=True)
+        sender.start()
+
+        with mock.patch.object(lte_watch, "RING", ring_dir), \
+             mock.patch.object(lte_watch, "STATE", state_path), \
+             mock.patch.object(lte_watch, "open_diag", return_value=dup_fd), \
+             mock.patch.object(lte_watch, "sim_state", return_value="ABSENT"), \
+             mock.patch.object(lte_watch, "serve_diag", side_effect=_fake_serve_diag), \
+             mock.patch.object(lte_watch, "_run_capture_window", side_effect=_fake_capture_window):
+            with self.assertRaises(SystemExit) as cm:
+                lte_watch.main()
+
+        sender.join(timeout=2.0)
+        self.assertEqual(cm.exception.code, 0)
+        self.assertEqual(signal.getsignal(signal.SIGTERM), prev_term)
+        self.assertEqual(signal.getsignal(signal.SIGINT), prev_int)
+        with self.assertRaises(OSError):
+            os.fstat(dup_fd)
+        with open(state_path, "r", encoding="utf-8") as fh:
+            saved = json.load(fh)
+        self.assertFalse(saved["diag_open"])
+        self.assertEqual(saved["status"], "STOPPED")
 
 
 if __name__ == "__main__":
