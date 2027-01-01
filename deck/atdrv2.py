@@ -1,28 +1,43 @@
-import os,termios,tty,select,time,sys
-PORT='/dev/at_usb0'
-print('PHASE1 open test',flush=True); t0=time.time()
-try:
-    fd=os.open(PORT,os.O_RDWR|os.O_NONBLOCK)
-    print('OPENED fd=%d in %.2fs'%(fd,time.time()-t0),flush=True)
-except Exception as e:
-    print('OPENFAIL',repr(e),flush=True); sys.exit(0)
-try: tty.setraw(fd)
-except Exception as e: print('RAWFAIL',repr(e),flush=True)
-def ask(cmd,wait=1.0):
-    try: os.write(fd,(cmd+'\r\n').encode())
-    except Exception as e: return ('WF'+repr(e)).encode()
-    end=time.time()+wait; buf=b''
-    while time.time()<end:
-        r,_,_=select.select([fd],[],[],0.15)
-        if r:
-            try: d=os.read(fd,1024)
-            except Exception: d=b''
-            if d:
-                buf+=d
-                if b'OK' in buf or b'ERROR' in buf: break
-    return buf
-for c in ['AT','ATI','AT+CSQ','AT+GSN']:
-    print('>> '+c,flush=True)
-    r=ask(c).decode('utf8','replace').strip()
-    print(r if r else '(none)',flush=True)
-print('=== DONE ===',flush=True)
+#!/usr/bin/env python3
+"""Legacy `/dev/at_usb0` entrypoint delegated to `deck.lab.modem_ctrl_probe`.
+
+All safety guards (opt-in gating, exclusive non-blocking `flock` with
+`O_NOFOLLOW`, `/proc/<pid>/fd` holder scanning, strict read-only AT allowlist,
+RX buffer flushing, TTY attribute save/restore, and guaranteed descriptor
+cleanup) are enforced by `deck.lab.modem_ctrl_probe`.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from typing import Optional, Sequence, Tuple
+
+DEFAULT_AT_DEVICE = "/dev/at_usb0"
+DEFAULT_SMD_GLOBS: Tuple[str, ...] = (DEFAULT_AT_DEVICE,)
+
+
+def _ensure_repo_root_on_sys_path() -> str:
+    """Ensure the repository root is on `sys.path` for direct script execution."""
+    repo_root = os.path.dirname(
+        os.path.dirname(os.path.realpath(os.path.abspath(__file__)))
+    )
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    return repo_root
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    """Run the guarded AT probe targeting `/dev/at_usb0` by default."""
+    _ensure_repo_root_on_sys_path()
+    from deck.lab.modem_ctrl_probe import probe
+
+    return probe.main(
+        argv,
+        default_smd_globs=DEFAULT_SMD_GLOBS,
+        default_qmux_socket_globs=(),
+    )
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -389,23 +389,36 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def main(
+    argv: Optional[Sequence[str]] = None,
+    *,
+    default_smd_globs: Tuple[str, ...] = DEFAULT_SMD_GLOBS,
+    default_qmux_socket_globs: Tuple[str, ...] = DEFAULT_QMUX_SOCKET_GLOBS,
+) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     config = ProbeConfig(
         lockfile=args.lockfile,
         report_path=args.report_path,
-        smd_globs=tuple(args.smd_globs) if args.smd_globs else DEFAULT_SMD_GLOBS,
+        smd_globs=(
+            tuple(args.smd_globs) if args.smd_globs is not None else default_smd_globs
+        ),
         smd_at_ports=(
-            tuple(args.smd_at_ports) if args.smd_at_ports else DEFAULT_SMD_AT_PORTS
+            tuple(args.smd_at_ports)
+            if args.smd_at_ports is not None
+            else DEFAULT_SMD_AT_PORTS
         ),
         qmux_socket_globs=(
             tuple(args.qmux_socket_globs)
-            if args.qmux_socket_globs
-            else DEFAULT_QMUX_SOCKET_GLOBS
+            if args.qmux_socket_globs is not None
+            else default_qmux_socket_globs
         ),
         proc_root=args.proc_root,
-        at_commands=tuple(args.at_commands) if args.at_commands else READONLY_AT_COMMANDS,
+        at_commands=(
+            tuple(args.at_commands)
+            if args.at_commands is not None
+            else READONLY_AT_COMMANDS
+        ),
         at_timeout=args.at_timeout,
         qmi_timeout=args.qmi_timeout,
     )

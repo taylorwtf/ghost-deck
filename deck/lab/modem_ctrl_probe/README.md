@@ -4,8 +4,9 @@
 
 On the Lenovo TB-X704V (`MSM8953`), production `deck/modem_log.py` only tails passive
 DLF rings, `dumpsys telephony.registry` returns no cell data, Android `rfprobe` hits
-binder denial under Magisk `su`, and orphaned scripts (`deck/atdrv.py`, `deck/atdrv2.py`)
-hardcode `/dev/at_usb0` without SMD/QMI enumeration or contention guards.
+binder denial under Magisk `su`, and legacy scripts (`deck/atdrv.py`, `deck/atdrv2.py`)
+now delegate `/dev/at_usb0` probing to `deck.lab.modem_ctrl_probe` so all AT entrypoints
+enforce the same contention and read-only safety guards.
 
 `deck/lab/modem_ctrl_probe/` is an isolated, Python 3 stdlib-only, two-stage R&D probe
 that safely inventories internal Qualcomm SMD, AT, and QMI channels inside the chroot

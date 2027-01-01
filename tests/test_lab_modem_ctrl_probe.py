@@ -3,13 +3,17 @@
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
+import importlib
+import io
 import json
 import os
 import select
 import shutil
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import termios
@@ -1450,6 +1454,326 @@ class TestModemCtrlProbe(unittest.TestCase):
         )
         with self.assertRaises(TimeoutError):
             timeout_session.query_dms_operating_mode(active_cid)
+
+    # 18. Legacy AT wrappers (deck/atdrv.py, deck/atdrv2.py): import safety & clean source
+    def test_legacy_atdrv_wrappers_import_safe_and_clean_source(self):
+        forbidden_tokens = (
+            "os.open",
+            "tty.setraw",
+            "AT+GSN",
+            "AT+CGSN",
+            "AT+XCAP?",
+            "AT+QCFG?",
+            "AT+EMST?",
+            "AT+RB?",
+            "AT+XRES?",
+            "AT+DCAP?",
+            "AT+GMR",
+            "AT+COPS?",
+        )
+        for mod_name, rel_path in (
+            ("deck.atdrv", os.path.join("deck", "atdrv.py")),
+            ("deck.atdrv2", os.path.join("deck", "atdrv2.py")),
+        ):
+            abs_path = os.path.join(REPO_ROOT, rel_path)
+            with open(abs_path, "r", encoding="utf-8") as fh:
+                source = fh.read()
+            for token in forbidden_tokens:
+                self.assertNotIn(
+                    token,
+                    source,
+                    f"{rel_path} must not contain forbidden token {token!r}",
+                )
+
+            sys.modules.pop(mod_name, None)
+            with (
+                mock.patch(
+                    "os.open",
+                    side_effect=AssertionError(f"Importing {mod_name} must not call os.open"),
+                ),
+                mock.patch(
+                    "os.write",
+                    side_effect=AssertionError(f"Importing {mod_name} must not call os.write"),
+                ),
+                mock.patch(
+                    "tty.setraw",
+                    side_effect=AssertionError(f"Importing {mod_name} must not call tty.setraw"),
+                ),
+            ):
+                mod = importlib.import_module(mod_name)
+
+            self.assertTrue(callable(getattr(mod, "main", None)))
+
+    # 19. Legacy AT wrappers delegate to modem_ctrl_probe with /dev/at_usb0 default & CLI overrides
+    def test_legacy_atdrv_wrappers_delegate_default_at_usb0_scoping_and_cli_overrides(self):
+        for mod_name in ("deck.atdrv", "deck.atdrv2"):
+            mod = importlib.import_module(mod_name)
+            captured_configs = []
+
+            class _SpyProbe:
+                def __init__(self, config, env=None):
+                    captured_configs.append(config)
+
+                def run(self):
+                    return 0, {
+                        "status": pkg.STANDBY_OPT_IN_REQUIRED,
+                        "stage1_writes": 0,
+                    }
+
+            buf = io.StringIO()
+            with (
+                mock.patch.object(probe, "ModemCtrlProbe", _SpyProbe),
+                contextlib.redirect_stdout(buf),
+            ):
+                rc = mod.main([])
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(captured_configs), 1)
+            default_cfg = captured_configs[0]
+            self.assertEqual(default_cfg.smd_globs, ("/dev/at_usb0",))
+            self.assertEqual(default_cfg.qmux_socket_globs, ())
+            self.assertEqual(default_cfg.at_commands, pkg.READONLY_AT_COMMANDS)
+            self.assertEqual(default_cfg.lockfile, pkg.DEFAULT_LOCKFILE)
+
+            captured_configs.clear()
+            custom_smd = os.path.join(self.dev_dir, "at_usb0")
+            custom_qmux = os.path.join(self.qmux_dir, "*")
+            buf2 = io.StringIO()
+            with (
+                mock.patch.object(probe, "ModemCtrlProbe", _SpyProbe),
+                contextlib.redirect_stdout(buf2),
+            ):
+                rc2 = mod.main(
+                    [
+                        "--smd-glob",
+                        custom_smd,
+                        "--qmux-glob",
+                        custom_qmux,
+                        "--lockfile",
+                        self.lockfile,
+                        "--report-path",
+                        self.report_path,
+                        "--proc-root",
+                        self.proc_root,
+                        "--at-timeout",
+                        "0.3",
+                    ]
+                )
+
+            self.assertEqual(rc2, 0)
+            self.assertEqual(len(captured_configs), 1)
+            override_cfg = captured_configs[0]
+            self.assertEqual(override_cfg.smd_globs, (custom_smd,))
+            self.assertEqual(override_cfg.qmux_socket_globs, (custom_qmux,))
+            self.assertEqual(override_cfg.lockfile, self.lockfile)
+            self.assertEqual(override_cfg.report_path, self.report_path)
+            self.assertEqual(override_cfg.proc_root, self.proc_root)
+            self.assertAlmostEqual(override_cfg.at_timeout, 0.3)
+
+    # 20. Direct script execution works from any cwd without PYTHONPATH and enforces opt-in gate
+    def test_legacy_atdrv_wrappers_opt_in_gate_and_direct_script_execution(self):
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in (pkg.ENV_OPT_IN, "PYTHONPATH")
+        }
+        for rel_path in (
+            os.path.join("deck", "atdrv.py"),
+            os.path.join("deck", "atdrv2.py"),
+        ):
+            script_path = os.path.join(REPO_ROOT, rel_path)
+            for cwd in (REPO_ROOT, self.tmpdir):
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        script_path,
+                        "--lockfile",
+                        self.lockfile,
+                        "--report-path",
+                        self.report_path,
+                        "--proc-root",
+                        self.proc_root,
+                    ],
+                    cwd=cwd,
+                    env=clean_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    f"{rel_path} failed in cwd={cwd}: stderr={proc.stderr!r}",
+                )
+                report = json.loads(proc.stdout)
+                self.assertEqual(report["status"], pkg.STANDBY_OPT_IN_REQUIRED)
+                self.assertEqual(report["stage1_writes"], 0)
+                self.assertEqual(report["synthetic_values"], 0)
+
+    # 21. Legacy AT wrappers inherit flock, /proc holder, allowlist, and PTY termios guards
+    def test_legacy_atdrv_wrappers_inherit_lock_holder_allowlist_and_pty_guards(self):
+        for idx, mod_name in enumerate(("deck.atdrv", "deck.atdrv2")):
+            mod = importlib.import_module(mod_name)
+            at_usb0 = os.path.join(self.dev_dir, f"at_usb{idx}")
+            with open(at_usb0, "wb") as fh:
+                fh.write(b"")
+
+            # A. Exclusive flock contention -> STANDBY_LOCK_CONTENDED
+            with open(self.lockfile, "wb") as held:
+                fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    buf = io.StringIO()
+                    with (
+                        mock.patch.dict(os.environ, {pkg.ENV_OPT_IN: "1"}, clear=False),
+                        contextlib.redirect_stdout(buf),
+                    ):
+                        rc = mod.main(
+                            [
+                                "--smd-glob",
+                                at_usb0,
+                                "--lockfile",
+                                self.lockfile,
+                                "--report-path",
+                                self.report_path,
+                                "--proc-root",
+                                self.proc_root,
+                            ]
+                        )
+                finally:
+                    fcntl.flock(held.fileno(), fcntl.LOCK_UN)
+
+            self.assertEqual(rc, 0)
+            lock_report = json.loads(buf.getvalue())
+            self.assertEqual(lock_report["status"], pkg.STANDBY_LOCK_CONTENDED)
+
+            # B. /proc/<pid>/fd holder guard -> STANDBY_NODE_BUSY
+            self._add_fake_proc(
+                4100 + idx, "rild", ["/vendor/bin/hw/rild"], [at_usb0]
+            )
+            buf_busy = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {pkg.ENV_OPT_IN: "1"}, clear=False),
+                contextlib.redirect_stdout(buf_busy),
+            ):
+                rc_busy = mod.main(
+                    [
+                        "--smd-glob",
+                        at_usb0,
+                        "--lockfile",
+                        self.lockfile,
+                        "--report-path",
+                        self.report_path,
+                        "--proc-root",
+                        self.proc_root,
+                    ]
+                )
+            self.assertEqual(rc_busy, 0)
+            busy_report = json.loads(buf_busy.getvalue())
+            self.assertEqual(busy_report["status"], pkg.STANDBY_NODE_BUSY)
+            self.assertEqual(busy_report["stage2_results"][0]["holders"][0]["comm"], "rild")
+            shutil.rmtree(os.path.join(self.proc_root, str(4100 + idx)))
+
+            # C. Unallowlisted legacy IMEI/vendor/mutating AT commands are rejected
+            for bad_cmd in (
+                "AT+GSN",
+                "AT+CGSN",
+                "AT+XCAP?",
+                "AT+QCFG?",
+                "AT+EMST?",
+                "AT+RB?",
+                "AT+XRES?",
+                "AT+DCAP?",
+                "AT+CFUN=0",
+            ):
+                with (
+                    mock.patch.dict(os.environ, {pkg.ENV_OPT_IN: "1"}, clear=False),
+                    self.assertRaises(ValueError, msg=f"{mod_name} must reject {bad_cmd!r}"),
+                ):
+                    mod.main(
+                        [
+                            "--smd-glob",
+                            at_usb0,
+                            "--lockfile",
+                            self.lockfile,
+                            "--report-path",
+                            self.report_path,
+                            "--proc-root",
+                            self.proc_root,
+                            "--at-cmd",
+                            bad_cmd,
+                        ]
+                    )
+
+            # D. Uncontested PTY target probes only READONLY_AT_COMMANDS and restores termios
+            os.unlink(at_usb0)
+            master_fd, slave_fd = os.openpty()
+            slave_path = os.ttyname(slave_fd)
+            orig_attrs = termios.tcgetattr(slave_fd)
+            os.symlink(slave_path, at_usb0)
+            stop_srv = threading.Event()
+            received_cmds = []
+
+            def _fake_at_usb_modem() -> None:
+                raw_buf = b""
+                while not stop_srv.is_set():
+                    r, _, _ = select.select([master_fd], [], [], 0.05)
+                    if not r:
+                        continue
+                    try:
+                        chunk = os.read(master_fd, 256)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    raw_buf += chunk
+                    while b"\n" in raw_buf:
+                        line, raw_buf = raw_buf.split(b"\n", 1)
+                        cmd = line.strip().decode("ascii", "replace").upper()
+                        received_cmds.append(cmd)
+                        if cmd == "ATI":
+                            os.write(master_fd, b"\r\nQUALCOMM MSM8953\r\nOK\r\n")
+                        elif cmd == "AT+CSQ":
+                            os.write(master_fd, b"\r\n+CSQ: 18,0\r\nOK\r\n")
+                        elif cmd == "AT+CFUN?":
+                            os.write(master_fd, b"\r\n+CFUN: 1\r\nOK\r\n")
+                        else:
+                            os.write(master_fd, b"\r\nOK\r\n")
+
+            srv_thread = threading.Thread(target=_fake_at_usb_modem, daemon=True)
+            srv_thread.start()
+            buf_ok = io.StringIO()
+            try:
+                with (
+                    mock.patch.dict(os.environ, {pkg.ENV_OPT_IN: "1"}, clear=False),
+                    contextlib.redirect_stdout(buf_ok),
+                ):
+                    rc_ok = mod.main(
+                        [
+                            "--smd-glob",
+                            at_usb0,
+                            "--lockfile",
+                            self.lockfile,
+                            "--report-path",
+                            self.report_path,
+                            "--proc-root",
+                            self.proc_root,
+                            "--at-timeout",
+                            "0.8",
+                        ]
+                    )
+                after_attrs = termios.tcgetattr(slave_fd)
+            finally:
+                stop_srv.set()
+                os.close(master_fd)
+                os.close(slave_fd)
+                srv_thread.join(timeout=1.0)
+
+            self.assertEqual(rc_ok, 0)
+            ok_report = json.loads(buf_ok.getvalue())
+            self.assertEqual(ok_report["status"], "PASS")
+            self.assertEqual(ok_report["verified_channels"], [at_usb0])
+            self.assertEqual(tuple(received_cmds), pkg.READONLY_AT_COMMANDS)
+            self.assertEqual(after_attrs, orig_attrs)
 
 
 if __name__ == "__main__":
