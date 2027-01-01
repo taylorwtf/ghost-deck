@@ -171,6 +171,7 @@ class TestStaticConstraints(unittest.TestCase):
             r'<canvas\b[^>]*\bid="field"[^>]*\bwidth="1864"[^>]*\bheight="1010"[^>]*>.*?</canvas>',
         )
         self.assertIn("function syncBootLayout()", html)
+        self.assertIn("function sizeCanvasToDisplay(", html)
         self.assertIn("orientationchange", html)
         self.assertIn('addEventListener("orientationchange",onFieldResize);', html)
 
@@ -732,12 +733,12 @@ class TestResponsiveBootAndField(unittest.TestCase):
         finally:
             fresh_ctx.close()
 
-        self.assertEqual(fresh["bw"], fresh["FW"])
-        self.assertEqual(fresh["bh"], fresh["FH"])
-        self.assertAlmostEqual(fresh["cssW"], fresh["bw"], delta=1.0)
-        self.assertAlmostEqual(fresh["cssH"], fresh["bh"], delta=1.0)
-        expected_h = max(1, round(fresh["bw"] * (1010.0 / 1864.0)))
-        self.assertEqual(fresh["bh"], expected_h)
+        self.assertEqual(fresh["bw"], fresh["FW"] * 2)
+        self.assertEqual(fresh["bh"], fresh["FH"] * 2)
+        self.assertAlmostEqual(fresh["cssW"], fresh["FW"], delta=1.0)
+        self.assertAlmostEqual(fresh["cssH"], fresh["FH"], delta=1.0)
+        expected_h = max(1, round(fresh["FW"] * (1010.0 / 1864.0)))
+        self.assertEqual(fresh["FH"], expected_h)
 
         # 2) Start in 1280x800 landscape at DPR 2, enter field view, then rotate to 800x1280
         ctx = self.browser.new_context(
@@ -783,17 +784,27 @@ class TestResponsiveBootAndField(unittest.TestCase):
                 };
             }"""
             )
-            self.assertEqual(rotated["bw"], rotated["FW"])
-            self.assertEqual(rotated["bh"], rotated["FH"])
+            self.assertEqual(rotated["bw"], rotated["FW"] * 2)
+            self.assertEqual(rotated["bh"], rotated["FH"] * 2)
+            self.assertEqual(
+                rotated["FW"],
+                fresh["FW"],
+                f"Expected rotated portrait logical width {fresh['FW']}, got {rotated['FW']}",
+            )
+            self.assertEqual(
+                rotated["FH"],
+                fresh["FH"],
+                f"Expected rotated portrait logical height {fresh['FH']} (no shrinkage), got {rotated['FH']}",
+            )
             self.assertEqual(
                 rotated["bw"],
                 fresh["bw"],
-                f"Expected rotated portrait width {fresh['bw']}, got {rotated['bw']}",
+                f"Expected rotated portrait backing width {fresh['bw']}, got {rotated['bw']}",
             )
             self.assertEqual(
                 rotated["bh"],
                 fresh["bh"],
-                f"Expected rotated portrait height {fresh['bh']} (no shrinkage), got {rotated['bh']}",
+                f"Expected rotated portrait backing height {fresh['bh']} (no shrinkage), got {rotated['bh']}",
             )
             self.assertAlmostEqual(rotated["cssW"], fresh["cssW"], delta=1.0)
             self.assertAlmostEqual(rotated["cssH"], fresh["cssH"], delta=1.0)
@@ -1338,6 +1349,258 @@ class TestResponsiveBootAndField(unittest.TestCase):
                             [],
                             f"Expected suppressed leader stems when calloutH == 0 at {width}x{height}",
                         )
+                finally:
+                    ctx.close()
+
+    def test_all_14_canvases_dpr_scaling_and_css_labels_tablet_and_mobile(self):
+        from tests.test_responsive_canvas_sizing_and_hit_tests import (
+            _install_full_telemetry_stubs,
+        )
+
+        view_canvases = [
+            ("hud", ["hudScopeC", "tlc", "opCanvas", "spk"]),
+            ("wifi", ["heatC"]),
+            ("lte", ["phyBig", "lteC"]),
+            ("fx", ["wf", "heat"]),
+            ("field", ["field"]),
+            ("graph", ["graphC", "sigC"]),
+        ]
+        # Canvases that always draw text labels in their active view
+        label_canvases = {
+            "hudScopeC",
+            "tlc",
+            "spk",
+            "heatC",
+            "phyBig",
+            "lteC",
+            "wf",
+            "heat",
+            "graphC",
+            "sigC",
+            "dwC",
+        }
+        field_payload = json.dumps(_make_field_payload())
+
+        for vw, vh, dpr in ((1280, 800, 2), (390, 844, 2), (390, 844, 3)):
+            expected_dpr = min(dpr, 2)
+            with self.subTest(viewport=f"{vw}x{vh}@dpr{dpr}"):
+                ctx = self.browser.new_context(
+                    viewport={"width": vw, "height": vh},
+                    device_scale_factor=dpr,
+                )
+                page = ctx.new_page()
+                errors = []
+                page.on("pageerror", lambda err: errors.append(str(err)))
+                page.add_init_script(
+                    """(function() {
+                        window.__dprFontLog = {};
+                        var origFillText = CanvasRenderingContext2D.prototype.fillText;
+                        CanvasRenderingContext2D.prototype.fillText = function(txt, x, y) {
+                            var cv = this.canvas;
+                            if (cv && cv.id) {
+                                var m = String(this.font || '').match(/(\\d+(?:\\.\\d+)?)px/);
+                                if (m) {
+                                    if (!window.__dprFontLog[cv.id]) window.__dprFontLog[cv.id] = [];
+                                    window.__dprFontLog[cv.id].push(parseFloat(m[1]));
+                                }
+                            }
+                            return origFillText.apply(this, arguments);
+                        };
+                    })();"""
+                )
+                _install_full_telemetry_stubs(page)
+                page.route(
+                    "**/api/field",
+                    lambda route: route.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=field_payload,
+                    ),
+                )
+                try:
+                    # 1. Verify #bootCanvas before entering deck
+                    page.goto(self.base_url, wait_until="domcontentloaded", timeout=15000)
+                    page.wait_for_timeout(450)
+                    boot_m = page.evaluate(
+                        """() => {
+                            var cv = document.getElementById('bootCanvas');
+                            return {
+                                attrW: cv.width,
+                                attrH: cv.height,
+                                clientW: cv.clientWidth,
+                                clientH: cv.clientHeight,
+                                logW: cv._logW,
+                                logH: cv._logH,
+                                dprUsed: cv._dpr
+                            };
+                        }"""
+                    )
+                    self.assertEqual(boot_m["dprUsed"], expected_dpr)
+                    self.assertAlmostEqual(
+                        boot_m["attrW"],
+                        round(boot_m["clientW"] * expected_dpr),
+                        delta=1,
+                        msg=f"#bootCanvas width mismatch at {vw}x{vh}@dpr{dpr}: {boot_m}",
+                    )
+                    self.assertAlmostEqual(
+                        boot_m["attrH"],
+                        round(boot_m["clientH"] * expected_dpr),
+                        delta=1,
+                        msg=f"#bootCanvas height mismatch at {vw}x{vh}@dpr{dpr}: {boot_m}",
+                    )
+
+                    # Enter deck
+                    page.locator("#enterB").click()
+                    page.wait_for_timeout(520)
+                    page.evaluate(
+                        """() => {
+                            if (typeof poll === 'function') poll();
+                            if (typeof fm === 'function') fm('graph');
+                            if (typeof fetchINS === 'function') fetchINS();
+                        }"""
+                    )
+                    page.wait_for_function(
+                        "() => window.M && window.HUD_CONS && window.HUD_CONS.length > 0",
+                        timeout=5000,
+                    )
+                    page.wait_for_timeout(200)
+
+                    checked = {"bootCanvas"}
+                    # 2. Verify all 12 view canvases across tabs
+                    for view_name, cids in view_canvases:
+                        page.evaluate(
+                            """(v) => {
+                                window.__dprFontLog = {};
+                                setView(v);
+                                if (v === 'hud') {
+                                    if (typeof hudScopeLoop === 'function') hudScopeLoop();
+                                    if (typeof spark === 'function') spark();
+                                    if (typeof timeline === 'function') timeline(window._renderCons || [], (window.M && window.M.watchdog && window.M.watchdog.alerts) || []);
+                                }
+                                if (v === 'wifi' && typeof drawHeat === 'function') drawHeat();
+                                if (v === 'lte') {
+                                    if (typeof drawLTETruth === 'function') drawLTETruth();
+                                    if (typeof renderLte === 'function') renderLte();
+                                }
+                                if (v === 'fx' && typeof drawFx2 === 'function') drawFx2();
+                                if (v === 'field' && typeof syncFieldSize === 'function') syncFieldSize();
+                                if (v === 'graph') {
+                                    if (typeof loadGraph === 'function') loadGraph();
+                                    if (typeof drawSigLab === 'function') drawSigLab(true);
+                                }
+                            }""",
+                            view_name,
+                        )
+                        page.wait_for_timeout(260)
+                        metrics = page.evaluate(
+                            """(cids) => {
+                                var out = {};
+                                for (var i = 0; i < cids.length; i++) {
+                                    var id = cids[i];
+                                    var cv = document.getElementById(id);
+                                    var fonts = window.__dprFontLog[id] || [];
+                                    var minFont = fonts.length ? Math.min.apply(null, fonts) : null;
+                                    var cw = cv.clientWidth;
+                                    var ch = cv.clientHeight;
+                                    var logW = cv._logW || cw;
+                                    var scaleX = cw > 0 ? (logW / cw) : 0;
+                                    out[id] = {
+                                        attrW: cv.width,
+                                        attrH: cv.height,
+                                        clientW: cw,
+                                        clientH: ch,
+                                        logW: cv._logW,
+                                        logH: cv._logH,
+                                        dprUsed: cv._dpr,
+                                        minFontPx: minFont,
+                                        effMinFontCssPx: (minFont != null && scaleX > 0) ? (minFont / scaleX) : null
+                                    };
+                                }
+                                if (cids.indexOf('field') >= 0 && window.FIMG) {
+                                    out._FIMG = {
+                                        w: window.FIMG.width,
+                                        h: window.FIMG.height,
+                                        dpr: window.FIMG._dpr,
+                                        FW: window.FW,
+                                        FH: window.FH
+                                    };
+                                }
+                                return out;
+                            }""",
+                            cids,
+                        )
+                        for cid in cids:
+                            checked.add(cid)
+                            m = metrics[cid]
+                            self.assertGreater(m["clientW"], 0, f"#{cid} zero clientWidth at {vw}x{vh}@dpr{dpr}")
+                            self.assertGreater(m["clientH"], 0, f"#{cid} zero clientHeight at {vw}x{vh}@dpr{dpr}")
+                            self.assertEqual(m["dprUsed"], expected_dpr, f"#{cid} dprUsed mismatch at {vw}x{vh}@dpr{dpr}: {m}")
+                            self.assertAlmostEqual(
+                                m["attrW"],
+                                round(m["clientW"] * expected_dpr),
+                                delta=2,
+                                msg=f"#{cid} width != clientWidth*min(dpr,2) at {vw}x{vh}@dpr{dpr}: {m}",
+                            )
+                            self.assertAlmostEqual(
+                                m["attrH"],
+                                round(m["clientH"] * expected_dpr),
+                                delta=2,
+                                msg=f"#{cid} height != clientHeight*min(dpr,2) at {vw}x{vh}@dpr{dpr}: {m}",
+                            )
+                            if cid in label_canvases:
+                                self.assertIsNotNone(
+                                    m["effMinFontCssPx"],
+                                    f"#{cid} drew no labels at {vw}x{vh}@dpr{dpr}: {m}",
+                                )
+                                self.assertGreaterEqual(
+                                    m["effMinFontCssPx"],
+                                    9.0,
+                                    f"#{cid} label shrank below 9 CSS px at {vw}x{vh}@dpr{dpr}: {m}",
+                                )
+                        if "_FIMG" in metrics:
+                            fm_m = metrics["_FIMG"]
+                            self.assertEqual(fm_m["dpr"], expected_dpr)
+                            self.assertEqual(fm_m["w"], round(fm_m["FW"] * expected_dpr))
+                            self.assertEqual(fm_m["h"], round(fm_m["FH"] * expected_dpr))
+
+                    # 3. Verify #dwC in contact drawer
+                    page.evaluate(
+                        """() => {
+                            window.__dprFontLog = {};
+                            if (typeof openDrawer === 'function') openDrawer('w:aa:bb:cc:dd:ee:01');
+                        }"""
+                    )
+                    page.wait_for_function(
+                        "() => document.getElementById('drawer').style.display === 'block'",
+                        timeout=5000,
+                    )
+                    page.wait_for_timeout(160)
+                    dw_m = page.evaluate(
+                        """() => {
+                            var cv = document.getElementById('dwC');
+                            var fonts = window.__dprFontLog['dwC'] || [];
+                            var minFont = fonts.length ? Math.min.apply(null, fonts) : null;
+                            var cw = cv.clientWidth;
+                            var logW = cv._logW || cw;
+                            var scaleX = cw > 0 ? (logW / cw) : 0;
+                            return {
+                                attrW: cv.width,
+                                attrH: cv.height,
+                                clientW: cw,
+                                clientH: cv.clientHeight,
+                                dprUsed: cv._dpr,
+                                effMinFontCssPx: (minFont != null && scaleX > 0) ? (minFont / scaleX) : null
+                            };
+                        }"""
+                    )
+                    checked.add("dwC")
+                    self.assertEqual(len(checked), 14)
+                    self.assertEqual(dw_m["dprUsed"], expected_dpr)
+                    self.assertAlmostEqual(dw_m["attrW"], round(dw_m["clientW"] * expected_dpr), delta=2)
+                    self.assertAlmostEqual(dw_m["attrH"], round(dw_m["clientH"] * expected_dpr), delta=2)
+                    self.assertIsNotNone(dw_m["effMinFontCssPx"])
+                    self.assertGreaterEqual(dw_m["effMinFontCssPx"], 9.0)
+                    self.assertEqual(errors, [], f"Unexpected page errors at {vw}x{vh}@dpr{dpr}: {errors}")
                 finally:
                     ctx.close()
 
