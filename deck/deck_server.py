@@ -3290,7 +3290,7 @@ def do_action(p, auth_token=None):
                 pass
             man = {}
             with contextlib.closing(s2_db()) as c:
-                for t in ("cells", "phy", "mib", "paging", "events", "wifi", "gnss"):
+                for t in _EXPORT_TABLES:
                     fp = os.path.join(stage_dir, t + ".csv")
                     try:
                         cols = [r[1] for r in c.execute("PRAGMA table_info(%s)" % t)]
@@ -3321,17 +3321,21 @@ def do_action(p, auth_token=None):
                                 os.unlink(fp)
                         except OSError:
                             pass
-            if not man:
+            if errors or len(man) < len(_EXPORT_TABLES):
                 if errors:
                     err_summary = ", ".join("%s=%s" % (k, v) for k, v in errors.items())
                     evt("EXPORT", ("export %s errors: %s" % (base_name, err_summary))[:200])
+                else:
+                    evt("EXPORT", ("export %s incomplete: %d/%d tables" % (
+                        base_name, len(man), len(_EXPORT_TABLES)
+                    ))[:200])
                 return {
                     "ok": False,
                     "tables": 0,
                     "errors": errors,
                     "complete": False,
                     "partial": False,
-                    "err": "no tables exported",
+                    "err": "no tables exported" if not man else "incomplete export",
                 }
             man_path = os.path.join(stage_dir, "manifest.json")
             tmp_path = os.path.join(stage_dir, ".manifest.json.tmp.%d.%d" % (os.getpid(), threading.get_ident()))
@@ -3364,9 +3368,6 @@ def do_action(p, auth_token=None):
             if d is None:
                 evt("EXPORT", "export failed: could not allocate unique export directory")
                 return {"ok": False, "errors": errors, "err": "could not allocate unique export directory"}
-            if errors:
-                err_summary = ", ".join("%s=%s" % (k, v) for k, v in errors.items())
-                evt("EXPORT", ("export %s errors: %s" % (os.path.basename(d), err_summary))[:200])
             pruned = 0
             try:
                 prune_res = _prune_exports(EXPORT_DIR, keep_dir=d)
@@ -3384,9 +3385,9 @@ def do_action(p, auth_token=None):
                 "ok": True,
                 "dir": d,
                 "tables": len(man),
-                "errors": errors,
-                "complete": len(errors) == 0,
-                "partial": bool(errors),
+                "errors": {},
+                "complete": True,
+                "partial": False,
                 "pruned": pruned,
             }
         except Exception as e:
@@ -3521,6 +3522,7 @@ _DEFAULT_EXPORT_MAX_BUNDLES = 20
 _DEFAULT_EXPORT_MAX_BYTES = 200 * 1024 * 1024
 EXPORT_BATCH_ROWS = 1000
 EXPORT_HASH_CHUNK_BYTES = 65536
+_EXPORT_TABLES = ("cells", "phy", "mib", "paging", "events", "wifi", "gnss")
 _EXPORT_BUNDLE_RE = re.compile(r"^(\d{8})_(\d{6})(?:_(\d+))?$")
 _EXPORT_STAGING_PREFIX = ".export_staging_"
 _EXPORT_STAGING_MAX_AGE_SEC = 3600

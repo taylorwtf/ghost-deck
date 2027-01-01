@@ -704,6 +704,94 @@ var btn = makeEl("alrExport");
             [res["afterSuccess"]["href"]],
         )
 
+    def test_render_fx_ignores_empty_tables_and_act_error_toast_shows_table_count(self):
+        act_fn_start = self.html.index("var ACT_INFLIGHT={};")
+        act_fn_end = self.html.index("var TOAST_TIMER=null;", act_fn_start)
+        act_fn_js = self.html[act_fn_start:act_fn_end]
+
+        script = (
+            HARNESS_PREFIX
+            + "\n"
+            + self.blocks["esc"]
+            + "\n"
+            + self.blocks["fx"]
+            + "\n"
+            + act_fn_js
+            + r"""
+makeEl("fxLegend");
+makeEl("exportsList");
+
+(function() {
+  var results = {};
+
+  // 1. renderFx ignores legacy bundles with empty tables
+  FXLOADED = true;
+  FXEXPORTS = [
+    { dir: "20261217_100002", tables: {} },
+    { dir: "20261217_100001", tables: { wifi: [5, "abc"] } }
+  ];
+  FXEXPORTS_TOTAL = 2;
+  FXEXPORTS_RETURNED = 2;
+  renderFx();
+  results.fxHtml = $("exportsList").innerHTML;
+
+  // 2. act() with ok: false and 1 table error displays "(1 table err)" and does not call loadExports
+  var callsBefore = fetchCalls.length;
+  queueResponse({
+    ok: true,
+    status: 200,
+    body: {
+      ok: false,
+      tables: 0,
+      errors: { paging: "no such table: paging" },
+      err: "incomplete export"
+    }
+  });
+  act("export", "EXPORT");
+  flushMicrotasks().then(function() {
+    results.singleErrToast = toasts[toasts.length - 1];
+    results.callsAfterSingleErr = fetchCalls.length - callsBefore;
+
+    // 3. act() with ok: false and multiple table errors displays "(2 table errs)"
+    queueResponse({
+      ok: true,
+      status: 200,
+      body: {
+        ok: false,
+        tables: 0,
+        errors: { cells: "locked", phy: "locked" },
+        err: "no tables exported"
+      }
+    });
+    act("export", "EXPORT");
+    return flushMicrotasks();
+  }).then(function() {
+    results.multiErrToast = toasts[toasts.length - 1];
+
+    // 4. act() with ok: false and no errors map omits table err suffix
+    queueResponse({
+      ok: true,
+      status: 200,
+      body: { ok: false, err: "unauthorized" }
+    });
+    act("export", "EXPORT");
+    return flushMicrotasks();
+  }).then(function() {
+    results.plainErrToast = toasts[toasts.length - 1];
+    process.stdout.write(JSON.stringify(results));
+  });
+})();
+"""
+        )
+        res = _run_node(script)
+
+        self.assertNotIn("20261217_100002", res["fxHtml"])
+        self.assertIn("20261217_100001", res["fxHtml"])
+        self.assertEqual(res["singleErrToast"], "EXPORT: ERR incomplete export (1 table err)")
+        self.assertEqual(res["callsAfterSingleErr"], 1)
+        self.assertEqual(res["multiErrToast"], "EXPORT: ERR no tables exported (2 table errs)")
+        self.assertEqual(res["plainErrToast"], "EXPORT: ERR unauthorized")
+
 
 if __name__ == "__main__":
     unittest.main()

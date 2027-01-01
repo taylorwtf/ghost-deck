@@ -3060,7 +3060,7 @@ function act(a,label){
   }else if(ok){
    msg=(d.msg||d.dir||"ok")+(errN?(" ("+errN+" table err"+(errN===1?"":"s")+")"):"");
   }else{
-   msg="ERR "+((d&&d.err)||"unknown");
+   msg="ERR "+((d&&d.err)||"unknown")+(errN?(" ("+errN+" table err"+(errN===1?"":"s")+")"):"");
   }
   toast(label+": "+msg);
   if(typeof drawACTLog==="function")drawACTLog();
