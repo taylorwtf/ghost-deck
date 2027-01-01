@@ -1,10 +1,14 @@
 import errno
+import json
 import os
 import signal
+import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -502,6 +506,386 @@ class TestEnsureRndisInterface(unittest.TestCase):
 
         self.assertFalse(result)
         self.assertTrue(any("ip binary missing" in msg for msg in logs.output))
+
+    def test_false_positive_cidrs_do_not_bypass_addr_add(self):
+        for fake_addr_out in (
+            b"    inet 10.77.77.20/24 scope global rndis0\n",
+            b"    inet 10.77.77.2/32 scope global rndis0\n",
+            b"    inet 110.77.77.2/24 scope global rndis0\n",
+        ):
+            with self.subTest(addr_out=fake_addr_out):
+                responses = [
+                    subprocess.CompletedProcess(["ip", "link", "show", "rndis0"], 0, b"rndis0 state UP", b""),
+                    subprocess.CompletedProcess(["ip", "link", "set", "rndis0", "up"], 0, b"", b""),
+                    subprocess.CompletedProcess(["ip", "addr", "show", "dev", "rndis0"], 0, fake_addr_out, b""),
+                    subprocess.CompletedProcess(["ip", "addr", "add", "10.77.77.2/24", "dev", "rndis0"], 0, b"", b""),
+                ]
+                with mock.patch.object(rndis_keep.subprocess, "run", side_effect=responses) as mock_run:
+                    result = rndis_keep.ensure_rndis_interface()
+                self.assertTrue(result)
+                self.assertEqual(mock_run.call_count, 4)
+                self.assertEqual(
+                    mock_run.call_args_list[3],
+                    mock.call(
+                        ["ip", "addr", "add", "10.77.77.2/24", "dev", "rndis0"],
+                        capture_output=True,
+                        timeout=5,
+                    ),
+                )
+
+    def test_failed_ip_link_set_returns_false_logs_stderr_and_records_error(self):
+        responses = [
+            subprocess.CompletedProcess(["ip", "link", "show", "rndis0"], 0, b"rndis0 state DOWN", b""),
+            subprocess.CompletedProcess(
+                ["ip", "link", "set", "rndis0", "up"],
+                2,
+                b"",
+                b"RTNETLINK answers: Operation not permitted\n",
+            ),
+        ]
+        with mock.patch.object(rndis_keep.subprocess, "run", side_effect=responses) as mock_run:
+            with self.assertLogs("rndis_keep", level="WARNING") as logs:
+                result = rndis_keep.ensure_rndis_interface()
+
+        self.assertFalse(result)
+        self.assertEqual(mock_run.call_count, 2)
+        self.assertTrue(any("Operation not permitted" in msg for msg in logs.output))
+        self.assertEqual(rndis_keep._LAST_RECONCILE_RESULT["state"], "ERROR")
+        self.assertIn("Operation not permitted", rndis_keep._LAST_RECONCILE_RESULT["error"])
+
+    def test_failed_ip_addr_add_returns_false_logs_stderr_and_records_error(self):
+        responses = [
+            subprocess.CompletedProcess(["ip", "link", "show", "rndis0"], 0, b"rndis0 state UP", b""),
+            subprocess.CompletedProcess(["ip", "link", "set", "rndis0", "up"], 0, b"", b""),
+            subprocess.CompletedProcess(["ip", "addr", "show", "dev", "rndis0"], 0, b"    inet 10.77.77.20/24\n", b""),
+            subprocess.CompletedProcess(
+                ["ip", "addr", "add", "10.77.77.2/24", "dev", "rndis0"],
+                2,
+                b"",
+                b"RTNETLINK answers: Cannot assign requested address\n",
+            ),
+        ]
+        with mock.patch.object(rndis_keep.subprocess, "run", side_effect=responses):
+            with self.assertLogs("rndis_keep", level="WARNING") as logs:
+                result = rndis_keep.ensure_rndis_interface()
+
+        self.assertFalse(result)
+        self.assertTrue(any("Cannot assign requested address" in msg for msg in logs.output))
+        self.assertEqual(rndis_keep._LAST_RECONCILE_RESULT["state"], "ERROR")
+        self.assertIn("Cannot assign requested address", rndis_keep._LAST_RECONCILE_RESULT["error"])
+
+
+def _pack_rta(rta_type, value_bytes):
+    rta_len = 4 + len(value_bytes)
+    padded_len = (rta_len + 3) & ~3
+    return struct.pack("=HH", rta_len, rta_type) + value_bytes + b"\x00" * (padded_len - rta_len)
+
+
+def _build_rtm_newlink(ifindex, ifname, msg_type=rndis_keep.RTM_NEWLINK):
+    ifinfo = struct.pack("=BBHiII", 0, 0, 1, ifindex, 0, 0)
+    rta = _pack_rta(rndis_keep.IFLA_IFNAME, ifname.encode("ascii") + b"\x00")
+    payload = ifinfo + rta
+    nlmsg_len = 16 + len(payload)
+    hdr = struct.pack("=IHHII", nlmsg_len, msg_type, 0, 0, 0)
+    return hdr + payload
+
+
+def _build_rtm_deladdr(ifindex, label=None, msg_type=rndis_keep.RTM_DELADDR):
+    ifaddr = struct.pack("=BBBBI", socket.AF_INET, 24, 0, 0, ifindex)
+    rta = _pack_rta(rndis_keep.IFA_LABEL, label.encode("ascii") + b"\x00") if label else b""
+    payload = ifaddr + rta
+    nlmsg_len = 16 + len(payload)
+    hdr = struct.pack("=IHHII", nlmsg_len, msg_type, 0, 0, 0)
+    return hdr + payload
+
+
+class TestRndisKeepNetlinkAndLifecycle(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory(prefix="rndis_nl_test_")
+        self.lock_path = os.path.join(self.tmpdir.name, "run", "rndis_keep.lock")
+        self.status_path = os.path.join(self.tmpdir.name, "run", "rndis_keep.status.json")
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    def test_legacy_rndis_keep_sh_removed(self):
+        self.assertFalse(os.path.exists(os.path.join(DECK_DIR, "rndis_keep.sh")))
+
+    def test_write_status_atomic_0600_and_refuses_symlink(self):
+        payload = {
+            "iface": "rndis0",
+            "cidr": "10.77.77.2/24",
+            "state": "UP",
+            "mode": "netlink",
+            "has_ip": True,
+            "recovery_count": 2,
+            "last_reconcile_ts": 1700000000.0,
+            "last_error": None,
+            "pid": os.getpid(),
+        }
+        rndis_keep.write_status(payload, status_path=self.status_path)
+        self.assertEqual(stat.S_IMODE(os.lstat(self.status_path).st_mode), 0o600)
+        with open(self.status_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh), payload)
+
+        # Symlink target must be rejected with ELOOP
+        canary = os.path.join(self.tmpdir.name, "status_canary.txt")
+        with open(canary, "w", encoding="utf-8") as fh:
+            fh.write("KEEP\n")
+        sym_status = os.path.join(self.tmpdir.name, "run", "sym.status.json")
+        os.symlink(canary, sym_status)
+        with self.assertRaises(OSError) as ctx:
+            rndis_keep.write_status(payload, status_path=sym_status)
+        self.assertEqual(ctx.exception.errno, errno.ELOOP)
+        with open(canary, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "KEEP\n")
+
+    def test_netlink_rtm_newlink_and_rtm_deladdr_trigger_immediate_reconcile(self):
+        rx_sock, tx_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+        rx_sock.setblocking(False)
+        self.addCleanup(tx_sock.close)
+        self.addCleanup(rx_sock.close)
+
+        calls = []
+        call_events = [threading.Event(), threading.Event(), threading.Event()]
+
+        def fake_ensure(timeout=5):
+            idx = len(calls)
+            calls.append(time.monotonic())
+            rndis_keep._LAST_RECONCILE_RESULT = {
+                "state": "UP",
+                "has_ip": True,
+                "recovered": idx > 0,
+                "error": None,
+            }
+            if idx < len(call_events):
+                call_events[idx].set()
+            return True
+
+        def driver():
+            # Wait for startup reconcile
+            if not call_events[0].wait(timeout=3.0):
+                os.kill(os.getpid(), signal.SIGTERM)
+                return
+            # Send unrelated wlan0 event (must not trigger reconcile)
+            tx_sock.send(_build_rtm_newlink(2, "wlan0"))
+            time.sleep(0.08)
+            # Send RTM_NEWLINK for rndis0 -> triggers 2nd reconcile immediately
+            tx_sock.send(_build_rtm_newlink(7, "rndis0"))
+            if not call_events[1].wait(timeout=2.0):
+                os.kill(os.getpid(), signal.SIGTERM)
+                return
+            # Send RTM_DELADDR for rndis0 -> triggers 3rd reconcile immediately
+            tx_sock.send(_build_rtm_deladdr(7, label="rndis0"))
+            call_events[2].wait(timeout=2.0)
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        t = threading.Thread(target=driver, daemon=True)
+        t.start()
+        t0 = time.monotonic()
+        with mock.patch.object(rndis_keep, "open_netlink_socket", return_value=rx_sock), \
+             mock.patch.object(rndis_keep, "ensure_rndis_interface", side_effect=fake_ensure):
+            rc = rndis_keep.main(
+                lock_path=self.lock_path,
+                status_path=self.status_path,
+                reconcile_interval=60,
+                debounce_window=0.02,
+            )
+        elapsed = time.monotonic() - t0
+        t.join(timeout=2.0)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(calls), 3, "Expected startup + RTM_NEWLINK + RTM_DELADDR reconciliations")
+        self.assertLess(elapsed, 2.0, "Netlink events must not wait for 60s fallback timer")
+
+        with open(self.status_path, "r", encoding="utf-8") as fh:
+            status = json.load(fh)
+        self.assertEqual(status["mode"], "netlink")
+        self.assertEqual(status["state"], "UP")
+        self.assertTrue(status["has_ip"])
+        self.assertEqual(status["recovery_count"], 2)
+        self.assertIsNone(status["last_error"])
+
+    def test_netlink_debounce_coalesces_burst_events(self):
+        rx_sock, tx_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+        rx_sock.setblocking(False)
+        self.addCleanup(tx_sock.close)
+        self.addCleanup(rx_sock.close)
+
+        calls = []
+        startup_done = threading.Event()
+        burst_done = threading.Event()
+
+        def fake_ensure(timeout=5):
+            calls.append(time.monotonic())
+            if len(calls) == 1:
+                startup_done.set()
+            elif len(calls) == 2:
+                burst_done.set()
+            return True
+
+        def driver():
+            if not startup_done.wait(timeout=2.0):
+                os.kill(os.getpid(), signal.SIGTERM)
+                return
+            for _ in range(5):
+                tx_sock.send(_build_rtm_newlink(7, "rndis0"))
+                time.sleep(0.01)
+            burst_done.wait(timeout=2.0)
+            time.sleep(0.1)
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        t = threading.Thread(target=driver, daemon=True)
+        t.start()
+        with mock.patch.object(rndis_keep, "open_netlink_socket", return_value=rx_sock), \
+             mock.patch.object(rndis_keep, "ensure_rndis_interface", side_effect=fake_ensure):
+            rc = rndis_keep.main(
+                lock_path=self.lock_path,
+                status_path=self.status_path,
+                reconcile_interval=60,
+                debounce_window=0.15,
+            )
+        t.join(timeout=2.0)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(calls), 2, "5 rapid events within debounce window should coalesce into 1 reconcile")
+
+    def test_netlink_enobufs_logs_warning_and_triggers_reconciliation(self):
+        rx_sock, tx_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+        rx_sock.setblocking(False)
+        self.addCleanup(tx_sock.close)
+        self.addCleanup(rx_sock.close)
+
+        class EnobufsSocket:
+            def __init__(self, inner):
+                self._inner = inner
+                self._raised = False
+
+            def fileno(self):
+                return self._inner.fileno()
+
+            def recv(self, bufsize):
+                if not self._raised:
+                    self._raised = True
+                    try:
+                        self._inner.recv(bufsize)
+                    except OSError:
+                        pass
+                    raise OSError(errno.ENOBUFS, "No buffer space available")
+                raise BlockingIOError()
+
+            def close(self):
+                self._inner.close()
+
+        wrapped = EnobufsSocket(rx_sock)
+        calls = []
+        startup_done = threading.Event()
+        overflow_done = threading.Event()
+
+        def fake_ensure(timeout=5):
+            calls.append(1)
+            if len(calls) == 1:
+                startup_done.set()
+            elif len(calls) == 2:
+                overflow_done.set()
+            return True
+
+        def driver():
+            if startup_done.wait(timeout=2.0):
+                tx_sock.send(b"trigger")
+                overflow_done.wait(timeout=2.0)
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        t = threading.Thread(target=driver, daemon=True)
+        t.start()
+        with self.assertLogs("rndis_keep", level="WARNING") as logs:
+            with mock.patch.object(rndis_keep, "open_netlink_socket", return_value=wrapped), \
+                 mock.patch.object(rndis_keep, "ensure_rndis_interface", side_effect=fake_ensure):
+                rc = rndis_keep.main(
+                    lock_path=self.lock_path,
+                    status_path=self.status_path,
+                    reconcile_interval=60,
+                    debounce_window=0.25,
+                )
+        t.join(timeout=2.0)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(any("ENOBUFS" in msg for msg in logs.output))
+
+    def test_netlink_socket_failure_falls_back_to_polling(self):
+        with mock.patch.object(
+            rndis_keep.socket,
+            "socket",
+            side_effect=PermissionError(errno.EPERM, "Operation not permitted"),
+        ):
+            with self.assertLogs("rndis_keep", level="WARNING") as logs:
+                sock = rndis_keep.open_netlink_socket()
+        self.assertIsNone(sock)
+        self.assertTrue(any("falling back" in msg for msg in logs.output))
+
+        calls = []
+        second_poll = threading.Event()
+
+        def fake_ensure(timeout=5):
+            calls.append(1)
+            if len(calls) >= 2:
+                second_poll.set()
+                os.kill(os.getpid(), signal.SIGTERM)
+            return True
+
+        with mock.patch.object(rndis_keep, "open_netlink_socket", return_value=None), \
+             mock.patch.object(rndis_keep, "ensure_rndis_interface", side_effect=fake_ensure):
+            rc = rndis_keep.main(
+                lock_path=self.lock_path,
+                status_path=self.status_path,
+                poll_interval=0.05,
+                reconcile_interval=60,
+            )
+        self.assertEqual(rc, 0)
+        self.assertGreaterEqual(len(calls), 2)
+        with open(self.status_path, "r", encoding="utf-8") as fh:
+            status = json.load(fh)
+        self.assertEqual(status["mode"], "poll_fallback")
+
+    def test_sigterm_exits_under_one_second_and_releases_flock(self):
+        bin_dir = os.path.join(self.tmpdir.name, "bin")
+        os.makedirs(bin_dir, exist_ok=True)
+        fake_ip = os.path.join(bin_dir, "ip")
+        with open(fake_ip, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\nexit 1\n")
+        os.chmod(fake_ip, 0o755)
+
+        env = os.environ.copy()
+        env["RNDIS_KEEP_LOCK_PATH"] = self.lock_path
+        env["RNDIS_KEEP_STATUS_PATH"] = self.status_path
+        env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+
+        proc = subprocess.Popen(
+            [sys.executable, "-u", os.path.join(DECK_DIR, "rndis_keep.py")],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            self.assertTrue(
+                _wait_for_pid_file(self.lock_path, proc.pid, timeout=5.0),
+                "rndis_keep.py did not acquire lock",
+            )
+            t0 = time.monotonic()
+            proc.terminate()
+            rc = proc.wait(timeout=2.0)
+            elapsed = time.monotonic() - t0
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+
+        self.assertEqual(rc, 0)
+        self.assertLess(elapsed, 1.0, f"SIGTERM exit took {elapsed:.3f}s (>= 1s)")
+
+        # Lock must be released cleanly
+        fd = rndis_keep.acquire_lock(self.lock_path)
+        self.assertIsNotNone(fd)
+        os.close(fd)
 
 
 if __name__ == "__main__":
