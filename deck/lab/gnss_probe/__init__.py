@@ -30,6 +30,7 @@ LAB_DIR = Path(__file__).resolve().parent
 DEFAULT_OUT_DIR = lab_runtime_dir("gnss_probe")
 DEFAULT_STATUS_PATH = DEFAULT_OUT_DIR / "status.json"
 DEFAULT_JSONL_PATH = DEFAULT_OUT_DIR / "gnss_lab.jsonl"
+DEFAULT_DIAG_GNSS_JSONL_PATH = DEFAULT_OUT_DIR / "gnss.jsonl"
 DEFAULT_EVENTS_PATH = DEFAULT_OUT_DIR / "events.jsonl"
 DEFAULT_MODEM_AUDIT_PATH = DEFAULT_OUT_DIR / "modem_audit.json"
 DEFAULT_PROBE_REPORT_PATH = DEFAULT_OUT_DIR / "latest_probe.json"
@@ -48,6 +49,7 @@ STATE_STANDBY_NO_FIX = "STANDBY_NO_FIX"
 STATE_STANDBY_DIAG_BUSY = "STANDBY_DIAG_BUSY"
 STATE_LIVE_USB_NMEA = "LIVE_USB_NMEA"
 STATE_LIVE_USB_UBX = "LIVE_USB_UBX"
+STATE_LIVE_MODEM_DIAG = "LIVE_MODEM_DIAG"
 
 STANDBY_STATES = frozenset(
     {
@@ -64,6 +66,7 @@ LIVE_STATES = frozenset(
     {
         STATE_LIVE_USB_NMEA,
         STATE_LIVE_USB_UBX,
+        STATE_LIVE_MODEM_DIAG,
     }
 )
 
@@ -103,9 +106,11 @@ LAB_PROC_PATTERNS: Tuple[str, ...] = (
     "gnss_probe/probe.py",
     "gnss_probe/nmea_capture.py",
     "gnss_probe/modem_audit.py",
+    "gnss_probe/diag_gnss_decoder.py",
     "gnss_probe.probe",
     "gnss_probe.nmea_capture",
     "gnss_probe.modem_audit",
+    "gnss_probe.diag_gnss_decoder",
 )
 
 # Explicitly tracked unverified hardware assumptions until on-device TB-X704V execution
