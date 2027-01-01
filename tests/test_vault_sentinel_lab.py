@@ -2478,6 +2478,249 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         ledger_path.rmdir()
         ledger_path.write_bytes(active_backup.read_bytes())
 
+    def test_invalid_utf8_in_active_ledger_fails_closed_without_mutation(self) -> None:
+        res = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res["state"], STATE_LIVE_VAULT_SEALED)
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        key_path = self.out_dir / "vault_key.json"
+
+        # Case 1: Invalid UTF-8 bytes appended after 5 valid rows (line 6)
+        corrupt_trailing = ledger_path.read_bytes() + b"\xff\xfe\x80not-utf8\n"
+        ledger_path.write_bytes(corrupt_trailing)
+
+        ver = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertFalse(ver["passed"], ver)
+        self.assertEqual(ver["verified_count"], 5, ver)
+        self.assertEqual(ver["total_rows"], 6, ver)
+        err_codes = [e["err"] for e in ver["errors"]]
+        self.assertNotIn("empty_epoch", err_codes)
+        malformed = [e for e in ver["errors"] if e["err"] == "malformed_row"]
+        self.assertEqual(len(malformed), 1, ver["errors"])
+        self.assertEqual(malformed[0]["file"], ledger_path.name)
+        self.assertEqual(malformed[0]["line"], 6)
+
+        g3 = evaluate_gate_3(out_dir=self.out_dir, ring_dirs=(self.ring_dir,))
+        self.assertEqual(g3["status"], "FAIL", g3)
+        self.assertTrue(
+            any(
+                e["err"] == "malformed_row"
+                and e["file"] == ledger_path.name
+                and e["line"] == 6
+                for e in g3["errors"]
+            ),
+            g3["errors"],
+        )
+
+        seal_res = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(seal_res["state"], STATE_DEGRADED_LEDGER_CORRUPT, seal_res)
+        self.assertEqual(seal_res["sealed_new"], 0)
+        self.assertEqual(seal_res["error"]["err"], "malformed_row")
+        self.assertEqual(seal_res["error"]["file"], ledger_path.name)
+        self.assertEqual(seal_res["error"]["line"], 6)
+        self.assertEqual(ledger_path.read_bytes(), corrupt_trailing)
+
+        # Case 2: Active ledger containing only invalid UTF-8 bytes must report
+        # malformed_row (line 1) rather than empty_epoch, and stay untouched.
+        only_invalid = b"\x80\xff\xfe\n"
+        ledger_path.write_bytes(only_invalid)
+
+        ver_only = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertFalse(ver_only["passed"], ver_only)
+        self.assertEqual(ver_only["total_rows"], 1, ver_only)
+        only_codes = [e["err"] for e in ver_only["errors"]]
+        self.assertIn("malformed_row", only_codes)
+        self.assertNotIn("empty_epoch", only_codes)
+        self.assertEqual(ver_only["errors"][0]["line"], 1)
+
+        g3_only = evaluate_gate_3(out_dir=self.out_dir, ring_dirs=(self.ring_dir,))
+        self.assertEqual(g3_only["status"], "FAIL", g3_only)
+        self.assertNotIn("empty_epoch", [e["err"] for e in g3_only["errors"]])
+
+        seal_only = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(seal_only["state"], STATE_DEGRADED_LEDGER_CORRUPT, seal_only)
+        self.assertEqual(seal_only["error"]["err"], "malformed_row")
+        self.assertEqual(seal_only["error"]["file"], ledger_path.name)
+        self.assertEqual(seal_only["error"]["line"], 1)
+        self.assertEqual(ledger_path.read_bytes(), only_invalid)
+
+    def test_invalid_utf8_in_archived_epoch_fails_closed_without_mutation(self) -> None:
+        res = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+            max_epoch_bytes=400,
+        )
+        self.assertEqual(res["state"], STATE_LIVE_VAULT_SEALED)
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        key_path = self.out_dir / "vault_key.json"
+        epochs = discover_ledger_epochs(ledger_path)
+        archived = [p for p in epochs if p != ledger_path]
+        self.assertGreaterEqual(len(archived), 1, epochs)
+
+        target_archive = archived[0]
+        orig_lines = target_archive.read_bytes().splitlines(keepends=True)
+        corrupt_line_no = len(orig_lines) + 1
+        corrupt_archive_bytes = b"".join(orig_lines) + b"\xc3\x28invalid-utf8\n"
+        target_archive.write_bytes(corrupt_archive_bytes)
+        active_bytes_before = ledger_path.read_bytes()
+
+        ver = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertFalse(ver["passed"], ver)
+        self.assertTrue(
+            any(
+                e["err"] == "malformed_row"
+                and e["file"] == target_archive.name
+                and e["line"] == corrupt_line_no
+                for e in ver["errors"]
+            ),
+            ver["errors"],
+        )
+
+        g3 = evaluate_gate_3(out_dir=self.out_dir, ring_dirs=(self.ring_dir,))
+        self.assertEqual(g3["status"], "FAIL", g3)
+        self.assertTrue(
+            any(
+                e["err"] == "malformed_row"
+                and e["file"] == target_archive.name
+                and e["line"] == corrupt_line_no
+                for e in g3["errors"]
+            ),
+            g3["errors"],
+        )
+
+        seal_res = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(seal_res["state"], STATE_DEGRADED_LEDGER_CORRUPT, seal_res)
+        self.assertEqual(seal_res["sealed_new"], 0)
+        self.assertEqual(seal_res["error"]["err"], "malformed_row")
+        self.assertEqual(seal_res["error"]["file"], target_archive.name)
+        self.assertEqual(seal_res["error"]["line"], corrupt_line_no)
+        self.assertEqual(target_archive.read_bytes(), corrupt_archive_bytes)
+        self.assertEqual(ledger_path.read_bytes(), active_bytes_before)
+
+    def test_invalid_utf8_in_rollover_staging_file_recovers_cleanly(self) -> None:
+        partial_rfdb = self.root / "rf_utf8_staging.db"
+        partial_ring = self.root / "ring_utf8_staging"
+        _create_rfdb_with_segments(partial_rfdb, partial_ring, count=3)
+
+        res = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=partial_rfdb,
+            ring_dirs=(partial_ring,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res["state"], STATE_LIVE_VAULT_SEALED)
+
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        key_path = self.out_dir / "vault_key.json"
+        rows = [
+            json.loads(line)
+            for line in ledger_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        last_seq = int(rows[-1]["seq"])
+        last_chain_hash = str(rows[-1]["chain_hash"])
+        key_bytes, key_meta = anchor_or_load_signing_key(
+            key_path=key_path,
+            hwrng_path=self.hwrng,
+        )
+        key_id = str(key_meta["key_id"])
+
+        archive_path = self.out_dir / "vault_ledger.000001.jsonl"
+        os.replace(str(ledger_path), str(archive_path))
+        staging_path = _rollover_staging_path(ledger_path)
+        staging_path.write_bytes(b"\xff\xfe\xfdcorrupt-staging\n")
+
+        validated = _validate_staged_checkpoint(
+            staging_path=staging_path,
+            expected_prev_file=archive_path.name,
+            expected_prev_seq=last_seq,
+            expected_prev_chain_hash=last_chain_hash,
+            key_bytes=key_bytes,
+            key_id=key_id,
+        )
+        self.assertIsNone(validated)
+
+        class _FailingReader:
+            def __enter__(self) -> "_FailingReader":
+                return self
+
+            def __exit__(self, exc_type, exc, tb) -> bool:
+                return False
+
+            def __iter__(self):
+                raise OSError(errno.EIO, "simulated read failure")
+
+        with mock.patch(
+            "deck.lab.vault_sentinel.vault_ledger.open_regular_readonly",
+            return_value=_FailingReader(),
+        ):
+            self.assertIsNone(
+                _validate_staged_checkpoint(
+                    staging_path=staging_path,
+                    expected_prev_file=archive_path.name,
+                    expected_prev_seq=last_seq,
+                    expected_prev_chain_hash=last_chain_hash,
+                    key_bytes=key_bytes,
+                    key_id=key_id,
+                )
+            )
+
+        new_seq, new_hash = _recover_incomplete_rollover(
+            ledger_path=ledger_path,
+            last_seq=last_seq,
+            prev_chain_hash=last_chain_hash,
+            key_bytes=key_bytes,
+            key_id=key_id,
+            hwrng_path=self.hwrng,
+            hwrng_timeout_sec=2.0,
+        )
+        self.assertEqual(new_seq, last_seq + 1)
+        self.assertTrue(new_hash.isascii())
+        self.assertFalse(staging_path.exists())
+        self.assertTrue(ledger_path.is_file())
+
+        ver = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(partial_ring,),
+        )
+        self.assertTrue(ver["passed"], ver)
+        self.assertEqual(ver["verified_count"], 3)
+        self.assertEqual(ver["verified_checkpoints"], 1)
+
 
 class TestTracepointSentinelAndRotation(unittest.TestCase):
     def setUp(self) -> None:
