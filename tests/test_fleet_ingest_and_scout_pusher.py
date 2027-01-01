@@ -10,6 +10,7 @@ import threading
 import time
 import unittest
 from http.server import ThreadingHTTPServer
+from unittest import mock
 
 from deck import deck_server, scout_pusher
 
@@ -78,6 +79,9 @@ class _LiveDeckServerMixin:
             self.httpd.shutdown()
             self.httpd.server_close()
             self.httpd = None
+        if getattr(self, "server_thread", None) is not None:
+            self.server_thread.join(timeout=5)
+            self.server_thread = None
         deck_server.RFDB = self._orig_rfdb
         deck_server.AUTH_TOKEN = self._orig_auth
         deck_server.FLEET_INGEST_LOG = self._orig_log
@@ -252,9 +256,12 @@ class TestFleetSurveyIngestAPI(_LiveDeckServerMixin, unittest.TestCase):
         self.assertEqual(st, 400)
 
         # Oversized payload (> MAX_POST_BYTES) -> 413
-        oversized = b" " * (deck_server.MAX_POST_BYTES + 16)
-        st, _, _ = self._http_request("POST", "/api/fleet/ingest", body=oversized, headers=auth)
-        self.assertEqual(st, 413)
+        # Patch MAX_POST_BYTES to a small cap so the request body fits in a single
+        # TCP write and cannot race with the server closing the socket on 413.
+        with mock.patch.object(deck_server, "MAX_POST_BYTES", 128):
+            oversized = b" " * 256
+            st, _, _ = self._http_request("POST", "/api/fleet/ingest", body=oversized, headers=auth)
+            self.assertEqual(st, 413)
 
         bad_payloads = [
             # Empty samples list
