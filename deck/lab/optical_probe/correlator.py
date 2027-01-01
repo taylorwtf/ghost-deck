@@ -12,6 +12,7 @@ from __future__ import annotations
 import collections
 import datetime
 import hashlib
+import json
 import math
 import os
 import re
@@ -48,13 +49,27 @@ def _parse_finite_float(value: Any) -> Optional[float]:
     return parsed
 
 
+def _normalize_backend_key(backend: Any) -> Any:
+    """Return hashable ``backend`` values unchanged; stringify unhashable ones."""
+    if backend is None or isinstance(backend, str):
+        return backend
+    try:
+        hash(backend)
+    except TypeError:
+        try:
+            return json.dumps(backend, sort_keys=True, default=repr)
+        except (TypeError, ValueError):
+            return repr(backend)
+    return backend
+
+
 def parse_alert_timestamp(raw_ts: Any) -> Optional[float]:
     """Parse ``rf_watchdog.py`` ISO-8601 timestamp or numeric Unix epoch."""
     if isinstance(raw_ts, bool) or raw_ts is None:
         return None
     if isinstance(raw_ts, (int, float)):
-        val = float(raw_ts)
-        return val if math.isfinite(val) and val >= 0.0 else None
+        val = _parse_finite_float(raw_ts)
+        return val if val is not None and val >= 0.0 else None
     if not isinstance(raw_ts, str):
         return None
     text = raw_ts.strip()
@@ -63,7 +78,7 @@ def parse_alert_timestamp(raw_ts: Any) -> Optional[float]:
     try:
         val = float(text)
         return val if math.isfinite(val) and val >= 0.0 else None
-    except ValueError:
+    except (OverflowError, ValueError):
         pass
     # Normalize trailing 'Z' and compact '+HHMM'/'-HHMM' offsets for Python <3.11 compatibility
     if text.endswith(("Z", "z")):
@@ -74,9 +89,14 @@ def parse_alert_timestamp(raw_ts: Any) -> Optional[float]:
         dt = datetime.datetime.fromisoformat(iso)
     except ValueError:
         return None
-    if dt.tzinfo is None:
-        return time.mktime(dt.timetuple()) + dt.microsecond / 1_000_000.0
-    return dt.timestamp()
+    try:
+        if dt.tzinfo is None:
+            epoch = time.mktime(dt.timetuple()) + dt.microsecond / 1_000_000.0
+        else:
+            epoch = dt.timestamp()
+    except (OverflowError, OSError, ValueError):
+        return None
+    return epoch if math.isfinite(epoch) and epoch >= 0.0 else None
 
 
 def alert_fingerprint(alert: Dict[str, Any]) -> str:
@@ -196,7 +216,7 @@ class OpticalWitnessCorrelator:
                 return
             parsed_ts = _parse_finite_float(sample.get("ts"))
             if parsed_ts is not None:
-                live_key = (sample.get("backend"), parsed_ts)
+                live_key = (_normalize_backend_key(sample.get("backend")), parsed_ts)
                 if live_key == self._last_live_key:
                     return
                 self._last_live_key = live_key
@@ -216,6 +236,8 @@ class OpticalWitnessCorrelator:
         alert_ts = _parse_finite_float(alert.get("_epoch_ts"))
         if alert_ts is None or alert_ts < 0.0:
             alert_ts = parse_alert_timestamp(alert.get("ts"))
+        if alert_ts is not None and (not math.isfinite(alert_ts) or alert_ts < 0.0):
+            alert_ts = None
 
         matched_live: List[Tuple[float, Dict[str, Any]]] = []
         seen_live_keys: Set[Tuple[Any, float]] = set()
@@ -228,7 +250,7 @@ class OpticalWitnessCorrelator:
                 s_ts_f = _parse_finite_float(s.get("ts"))
                 if s_ts_f is None or s_ts_f < 0.0:
                     continue
-                key = (s.get("backend"), s_ts_f)
+                key = (_normalize_backend_key(s.get("backend")), s_ts_f)
                 if key in seen_live_keys:
                     continue
                 delta = s_ts_f - alert_ts
