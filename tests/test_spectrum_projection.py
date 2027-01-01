@@ -48,6 +48,7 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
         cls.norm_contacts_src = _extract_function_full(cls.html, "function normContacts()")
         cls.hud_plottable_src = _extract_function_full(cls.html, "function hudIsPlottableContact(c)")
         cls.occ_strip_src = _extract_function_full(cls.html, "function occStrip(cons)")
+        cls.update_hud_scope_src = _extract_function_full(cls.html, "function updateHudScope(cons)")
 
     def _run_node(self, script_tail):
         node_bin = shutil.which("node")
@@ -82,6 +83,7 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
             ("normContacts", self.norm_contacts_src),
             ("hudIsPlottableContact", self.hud_plottable_src),
             ("occStrip", self.occ_strip_src),
+            ("updateHudScope", self.update_hud_scope_src),
         ]
         forbidden = [
             (r"\bconst\b", "const"),
@@ -327,19 +329,29 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
                 occ4900: SPEC_PROJ.wifiOccBand(4900),
                 occ4901: SPEC_PROJ.wifiOccBand(4901),
                 occ5180: SPEC_PROJ.wifiOccBand(5180),
-                wf2485: SPEC_PROJ.bandFor(2485, "wifi").id,
-                wf2486: SPEC_PROJ.bandFor(2486, "wifi").id,
-                wf3000: SPEC_PROJ.bandFor(3000, "wifi").id,
-                wf4900: SPEC_PROJ.bandFor(4900, "wifi").id,
-                wf4901: SPEC_PROJ.bandFor(4901, "wifi").id,
-                wf5180: SPEC_PROJ.bandFor(5180, "wifi").id,
-                fb1960: SPEC_PROJ.bandFor(1960).id,
-                fb2485: SPEC_PROJ.bandFor(2485).id,
-                fb2486: SPEC_PROJ.bandFor(2486).id,
-                fb3000: SPEC_PROJ.bandFor(3000).id,
-                fb4900: SPEC_PROJ.bandFor(4900).id,
-                fb4901: SPEC_PROJ.bandFor(4901).id,
-                fb5180: SPEC_PROJ.bandFor(5180).id
+                wf2400: SPEC_PROJ.bandFor(2400, "wifi") ? SPEC_PROJ.bandFor(2400, "wifi").id : null,
+                wf2485: SPEC_PROJ.bandFor(2485, "wifi") ? SPEC_PROJ.bandFor(2485, "wifi").id : null,
+                wf2486: SPEC_PROJ.bandFor(2486, "wifi"),
+                wf3000: SPEC_PROJ.bandFor(3000, "wifi"),
+                wf3650: SPEC_PROJ.bandFor(3650, "wifi"),
+                wf4900: SPEC_PROJ.bandFor(4900, "wifi"),
+                wf4901: SPEC_PROJ.bandFor(4901, "wifi"),
+                wf4920: SPEC_PROJ.bandFor(4920, "wifi"),
+                wf5149: SPEC_PROJ.bandFor(5149, "wifi"),
+                wf5150: SPEC_PROJ.bandFor(5150, "wifi") ? SPEC_PROJ.bandFor(5150, "wifi").id : null,
+                wf5180: SPEC_PROJ.bandFor(5180, "wifi") ? SPEC_PROJ.bandFor(5180, "wifi").id : null,
+                wf5885: SPEC_PROJ.bandFor(5885, "wifi") ? SPEC_PROJ.bandFor(5885, "wifi").id : null,
+                wf5886: SPEC_PROJ.bandFor(5886, "wifi"),
+                wf6115: SPEC_PROJ.bandFor(6115, "wifi"),
+                wf7115: SPEC_PROJ.bandFor(7115, "wifi"),
+                fb1960: SPEC_PROJ.bandFor(1960) ? SPEC_PROJ.bandFor(1960).id : null,
+                fb2485: SPEC_PROJ.bandFor(2485) ? SPEC_PROJ.bandFor(2485).id : null,
+                fb2486: SPEC_PROJ.bandFor(2486),
+                fb3000: SPEC_PROJ.bandFor(3000),
+                fb4900: SPEC_PROJ.bandFor(4900),
+                fb4901: SPEC_PROJ.bandFor(4901),
+                fb5180: SPEC_PROJ.bandFor(5180) ? SPEC_PROJ.bandFor(5180).id : null,
+                fb6115: SPEC_PROJ.bandFor(6115)
             };
             // Verify standalone occStrip fallback without hudIsPlottableContact / isValidSig
             var TM = { on: true };
@@ -391,20 +403,207 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
         self.assertEqual(bc["occ4900"], "SUB5")
         self.assertEqual(bc["occ4901"], "5G")
         self.assertEqual(bc["occ5180"], "5G")
+        self.assertEqual(bc["wf2400"], "B")
         self.assertEqual(bc["wf2485"], "B")
-        self.assertEqual(bc["wf2486"], "B")
-        self.assertEqual(bc["wf3000"], "B")
-        self.assertEqual(bc["wf4900"], "B")
-        self.assertEqual(bc["wf4901"], "C")
+        self.assertIsNone(bc["wf2486"])
+        self.assertIsNone(bc["wf3000"])
+        self.assertIsNone(bc["wf3650"])
+        self.assertIsNone(bc["wf4900"])
+        self.assertIsNone(bc["wf4901"])
+        self.assertIsNone(bc["wf4920"])
+        self.assertIsNone(bc["wf5149"])
+        self.assertEqual(bc["wf5150"], "C")
         self.assertEqual(bc["wf5180"], "C")
+        self.assertEqual(bc["wf5885"], "C")
+        self.assertIsNone(bc["wf5886"])
+        self.assertIsNone(bc["wf6115"])
+        self.assertIsNone(bc["wf7115"])
         self.assertEqual(bc["fb1960"], "A")
         self.assertEqual(bc["fb2485"], "B")
-        self.assertEqual(bc["fb2486"], "B")
-        self.assertEqual(bc["fb3000"], "B")
-        self.assertEqual(bc["fb4900"], "B")
-        self.assertEqual(bc["fb4901"], "C")
+        self.assertIsNone(bc["fb2486"])
+        self.assertIsNone(bc["fb3000"])
+        self.assertIsNone(bc["fb4900"])
+        self.assertIsNone(bc["fb4901"])
         self.assertEqual(bc["fb5180"], "C")
+        self.assertIsNone(bc["fb6115"])
         self.assertEqual(res["fallbackOcc"], {"mode": "REPLAY", "b24": "1", "bSub5": "1", "b5": "1"})
+
+    def test_out_of_span_wifi_gating_callout_tags_scope_meta_and_boot_exclusion(self):
+        # 1) mapBin, bandForBin(-1), binToMhz(-1), and frequency-based calloutTag
+        proj_script = """
+        console.log(JSON.stringify({
+            bins: {
+                w2399: SPEC_PROJ.mapBin(2399, "wifi"),
+                w2400: SPEC_PROJ.mapBin(2400, "wifi"),
+                w2485: SPEC_PROJ.mapBin(2485, "wifi"),
+                w2486: SPEC_PROJ.mapBin(2486, "wifi"),
+                w3650: SPEC_PROJ.mapBin(3650, "wifi"),
+                w4900: SPEC_PROJ.mapBin(4900, "wifi"),
+                w4920: SPEC_PROJ.mapBin(4920, "wifi"),
+                w5149: SPEC_PROJ.mapBin(5149, "wifi"),
+                w5150: SPEC_PROJ.mapBin(5150, "wifi"),
+                w5885: SPEC_PROJ.mapBin(5885, "wifi"),
+                w5886: SPEC_PROJ.mapBin(5886, "wifi"),
+                w6115: SPEC_PROJ.mapBin(6115, "wifi"),
+                w7115: SPEC_PROJ.mapBin(7115, "wifi"),
+                hud3650: hudMapBin(3650, "WIFI BSS"),
+                hud4900: hudMapBin(4900, "WIFI BSS"),
+                hud4920: hudMapBin(4920, "WIFI BSS"),
+                hud6115: hudMapBin(6115, "WIFI BSS"),
+                hud7115: hudMapBin(7115, "WIFI BSS"),
+                boot3650: mapBin(3650, "wifi"),
+                boot6115: mapBin(6115, "wifi")
+            },
+            negBinBand: SPEC_PROJ.bandForBin(-1),
+            negBinMhz: SPEC_PROJ.binToMhz(-1),
+            tags: {
+                t2437: SPEC_PROJ.calloutTag("CORP", true, {radio: "WIFI BSS", mhz: 2437, bin: 48}),
+                t2485: SPEC_PROJ.calloutTag("CORP", true, {radio: "WIFI BSS", mhz: 2485, bin: 68}),
+                t3650: SPEC_PROJ.calloutTag("CORP", true, {radio: "WIFI BSS", mhz: 3650, bin: 68}),
+                t4900: SPEC_PROJ.calloutTag("CORP", true, {radio: "WIFI BSS", mhz: 4900, bin: 68}),
+                t4920: SPEC_PROJ.calloutTag("CORP", true, {radio: "WIFI BSS", mhz: 4920, bin: 72}),
+                t5180: SPEC_PROJ.calloutTag("CORP", true, {radio: "WIFI BSS", mhz: 5180, bin: 74}),
+                t5885: SPEC_PROJ.calloutTag("CORP", true, {radio: "WIFI BSS", mhz: 5885, bin: 116}),
+                t6115: SPEC_PROJ.calloutTag("CORP", true, {radio: "WIFI BSS", mhz: 6115, bin: 116}),
+                t7115: SPEC_PROJ.calloutTag("CORP", true, {radio: "WIFI BSS", mhz: 7115, bin: -1}),
+                tNoRadio3650: SPEC_PROJ.calloutTag("CORP", true, {mhz: 3650, bin: -1}),
+                tNoRadio6115: SPEC_PROJ.calloutTag("CORP", true, {mhz: 6115, bin: -1}),
+                tNegBinNoMhz: SPEC_PROJ.calloutTag("CORP", true, {radio: "WIFI BSS", bin: -1}),
+                tBoot2g: SPEC_PROJ.calloutTag("CORP", true, {bin: 48}),
+                tBoot5g: SPEC_PROJ.calloutTag("CORP", true, {bin: 74}),
+                tBootMhz6g: SPEC_PROJ.calloutTag("CORP", true, {bin: 116, mhz: 6115})
+            }
+        }));
+        """
+        res = self._run_node(proj_script)
+        b = res["bins"]
+        self.assertEqual(b["w2399"], -1)
+        self.assertEqual(b["w2400"], 32)
+        self.assertEqual(b["w2485"], 68)
+        for key in ("w2486", "w3650", "w4900", "w4920", "w5149", "w5886", "w6115", "w7115",
+                    "hud3650", "hud4900", "hud4920", "hud6115", "hud7115", "boot3650", "boot6115"):
+            self.assertEqual(b[key], -1, f"Expected -1 for {key}, got {b[key]}")
+        self.assertEqual(b["w5150"], 72)
+        self.assertEqual(b["w5885"], 116)
+        self.assertIsNone(res["negBinBand"])
+        self.assertEqual(res["negBinMhz"], 700)
+
+        t = res["tags"]
+        self.assertEqual(t["t2437"], "CORP 2G")
+        self.assertEqual(t["t2485"], "CORP 2G")
+        self.assertEqual(t["t3650"], "CORP SUB5")
+        self.assertEqual(t["t4900"], "CORP SUB5")
+        self.assertEqual(t["t4920"], "CORP 5G")
+        self.assertEqual(t["t5180"], "CORP 5G")
+        self.assertEqual(t["t5885"], "CORP 5G")
+        self.assertEqual(t["t6115"], "CORP 6G")
+        self.assertEqual(t["t7115"], "CORP 6G")
+        self.assertEqual(t["tNoRadio3650"], "CORP SUB5")
+        self.assertEqual(t["tNoRadio6115"], "CORP 6G")
+        self.assertEqual(t["tNegBinNoMhz"], "CORP 2G")
+        self.assertEqual(t["tBoot2g"], "CORP 2G")
+        self.assertEqual(t["tBoot5g"], "CORP 5G")
+        self.assertEqual(t["tBootMhz6g"], "CORP 6G")
+
+        # 2) hudScopeLoop skips out-of-span Wi-Fi (no false peaks/skirts/caps at bins 68, 72, 116)
+        oos_emitters = [
+            {"skey": "w:3650", "id": "SUB5-3650", "type": "WIFI BSS", "mhz": 3650, "sig": -38},
+            {"skey": "w:4900", "id": "SUB5-4900", "type": "WIFI BSS", "mhz": 4900, "sig": -40},
+            {"skey": "w:4920", "id": "PS-4920", "type": "WIFI BSS", "mhz": 4920, "sig": -42},
+            {"skey": "w:6115", "id": "WIFI6E-6115", "type": "WIFI BSS", "mhz": 6115, "sig": -36},
+            {"skey": "w:7115", "id": "WIFI6E-7115", "type": "WIFI BSS", "mhz": 7115, "sig": -39},
+        ]
+        res_hud = self._run_hud_scope_node(oos_emitters)
+        self.assertEqual(res_hud["peakOrder"], [])
+        self.assertEqual(res_hud["peakCaps"], [])
+        for bin_idx in (68, 72, 116):
+            self.assertLessEqual(res_hud["hudCur"][bin_idx], 3.31)
+            self.assertLessEqual(res_hud["hudPk"][bin_idx], 3.31)
+
+        # 3) updateHudScope surfaces OUT-OF-SPAN count in #scopeMeta and clears it when 0
+        meta_script = (
+            self.hud_plottable_src
+            + "\n"
+            + self.update_hud_scope_src
+            + "\n"
+            + """
+            var HUD_CONS = [], HUD_WF_DIRTY = false, HUD_SLEEP_DIRTY = false, _hudScopeMeta = null;
+            function isValidSig(s) { return typeof s === "number" && isFinite(s) && s !== 0 && s > -200; }
+            function scheduleHudScope() {}
+            function makeNode(tag) {
+                var n = { tagName: tag, children: [], parentNode: null, nodeValue: "" };
+                n.appendChild = function(ch) { ch.parentNode = n; n.children.push(ch); return ch; };
+                n.removeChild = function(ch) { var idx = n.children.indexOf(ch); if (idx >= 0) { n.children.splice(idx, 1); ch.parentNode = null; } return ch; };
+                Object.defineProperty(n, "firstChild", { get: function() { return n.children[0] || null; } });
+                return n;
+            }
+            function textOf(n) {
+                if (n.tagName === "#text") return n.nodeValue;
+                var s = "";
+                for (var i = 0; i < n.children.length; i++) s += textOf(n.children[i]);
+                return s;
+            }
+            var smEl = makeNode("span");
+            function $(id) { return id === "scopeMeta" ? smEl : null; }
+            var document = {
+                createElement: function(t) { return makeNode(t); },
+                createTextNode: function(s) { var t = makeNode("#text"); t.nodeValue = String(s); return t; }
+            };
+            updateHudScope([
+                { type: "WIFI BSS", mhz: 2437, sig: -50 },
+                { type: "WIFI BSS", mhz: 3650, sig: -45 },
+                { type: "WIFI BSS", mhz: 4900, sig: -48 },
+                { type: "WIFI BSS", mhz: 4920, sig: -52 },
+                { type: "WIFI BSS", mhz: 6115, sig: -42 },
+                { type: "WIFI BSS", mhz: 7115, sig: -46 },
+                { type: "WIFI BSS", mhz: null, sig: -55 }
+            ]);
+            var withOos = textOf(smEl);
+            updateHudScope([
+                { type: "WIFI BSS", mhz: 2437, sig: -50 },
+                { type: "WIFI BSS", mhz: 5180, sig: -48 }
+            ]);
+            var withoutOos = textOf(smEl);
+            console.log(JSON.stringify({ withOos: withOos, withoutOos: withoutOos }));
+            """
+        )
+        meta_res = self._run_node(meta_script)
+        self.assertIn("7 ACTIVE CARRIERS", meta_res["withOos"])
+        self.assertIn("PEAK -42 dBm", meta_res["withOos"])
+        self.assertIn("5 OUT-OF-SPAN", meta_res["withOos"])
+        self.assertIn("2 ACTIVE CARRIERS", meta_res["withoutOos"])
+        self.assertNotIn("OUT-OF-SPAN", meta_res["withoutOos"])
+
+        # 4) loadBootData skips out-of-span Wi-Fi and stores mhz on in-span Wi-Fi entries
+        boot_script = (
+            self.load_boot_src
+            + "\n"
+            + """
+            function isValidSig(s) { return typeof s === "number" && isFinite(s) && s !== 0 && s > -200; }
+            function bandOf() { return "?"; }
+            function bandFreq() { return null; }
+            var EMIT = [], bootLoaded = true;
+            loadBootData({
+                state: { lte_cells: [] },
+                wifi: [
+                    { bssid: "aa:01", ssid: "SUB5-3650", rssi: -40, mhz: 3650 },
+                    { bssid: "aa:02", ssid: "SUB5-4900", rssi: -41, mhz: 4900 },
+                    { bssid: "aa:03", ssid: "PS-4920", rssi: -42, mhz: 4920 },
+                    { bssid: "aa:04", ssid: "WIFI6E-6115", rssi: -38, mhz: 6115 },
+                    { bssid: "aa:05", ssid: "WIFI6E-7115", rssi: -39, mhz: 7115 },
+                    { bssid: "aa:06", ssid: "IN-2G", rssi: -45, mhz: 2437 },
+                    { bssid: "aa:07", ssid: "IN-5G", rssi: -46, mhz: 5180 }
+                ]
+            });
+            console.log(JSON.stringify(EMIT));
+            """
+        )
+        boot_emit = self._run_node(boot_script)
+        self.assertEqual(len(boot_emit), 2)
+        self.assertEqual([e["lbl"] for e in boot_emit], ["IN-2G", "IN-5G"])
+        self.assertEqual([e["mhz"] for e in boot_emit], [2437, 5180])
+        self.assertEqual(boot_emit[0]["bin"], 48)
+        self.assertEqual(boot_emit[1]["bin"], 74)
 
     def test_band_table_metadata_and_axis_labels(self):
         res = self._run_node("console.log(JSON.stringify({bins: SPEC_PROJ.BINS, bands: SPEC_PROJ.BANDS}));")
@@ -1302,6 +1501,102 @@ class TestSpectrumProjectionBrowser(unittest.TestCase):
             int_cur = hud_results["interior2437"]["cur"]
             self.assertAlmostEqual(int_cur[48], 70.0, places=2)
             self.assertAlmostEqual(int_cur[46], int_cur[50], places=2)
+        finally:
+            ctx.close()
+
+    def test_browser_hud_gates_out_of_span_wifi_and_surfaces_scope_meta_count(self):
+        ctx = self.browser.new_context(viewport={"width": 1440, "height": 900})
+        page = ctx.new_page()
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+
+        now_ts = int(time.time())
+        field_data = _make_field_payload()
+        stage2_data = {
+            "state": {
+                "wifi": "LIVE",
+                "lte": "LIVE",
+                "ble": "STANDBY",
+                "gnss": "LIVE",
+                "rtl_sdr": "STANDBY",
+                "sdcard": "LIVE",
+                "wifi_networks": 7,
+                "lte_cells": [
+                    {"pci": 401, "earfcn": 2100, "rsrp": -64, "t": now_ts},
+                ],
+            },
+            "watchdog": {},
+            "wifi": [
+                {"bssid": "aa:00:00:00:00:01", "ssid": "IN-2G", "rssi": -46, "mhz": 2437, "chan": 6, "first": now_ts - 60, "last": now_ts},
+                {"bssid": "aa:00:00:00:00:02", "ssid": "IN-5G", "rssi": -48, "mhz": 5500, "chan": 100, "first": now_ts - 60, "last": now_ts},
+                {"bssid": "aa:00:00:00:00:03", "ssid": "SUB5-3650", "rssi": -40, "mhz": 3650, "chan": 0, "first": now_ts - 60, "last": now_ts},
+                {"bssid": "aa:00:00:00:00:04", "ssid": "SUB5-4900", "rssi": -42, "mhz": 4900, "chan": 180, "first": now_ts - 60, "last": now_ts},
+                {"bssid": "aa:00:00:00:00:05", "ssid": "PS-4920", "rssi": -44, "mhz": 4920, "chan": 184, "first": now_ts - 60, "last": now_ts},
+                {"bssid": "aa:00:00:00:00:06", "ssid": "WIFI6E-6115", "rssi": -38, "mhz": 6115, "chan": 33, "first": now_ts - 60, "last": now_ts},
+                {"bssid": "aa:00:00:00:00:07", "ssid": "WIFI6E-7115", "rssi": -39, "mhz": 7115, "chan": 233, "first": now_ts - 60, "last": now_ts},
+            ],
+            "ring": ["ring_001.bin"],
+            "mib": None,
+            "paging": None,
+            "phy": None,
+            "ha_ts": None,
+            "cells_n": 1,
+            "gnss_n": 1,
+        }
+
+        def handle_route(route):
+            url = route.request.url
+            if "/api/stage2" in url:
+                route.fulfill(status=200, content_type="application/json", body=json.dumps(stage2_data))
+            elif "/api/field" in url:
+                route.fulfill(status=200, content_type="application/json", body=json.dumps(field_data))
+            elif "/api/meta" in url:
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps({"occ": {"2.4G": 1, "SUB5": 2, "5G": 4}, "pres": 1}),
+                )
+            elif "/api/" in url:
+                route.fulfill(status=200, content_type="application/json", body="{}")
+            else:
+                route.continue_()
+
+        page.route("**/*", handle_route)
+        try:
+            page.goto(self.base_url, wait_until="load")
+            page.wait_for_timeout(1200)
+            page.click("#enterB")
+            page.wait_for_timeout(800)
+            info = page.evaluate(
+                """
+                (function() {
+                    window.resetHudScopeHistory();
+                    if (typeof window.hudScopeLoop === 'function') window.hudScopeLoop();
+                    var peaks = (window.HUD_PEAKS || []).map(function(p) {
+                        return { id: p.c.id, mhz: p.c.mhz, bn: p.bn };
+                    });
+                    return {
+                        scopeMeta: (document.getElementById('scopeMeta') || {}).textContent || '',
+                        occText: (document.getElementById('occ') || {}).textContent || '',
+                        peaks: peaks,
+                        bin68: window.HUD_CUR[68],
+                        bin72: window.HUD_CUR[72],
+                        bin116: window.HUD_CUR[116]
+                    };
+                })()
+                """
+            )
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+            self.assertIn("5 OUT-OF-SPAN", info["scopeMeta"])
+            self.assertIn("SUB-5", info["occText"])
+            peak_ids = [p["id"] for p in info["peaks"]]
+            self.assertIn("IN-2G", peak_ids)
+            self.assertIn("IN-5G", peak_ids)
+            for oos_id in ("SUB5-3650", "SUB5-4900", "PS-4920", "WIFI6E-6115", "WIFI6E-7115"):
+                self.assertNotIn(oos_id, peak_ids)
+            self.assertLessEqual(info["bin68"], 3.31)
+            self.assertLessEqual(info["bin72"], 3.31)
+            self.assertLessEqual(info["bin116"], 3.31)
         finally:
             ctx.close()
 
