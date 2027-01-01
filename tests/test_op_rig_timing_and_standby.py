@@ -61,7 +61,11 @@ class TestOpRigStatic(unittest.TestCase):
         self.assertIn('"PAUSED"', self.draw_body)
         self.assertIn('"STALE"', self.draw_body)
         self.assertIn('"SLEEP"', self.draw_body)
+        self.assertIn('"REPLAY"', self.draw_body)
         self.assertIn('"#8b97ad"', self.draw_body)
+        self.assertIn('"#f5b041"', self.draw_body)
+        self.assertIn("canvasLogicalSize", self.draw_body)
+        self.assertIn("setTransform", self.draw_body)
         self.assertIn("OP_STATE.lastTs=0", self.draw_body)
         self.assertNotIn("OP_STATE.frame/60", self.draw_body)
         self.assertNotIn("OP_STATE.frame%15", self.draw_body)
@@ -339,7 +343,8 @@ class TestOpRigBrowser(unittest.TestCase):
                                 scanCount: scanYs.length,
                                 scanFirst: scanYs[0],
                                 scanLast: scanYs[scanYs.length - 1],
-                                opState: document.getElementById("opState").textContent
+                                opState: document.getElementById("opState").textContent,
+                                opStateColor: getComputedStyle(document.getElementById("opState")).color
                             };
                         }
 
@@ -380,7 +385,8 @@ class TestOpRigBrowser(unittest.TestCase):
             self.assertGreater(res["replay"]["eqDiff"], 0)
             self.assertEqual(res["replay"]["scanCount"], 20)
             self.assertNotEqual(res["replay"]["scanLast"], res["replay"]["scanFirst"])
-            self.assertEqual(res["replay"]["opState"], "TRACKING 1")
+            self.assertEqual(res["replay"]["opState"], "REPLAY")
+            self.assertEqual(res["replay"]["opStateColor"], "rgb(245, 176, 65)")
         finally:
             ctx.close()
 
@@ -1277,6 +1283,134 @@ class TestOpRigBrowser(unittest.TestCase):
             self.assertEqual(res["sleepEmpty"]["color"], "rgb(139, 151, 173)")
             self.assertEqual(res["resumed"]["text"], "TRACKING 2")
             self.assertEqual(res["resumed"]["color"], "rgb(45, 204, 211)")
+        finally:
+            ctx.close()
+
+    def test_op_rig_2x_dpr_unmeasured_standby_and_amber_replay(self):
+        ctx = self.browser.new_context(
+            viewport={"width": 1280, "height": 800},
+            device_scale_factor=2,
+        )
+        page = ctx.new_page()
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+        page.on(
+            "console",
+            lambda msg: errors.append(msg.text)
+            if msg.type == "error" and "/ws" not in msg.text
+            else None,
+        )
+        page.add_init_script(
+            """
+            (function() {
+                var origRAF = window.requestAnimationFrame.bind(window);
+                window.__opRigCb = null;
+                window.__opRigRafCalls = 0;
+                window.requestAnimationFrame = function(cb) {
+                    if (cb && cb.name === "drawOpRig") {
+                        window.__opRigCb = cb;
+                        window.__opRigRafCalls++;
+                        return 0;
+                    }
+                    return origRAF(cb);
+                };
+            })();
+            """
+        )
+        _install_api_stubs(page)
+        try:
+            page.goto(f"{self.base_url}?boot=0", wait_until="domcontentloaded")
+            page.wait_for_selector("#opCanvas", timeout=5000)
+            page.evaluate(
+                "() => { var b = document.getElementById('bootz'); if (b && b.parentNode) b.parentNode.removeChild(b); }"
+            )
+            page.wait_for_function("() => typeof window.__opRigCb === 'function'", timeout=5000)
+
+            res = page.evaluate(
+                """() => {
+                    var origDateNow = Date.now;
+                    var simNow = 1766000000000;
+                    Date.now = function() { return simNow; };
+                    try {
+                        if (typeof syncViewCanvases === "function") syncViewCanvases("hud", true);
+                        var cv = document.getElementById("opCanvas");
+                        var rect = cv.getBoundingClientRect();
+                        var dprMetrics = {
+                            attrW: cv.width,
+                            attrH: cv.height,
+                            logW: cv._logW,
+                            logH: cv._logH,
+                            dpr: cv._dpr,
+                            cssW: rect.width,
+                            cssH: rect.height
+                        };
+
+                        window.VIEW = "hud";
+                        window.SCENE = "patrol";
+                        window.TM.on = false;
+                        window.TM.play = false;
+                        window.IS_CACHED = false;
+                        window.lastMsg = simNow;
+                        window.HUD_HOVER = null;
+                        window.DRAWK = null;
+
+                        // All contacts have unmeasured/invalid signals -> STANDBY and zero RAF loop frames
+                        window.HUD_CONS = [
+                            { skey: "w:1", id: "UNMEAS_1", type: "WIFI BSS", mhz: 2437, sig: null },
+                            { skey: "w:2", id: "UNMEAS_2", type: "WIFI BSS", mhz: 5180, sig: 0 },
+                            { skey: "l:3", id: "UNMEAS_3", type: "LTE CELL", mhz: 1950, sig: -250 }
+                        ];
+                        window.__opRigRafCalls = 0;
+                        window.__opRigCb(1000);
+                        var stEl = document.getElementById("opState");
+                        var pkEl = document.getElementById("opPeak");
+                        var standby = {
+                            rafCalls: window.__opRigRafCalls,
+                            state: stEl.textContent,
+                            color: getComputedStyle(stEl).color,
+                            peak: pkEl.textContent
+                        };
+
+                        // Replay mode with measured signal -> amber REPLAY
+                        window.TM.on = true;
+                        window.TM.play = true;
+                        window.lastMsg = 0;
+                        window.HUD_CONS = [
+                            { skey: "w:1", id: "REPLAY_AP", type: "WIFI BSS", mhz: 2437, sig: -52 }
+                        ];
+                        window.__opRigRafCalls = 0;
+                        window.__opRigCb(1016.67);
+                        window.__opRigCb(1300);
+                        var replay = {
+                            rafCalls: window.__opRigRafCalls,
+                            state: stEl.textContent,
+                            color: getComputedStyle(stEl).color,
+                            peak: pkEl.textContent
+                        };
+
+                        return { dprMetrics: dprMetrics, standby: standby, replay: replay };
+                    } finally {
+                        Date.now = origDateNow;
+                    }
+                }"""
+            )
+            self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
+
+            dm = res["dprMetrics"]
+            self.assertEqual(dm["dpr"], 2)
+            self.assertEqual(dm["attrW"], round(dm["logW"] * 2))
+            self.assertEqual(dm["attrH"], round(dm["logH"] * 2))
+            self.assertAlmostEqual(dm["attrW"] / dm["cssW"], 2.0, delta=0.05)
+            self.assertAlmostEqual(dm["attrH"] / dm["cssH"], 2.0, delta=0.05)
+
+            self.assertEqual(res["standby"]["state"], "STANDBY")
+            self.assertEqual(res["standby"]["peak"], "-- dBm")
+            self.assertEqual(res["standby"]["rafCalls"], 0)
+
+            self.assertEqual(res["replay"]["state"], "REPLAY")
+            self.assertEqual(res["replay"]["color"], "rgb(245, 176, 65)")
+            self.assertEqual(res["replay"]["peak"], "-52 dBm")
+            self.assertGreater(res["replay"]["rafCalls"], 0)
         finally:
             ctx.close()
 
