@@ -2376,6 +2376,35 @@ def lte_truth(hours=24):
         pass
     return out
 
+def _read_sysfs_int(path):
+    raw = rd(path)
+    if raw is None:
+        return None
+    try:
+        return int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _sync_telemetry_snapshot_fields(gov=None, brightness=None, max_brightness=None, guard=None):
+    global _TELEMETRY_SNAPSHOT
+    with LOCK:
+        if _TELEMETRY_SNAPSHOT is not None:
+            snap = dict(_TELEMETRY_SNAPSHOT)
+            if gov is not None:
+                snap["gov"] = gov
+            if brightness is not None:
+                snap["brightness"] = brightness
+            if max_brightness is not None:
+                snap["max_brightness"] = max_brightness
+            if guard is not None:
+                bat = dict(snap.get("battery") or {})
+                bat["guard"] = guard
+                snap["battery"] = bat
+            _TELEMETRY_SNAPSHOT = snap
+    _TELEMETRY_WAKE.set()
+
+
 def _empty_telemetry_snapshot():
     return {
         "ts": time.time(),
@@ -2383,6 +2412,8 @@ def _empty_telemetry_snapshot():
         "tz": time.strftime("%H:%M:%S %Z", time.localtime()),
         "cpu": [],
         "gov": None,
+        "brightness": None,
+        "max_brightness": None,
         "load": None,
         "mem": {},
         "zram": None,
@@ -2468,6 +2499,8 @@ def collect_telemetry_once():
             "tz": time.strftime("%H:%M:%S %Z", time.localtime()),
             "cpu": per,
             "gov": _safe_subsys("gov", lambda: rd("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"), None),
+            "brightness": _safe_subsys("brightness", lambda: _read_sysfs_int(BACKLIGHT_BRIGHTNESS_PATH), None),
+            "max_brightness": _safe_subsys("max_brightness", lambda: _read_sysfs_int(BACKLIGHT_MAX_BRIGHTNESS_PATH), None),
             "load": _safe_subsys("load", lambda: rd("/proc/loadavg"), None),
             "mem": mem,
             "zram": _safe_subsys("zram", zram_stats, None),
@@ -2889,6 +2922,10 @@ def _reap_failed_guard_proc(proc, *, grace_timeout=0.0, term_timeout=None, kill_
 
 
 def _handle_guard_toggle(value):
+    if value not in ("on", "off"):
+        if value is None or value == "":
+            return {"ok": False, "err": "missing guard_toggle value (expected 'on' or 'off')"}
+        return {"ok": False, "err": "invalid guard_toggle value (expected 'on' or 'off')"}
     with _GUARD_TOGGLE_LOCK:
         pidf = f"{SENT}/guard-daemon.pid"
         statef = f"{SENT}/guard.state"
@@ -2947,10 +2984,12 @@ def _handle_guard_toggle(value):
                 if not ok:
                     return {"ok": False, "err": err or "failed to write guard.state"}
             evt("CTRL", "guard OFF")
+            _sync_telemetry_snapshot_fields(guard=_read_guard_state_token(statef) or "off")
             return {"ok": True}
 
         if pid is not None and _is_guard_pid_alive(pid):
             evt("CTRL", f"guard already running (pid {pid})")
+            _sync_telemetry_snapshot_fields(guard=_read_guard_state_token(statef))
             return {"ok": True, "pid": pid, "already_running": True}
 
         child_env = os.environ.copy()
@@ -3012,6 +3051,7 @@ def _handle_guard_toggle(value):
                         LOGGER.warning("failed to record guard pid in %s: %s", pidf, exc)
                     handled_proc = True
                     evt("CTRL", f"guard ON (pid {proc.pid})")
+                    _sync_telemetry_snapshot_fields(guard=_read_guard_state_token(statef))
                     return {"ok": True, "pid": proc.pid}
                 rc = proc.poll()
                 _reap_failed_guard_proc(proc)
@@ -3169,7 +3209,15 @@ def do_action(p, auth_token=None):
     if a == "governor":
         g = p.get("value")
         if g not in ("powersave", "interactive", "performance"):
-            return {"ok": False}
+            if g is None or g == "":
+                return {
+                    "ok": False,
+                    "err": "missing governor value (expected powersave, interactive, or performance)",
+                }
+            return {
+                "ok": False,
+                "err": "invalid governor value (expected powersave, interactive, or performance)",
+            }
         written = []
         try:
             paths = sorted(glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"))
@@ -3187,6 +3235,7 @@ def do_action(p, auth_token=None):
                 if prev:
                     written.append((c, prev))
             evt("CTRL", f"governor -> {g}")
+            _sync_telemetry_snapshot_fields(gov=g)
             return {"ok": True, "gov": g, "updated": len(paths)}
         except OSError as e:
             rolled_back = 0
@@ -3201,17 +3250,22 @@ def do_action(p, auth_token=None):
         except Exception as e:
             return {"ok": False, "err": str(e)}
     if a == "brightness":
+        if "value" not in p or p.get("value") is None:
+            return {"ok": False, "err": "missing brightness value"}
         try:
-            raw_val = p.get("value", 128)
+            raw_val = p.get("value")
             if isinstance(raw_val, bool):
                 raise ValueError("invalid brightness value")
             v = int(raw_val)
-            mx = int(rd("/sys/class/leds/lcd-backlight/max_brightness", 255))
+            mx = int(rd(BACKLIGHT_MAX_BRIGHTNESS_PATH, 255))
             v = max(10, min(mx, v))
-            with open("/sys/class/leds/lcd-backlight/brightness", "w") as f:
+            with open(BACKLIGHT_BRIGHTNESS_PATH, "w") as f:
                 f.write(str(v))
             evt("CTRL", f"brightness -> {v}/{mx}")
+            _sync_telemetry_snapshot_fields(brightness=v, max_brightness=mx)
             return {"ok": True, "v": v}
+        except (OSError, ValueError, TypeError) as e:
+            return {"ok": False, "err": str(e)}
         except Exception as e:
             return {"ok": False, "err": str(e)}
     if a == "guard_toggle":
@@ -3411,19 +3465,47 @@ def do_action(p, auth_token=None):
         except Exception as e:
             return {"ok": False, "err": str(e)}
     if a == "selfpull":
+        files = ("lte_decode.py", "deck_server.py", "usb_pull.py",
+                 "rf_collector.py", "rf_watchdog.py", "lte_watch.py",
+                 "index.html")
         out = []
-        for name in ("lte_decode.py", "deck_server.py", "usb_pull.py",
-                     "rf_collector.py", "rf_watchdog.py", "lte_watch.py",
-                     "index.html"):
+        succeeded = 0
+        failed = 0
+        for name in files:
             try:
-                d = urllib.request.urlopen(
-                    "http://127.0.0.1:8099/" + name, timeout=20).read()
-                open("/root/deck/" + name, "wb").write(d)
+                with urllib.request.urlopen(
+                    "http://127.0.0.1:8099/" + name, timeout=20
+                ) as resp:
+                    d = resp.read()
+                with open(os.path.join(DECK_DIR, name), "wb") as fh:
+                    fh.write(d)
                 out.append([name, len(d)])
+                succeeded += 1
             except Exception as e:
                 out.append([name, str(e)[:80]])
-        evt("CTRL", "selfpull: " + str(out)[:180])
-        return {"ok": True, "pulled": out}
+                failed += 1
+        total = len(files)
+        evt("CTRL", f"selfpull: {succeeded}/{total} ok, {failed} failed " + str(out)[:140])
+        if failed > 0:
+            msg = f"{failed}/{total} files failed ({succeeded} pulled)"
+            return {
+                "ok": False,
+                "failed": failed,
+                "succeeded": succeeded,
+                "total": total,
+                "msg": msg,
+                "err": msg,
+                "pulled": out,
+            }
+        msg = f"pulled {succeeded}/{total} files"
+        return {
+            "ok": True,
+            "failed": 0,
+            "succeeded": succeeded,
+            "total": total,
+            "msg": msg,
+            "pulled": out,
+        }
     if a == "readf":
         # diagnostics: return first 900 chars of a whitelisted state file
         return _read_allowed_state_file(p.get("file"))
@@ -7992,6 +8074,7 @@ KIOSK_WAKE_GRACE_TIMEOUT = 60
 KIOSK_WAKE_GRACE_SECONDS = KIOSK_WAKE_GRACE_TIMEOUT
 KIOSK_CMD_TIMEOUT = 10
 BACKLIGHT_BRIGHTNESS_PATH = "/sys/class/leds/lcd-backlight/brightness"
+BACKLIGHT_MAX_BRIGHTNESS_PATH = "/sys/class/leds/lcd-backlight/max_brightness"
 
 
 def new_kiosk_watch_state():
