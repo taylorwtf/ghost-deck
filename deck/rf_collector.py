@@ -812,7 +812,8 @@ def acquire_lock(lock_path=None):
     if lock_dir:
         if os.path.islink(lock_dir):
             raise OSError(errno.ELOOP, "Refusing symlink lock directory", lock_dir)
-        os.makedirs(lock_dir, mode=0o700, exist_ok=True)
+        if not os.path.isdir(lock_dir):
+            os.makedirs(lock_dir, mode=0o700, exist_ok=True)
         if os.path.islink(lock_dir):
             raise OSError(errno.ELOOP, "Refusing symlink lock directory", lock_dir)
         os.chmod(lock_dir, 0o700)
