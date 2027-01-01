@@ -16,6 +16,7 @@ Uses ``deck/lab/runtime.py``:
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import signal
@@ -59,14 +60,26 @@ from deck.lab.optical_probe.correlator import (
     WatchdogAlertTailer,
 )
 from deck.lab.runtime import (
+    EVENT_LOG_DEGRADED,
+    EVENT_LOG_IO_ERROR_PREFIX,
+    EVENT_LOG_NON_REGULAR,
+    EVENT_LOG_OK,
+    EVENT_LOG_SERIALIZATION_ERROR,
+    EVENT_LOG_UNSAFE_SYMLINK,
+    JsonlAppendResult,
     LabInstanceLock,
     RotatingJsonlWriter,
     lab_runtime_dir,
 )
 from deck.lab.validation import (
+    argparse_int,
     argparse_positive_float,
     require_bounded_float,
 )
+
+# Minimum aggregate JSONL cap (10 KiB) so the 70/30 split (7168 / 3072 bytes)
+# preserves backup_count=2 with segment_cap >= 1024 bytes on both streams.
+MIN_TOTAL_JSONL_BYTES = 10240
 
 
 class OpticalWitnessWorker:
@@ -134,20 +147,107 @@ class OpticalWitnessWorker:
         self.interval_sec = require_bounded_float(
             interval_sec, "interval_sec", min_value=0.05, clamp=True
         )
-        self.max_total_bytes = max(1024, int(max_total_bytes))
+        self.max_total_bytes = max(MIN_TOTAL_JSONL_BYTES, int(max_total_bytes))
         self._injected_backend = backend
         self._stop_requested = False
         self._stop_event = threading.Event()
 
-        # Split aggregate JSONL cap cleanly so samples + witness stay strictly <= max_total_bytes
-        samples_cap = max(512, int(self.max_total_bytes * 0.7))
-        witness_cap = max(512, self.max_total_bytes - samples_cap)
+        # Split aggregate JSONL cap cleanly so samples_cap + witness_cap == max_total_bytes
+        # and both streams retain backup_count=2 with segment_cap >= 1024 bytes.
+        samples_cap = int(self.max_total_bytes * 0.7)
+        witness_cap = self.max_total_bytes - samples_cap
         self.samples_writer = RotatingJsonlWriter(
             self.samples_jsonl, max_total_bytes=samples_cap
         )
         self.witness_writer = RotatingJsonlWriter(
             self.witness_jsonl, max_total_bytes=witness_cap
         )
+        self._reset_write_health()
+
+    def _reset_write_health(self) -> None:
+        self._samples_log_status: str = EVENT_LOG_OK
+        self._samples_log_error: Optional[str] = None
+        self._samples_log_errno: Optional[int] = None
+        self._samples_log_dropped: int = 0
+
+        self._witness_log_status: str = EVENT_LOG_OK
+        self._witness_log_error: Optional[str] = None
+        self._witness_log_errno: Optional[int] = None
+        self._witness_log_dropped: int = 0
+
+        self._state_write_status: str = EVENT_LOG_OK
+        self._state_write_error: Optional[str] = None
+        self._state_write_errno: Optional[int] = None
+        self._state_write_dropped: int = 0
+
+    def _record_samples_log_result(self, append_res: JsonlAppendResult) -> None:
+        if append_res.ok:
+            self._samples_log_status = EVENT_LOG_OK
+            self._samples_log_error = None
+            self._samples_log_errno = None
+        else:
+            self._samples_log_status = EVENT_LOG_DEGRADED
+            self._samples_log_error = append_res.reason
+            self._samples_log_errno = append_res.errno
+            self._samples_log_dropped += 1
+
+    def _record_witness_log_result(self, append_res: JsonlAppendResult) -> None:
+        if append_res.ok:
+            self._witness_log_status = EVENT_LOG_OK
+            self._witness_log_error = None
+            self._witness_log_errno = None
+        else:
+            self._witness_log_status = EVENT_LOG_DEGRADED
+            self._witness_log_error = append_res.reason
+            self._witness_log_errno = append_res.errno
+            self._witness_log_dropped += 1
+
+    def _record_state_write_ok(self) -> None:
+        self._state_write_status = EVENT_LOG_OK
+        self._state_write_error = None
+        self._state_write_errno = None
+
+    def _record_state_write_error(self, exc: Exception) -> None:
+        self._state_write_status = EVENT_LOG_DEGRADED
+        if isinstance(exc, OSError):
+            if exc.errno == errno.ELOOP:
+                self._state_write_error = EVENT_LOG_UNSAFE_SYMLINK
+            elif exc.errno == errno.EINVAL:
+                self._state_write_error = EVENT_LOG_NON_REGULAR
+            else:
+                self._state_write_error = f"{EVENT_LOG_IO_ERROR_PREFIX}{exc.errno}"
+            self._state_write_errno = exc.errno
+        else:
+            self._state_write_error = EVENT_LOG_SERIALIZATION_ERROR
+            self._state_write_errno = None
+        self._state_write_dropped += 1
+
+    def _samples_log_health(self) -> Dict[str, Any]:
+        return {
+            "status": self._samples_log_status,
+            "reason": self._samples_log_error or EVENT_LOG_OK,
+            "errno": self._samples_log_errno,
+            "dropped_count": self._samples_log_dropped,
+            "path": self.samples_writer.path,
+        }
+
+    def _witness_log_health(self) -> Dict[str, Any]:
+        return {
+            "status": self._witness_log_status,
+            "reason": self._witness_log_error or EVENT_LOG_OK,
+            "errno": self._witness_log_errno,
+            "dropped_count": self._witness_log_dropped,
+            "path": self.witness_writer.path,
+        }
+
+    def _state_write_health(self) -> Dict[str, Any]:
+        return {
+            "status": self._state_write_status,
+            "reason": self._state_write_error or EVENT_LOG_OK,
+            "errno": self._state_write_errno,
+            "dropped_count": self._state_write_dropped,
+            "path": str(self.state_file),
+        }
 
     def request_stop(self, *_args: Any) -> None:
         self._stop_requested = True
@@ -233,9 +333,18 @@ class OpticalWitnessWorker:
             witness_records = 0
             last_sample_dict: Optional[Dict[str, Any]] = None
             target_cycles = 1 if once else max_cycles
+            self._reset_write_health()
 
-            os.makedirs(self.runtime_dir, exist_ok=True)
-            while not self._stop_requested and not self._stop_event.is_set():
+            try:
+                os.makedirs(self.runtime_dir, exist_ok=True)
+            except OSError as exc:
+                self._record_state_write_error(exc)
+
+            while (
+                not self._stop_requested
+                and not self._stop_event.is_set()
+                and (target_cycles is None or cycles < target_cycles)
+            ):
                 cycle_ts = time.time()
                 sample = backend.read_sample(now=cycle_ts)
                 sample_dict = sample.to_dict()
@@ -245,7 +354,8 @@ class OpticalWitnessWorker:
                     duplicate_samples += 1
                 else:
                     correlator.add_sample(sample_dict)
-                    self.samples_writer.append(sample_dict)
+                    samples_res = self.samples_writer.try_append(sample_dict)
+                    self._record_samples_log_result(samples_res)
                     if sample.status == STATUS_LIVE:
                         live_samples += 1
                     else:
@@ -254,7 +364,8 @@ class OpticalWitnessWorker:
                 new_alerts = tailer.poll_new_alerts()
                 for alert in new_alerts:
                     record = correlator.correlate_alert(alert, now=cycle_ts)
-                    self.witness_writer.append(record)
+                    witness_res = self.witness_writer.try_append(record)
+                    self._record_witness_log_result(witness_res)
                     witness_records += 1
 
                 cycles += 1
@@ -277,9 +388,17 @@ class OpticalWitnessWorker:
                         + self.witness_writer.total_bytes()
                     ),
                     "storage_cap_bytes": self.max_total_bytes,
+                    "samples_log": self._samples_log_health(),
+                    "witness_log": self._witness_log_health(),
+                    "state_write": self._state_write_health(),
                     "last_sample": sample_dict,
                 }
-                atomic_write_json(self.state_file, state_snapshot)
+                try:
+                    atomic_write_json(self.state_file, state_snapshot)
+                except (OSError, ValueError, TypeError) as exc:
+                    self._record_state_write_error(exc)
+                else:
+                    self._record_state_write_ok()
 
                 if target_cycles is not None and cycles >= target_cycles:
                     break
@@ -313,6 +432,9 @@ class OpticalWitnessWorker:
                     + self.witness_writer.total_bytes()
                 ),
                 "storage_cap_bytes": self.max_total_bytes,
+                "samples_log": self._samples_log_health(),
+                "witness_log": self._witness_log_health(),
+                "state_write": self._state_write_health(),
                 "runtime_dir": str(self.runtime_dir),
             }
         finally:
@@ -394,9 +516,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--max-bytes",
-        type=int,
+        type=argparse_int(min_value=MIN_TOTAL_JSONL_BYTES, name="max_bytes"),
         default=DEFAULT_MAX_JSONL_BYTES,
-        help=f"Aggregate RotatingJsonlWriter byte cap (default: {DEFAULT_MAX_JSONL_BYTES}).",
+        help=(
+            f"Aggregate RotatingJsonlWriter byte cap "
+            f"(default: {DEFAULT_MAX_JSONL_BYTES}, min: {MIN_TOTAL_JSONL_BYTES})."
+        ),
     )
     parser.add_argument(
         "--once",
@@ -405,7 +530,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--max-cycles",
-        type=int,
+        type=argparse_int(min_value=0, name="max_cycles"),
         default=None,
         help="Stop cleanly after N capture cycles.",
     )
