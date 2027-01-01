@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, contextlib, datetime, errno, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, shutil, signal, socket, sqlite3, stat, subprocess, sys, tempfile, threading, time
+import base64, contextlib, csv, datetime, errno, glob, hashlib, hmac, html, io, ipaddress, json, logging, math, os, re, secrets, select, shutil, signal, socket, sqlite3, stat, subprocess, sys, tempfile, threading, time
 from collections import OrderedDict, deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1189,23 +1189,20 @@ def _gnss_line(line):
 _GNSS_TAILER = _JsonlTailer(_gnss_reset, _gnss_line)
 
 
-_ALERTS_STATE = {"line_count": 0, "alerts": []}
-_ALERTS_EXPORT_CACHE = {"version": None, "acks_json": None, "sha256": None}
+_ALERTS_STATE = {"line_count": 0, "version": 0}
+_ALERTS_EXPORT_CACHE = {
+    "key": None,
+    "sha256": None,
+    "end_offset": 0,
+}
 _ALERTS_EXPORT_LOCK = threading.Lock()
+_ALERTS_EXPORT_BATCH_RECORDS = 64
 
 def _alerts_reset():
     _ALERTS_STATE["line_count"] = 0
-    _ALERTS_STATE["alerts"].clear()
 
 def _alerts_line(line):
     _ALERTS_STATE["line_count"] += 1
-    s = line.strip()
-    if not s:
-        return
-    try:
-        _ALERTS_STATE["alerts"].append(json.loads(s))
-    except Exception:
-        pass
 
 _ALERTS_TAILER = _JsonlTailer(_alerts_reset, _alerts_line)
 
@@ -1227,11 +1224,13 @@ def _actlog_line(line):
 _ACTLOG_TAILER = _JsonlTailer(_actlog_reset, _actlog_line)
 
 
+def _alerts_count_reader(exists, ver):
+    _ALERTS_STATE["version"] = ver
+    return _ALERTS_STATE["line_count"] if exists else 0
+
+
 def alerts_count():
-    return _ALERTS_TAILER.sync(
-        ALERTS_JSONL,
-        lambda exists, _ver: _ALERTS_STATE["line_count"] if exists else 0,
-    )
+    return _ALERTS_TAILER.sync(ALERTS_JSONL, _alerts_count_reader)
 
 
 def actlog_recent():
@@ -1444,24 +1443,154 @@ def vault_verify(name, expect):
     ok = (expect == h) or (expect == h[:32]) or (expect == m)
     return {"ok": ok, "sha": h, "name": name}
 
-def alerts_export():
-    alerts, ver = _ALERTS_TAILER.sync(
-        ALERTS_JSONL,
-        lambda _exists, version: (list(_ALERTS_STATE["alerts"]), version),
-    )
+def _open_alerts_snapshot():
+    """Open ALERTS_JSONL once and return (file_obj_or_None, dev, ino, size, mtime_ns)."""
+    try:
+        fh = open(ALERTS_JSONL, "rb")
+    except OSError:
+        return None, None, None, 0, 0
+    try:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            fh.close()
+            return None, None, None, 0, 0
+        return fh, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+    except OSError:
+        fh.close()
+        return None, None, None, 0, 0
+
+
+_ALERTS_READ_CHUNK_BYTES = 65536
+
+
+def _parse_alert_lines_batch(non_empty_lines):
+    """Parse a bounded batch of stripped JSONL lines with a safe fast path and line-by-line fallback."""
+    if not non_empty_lines:
+        return []
+    try:
+        parsed = json.loads("[" + ",".join(non_empty_lines) + "]")
+        if isinstance(parsed, list) and len(parsed) == len(non_empty_lines):
+            return parsed
+    except Exception:
+        pass
+    out = []
+    for s in non_empty_lines:
+        try:
+            out.append(json.loads(s))
+        except Exception:
+            continue
+    return out
+
+
+def _iter_alert_batches_bounded(fh, max_bytes):
+    """Yield (parsed_batch, end_offset) for complete newline-terminated lines up to max_bytes in 64 KiB chunks."""
+    if fh is None or max_bytes <= 0:
+        return
+    pos = 0
+    carry = b""
+    while pos < max_bytes:
+        to_read = min(_ALERTS_READ_CHUNK_BYTES, max_bytes - pos)
+        chunk = fh.read(to_read)
+        if not chunk:
+            break
+        pos += len(chunk)
+        buf = carry + chunk
+        last_nl = buf.rfind(b"\n")
+        if last_nl == -1:
+            carry = buf
+            continue
+        complete = buf[:last_nl + 1]
+        carry = buf[last_nl + 1:]
+        end_offset = pos - len(carry)
+        non_empty = [
+            s for s in (ln.decode("utf-8", "replace").strip() for ln in complete.splitlines())
+            if s
+        ]
+        yield _parse_alert_lines_batch(non_empty), end_offset
+
+
+def _compute_alerts_export_hash(fh, file_size, cache_key, acks_json):
+    """Compute or retrieve cached SHA-256 and exact hashed byte offset for ALERTS_JSONL."""
+    with _ALERTS_EXPORT_LOCK:
+        if _ALERTS_EXPORT_CACHE["key"] == cache_key and _ALERTS_EXPORT_CACHE["sha256"] is not None:
+            return _ALERTS_EXPORT_CACHE["sha256"], _ALERTS_EXPORT_CACHE["end_offset"]
+
+    h = hashlib.sha256()
+    h.update(b'{"acks": ')
+    h.update(acks_json.encode("utf-8"))
+    h.update(b', "alerts": [')
+    first = True
+    end_offset = 0
+    if fh is not None and file_size > 0:
+        fh.seek(0)
+        for batch, batch_end in _iter_alert_batches_bounded(fh, file_size):
+            end_offset = batch_end
+            for obj in batch:
+                rec_json = json.dumps(obj, sort_keys=True)
+                if first:
+                    first = False
+                else:
+                    h.update(b", ")
+                h.update(rec_json.encode("utf-8"))
+    h.update(b"]}")
+    sha = h.hexdigest()
+
+    with _ALERTS_EXPORT_LOCK:
+        _ALERTS_EXPORT_CACHE["key"] = cache_key
+        _ALERTS_EXPORT_CACHE["sha256"] = sha
+        _ALERTS_EXPORT_CACHE["end_offset"] = end_offset
+    return sha, end_offset
+
+
+def iter_alerts_export(batch_records=None):
+    """Stream {"alerts": [...], "acks": {...}, "sha256": "..."} directly from ALERTS_JSONL in bounded RAM."""
+    batch_lim = max(1, int(_ALERTS_EXPORT_BATCH_RECORDS if batch_records is None else batch_records))
     acks = acks_get()
     acks_json = json.dumps(acks, sort_keys=True)
-    out = {"alerts": alerts, "acks": acks}
-    with _ALERTS_EXPORT_LOCK:
-        if _ALERTS_EXPORT_CACHE["version"] == ver and _ALERTS_EXPORT_CACHE["acks_json"] == acks_json:
-            sha = _ALERTS_EXPORT_CACHE["sha256"]
-        else:
-            sha = hashlib.sha256(json.dumps(out, sort_keys=True).encode()).hexdigest()
-            _ALERTS_EXPORT_CACHE["version"] = ver
-            _ALERTS_EXPORT_CACHE["acks_json"] = acks_json
-            _ALERTS_EXPORT_CACHE["sha256"] = sha
-    out["sha256"] = sha
-    return out
+    fh, dev, ino, file_size, mtime_ns = _open_alerts_snapshot()
+    try:
+        cache_key = (ALERTS_JSONL, dev, ino, file_size, mtime_ns, acks_json)
+        sha, end_offset = _compute_alerts_export_hash(fh, file_size, cache_key, acks_json)
+        yield '{"alerts": ['
+        if fh is not None and end_offset > 0:
+            fh.seek(0)
+            first = True
+            parts = []
+            for batch, _pos in _iter_alert_batches_bounded(fh, end_offset):
+                for obj in batch:
+                    rec_json = json.dumps(obj)
+                    if first:
+                        parts.append(rec_json)
+                        first = False
+                    else:
+                        parts.append(", " + rec_json)
+                    if len(parts) >= batch_lim:
+                        yield "".join(parts)
+                        parts.clear()
+            if parts:
+                yield "".join(parts)
+        yield '], "acks": ' + acks_json + ', "sha256": ' + json.dumps(sha) + "}"
+    finally:
+        if fh is not None:
+            fh.close()
+
+
+def alerts_export():
+    acks = acks_get()
+    acks_json = json.dumps(acks, sort_keys=True)
+    fh, dev, ino, file_size, mtime_ns = _open_alerts_snapshot()
+    try:
+        cache_key = (ALERTS_JSONL, dev, ino, file_size, mtime_ns, acks_json)
+        sha, end_offset = _compute_alerts_export_hash(fh, file_size, cache_key, acks_json)
+        alerts = []
+        if fh is not None and end_offset > 0:
+            fh.seek(0)
+            for batch, _pos in _iter_alert_batches_bounded(fh, end_offset):
+                alerts.extend(batch)
+        return {"alerts": alerts, "acks": acks, "sha256": sha}
+    finally:
+        if fh is not None:
+            fh.close()
 
 def field_prov():
     d = _GNSS_TAILER.sync(
@@ -5207,7 +5336,15 @@ def get_s2_snapshot():
     finally:
         flight["event"].set()
 
-def iter_csv_export(table, batch_size=None, node_id=None):
+def _format_csv_rows(rows):
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\r\n")
+    for row in rows:
+        writer.writerow(["" if x is None else x for x in row])
+    return buf.getvalue()
+
+
+def iter_csv_export(table, batch_size=None, node_id=None, raise_on_error=False):
     limit = max(1, int(EXPORT_BATCH_ROWS if batch_size is None else batch_size))
     try:
         with contextlib.closing(s2_db()) as c:
@@ -5219,16 +5356,18 @@ def iter_csv_export(table, batch_size=None, node_id=None):
             else:
                 cur = c.execute("select * from %s" % table)
             cols = [d[0] for d in cur.description]
-            yield ",".join(cols)
-            while True:
+            first_batch = cur.fetchmany(limit)
+            yield _format_csv_rows([cols])
+            if first_batch:
+                yield _format_csv_rows(first_batch)
+            while first_batch:
                 batch = cur.fetchmany(limit)
                 if not batch:
                     break
-                yield "".join(
-                    "\n" + ",".join(str(x).replace(",", ";") for x in r)
-                    for r in batch
-                )
+                yield _format_csv_rows(batch)
     except Exception as e:
+        if raise_on_error:
+            raise
         yield "# export unavailable: %s" % e
 
 
@@ -5236,7 +5375,7 @@ def csv_export(table, node_id=None):
     return "".join(iter_csv_export(table, node_id=node_id))
 
 
-def iter_geojson_export(batch_size=None, node_id=None):
+def iter_geojson_export(batch_size=None, node_id=None, raise_on_error=False):
     limit = max(1, int(EXPORT_BATCH_ROWS if batch_size is None else batch_size))
     try:
         with contextlib.closing(s2_db()) as c:
@@ -5298,6 +5437,8 @@ def iter_geojson_export(batch_size=None, node_id=None):
                     yield "".join(parts)
             yield '], "meta": {"note": "coordinates only from live GNSS fixes; empty until fix feed exists"}}'
     except Exception as e:
+        if raise_on_error:
+            raise
         yield json.dumps({"type": "FeatureCollection", "features": [], "meta": {"err": str(e)}})
 
 
@@ -7066,9 +7207,34 @@ class H(BaseHTTPRequestHandler):
             self._send(304, b"", "application/json", extra_headers=hdrs)
             return
         self._send(200, payload_bytes, "application/json", extra_headers=hdrs)
+    @staticmethod
+    def _supports_http11(req_ver):
+        if not isinstance(req_ver, str) or not req_ver.startswith("HTTP/"):
+            return True
+        try:
+            major, minor = req_ver[5:].split(".", 1)
+            return (int(major), int(minor)) >= (1, 1)
+        except Exception:
+            return False
+
+    @staticmethod
+    def _safe_attachment_header(filename):
+        safe = re.sub(r'["\\\r\n/]+', "_", str(filename)).strip()
+        if not safe:
+            safe = "download"
+        return f'attachment; filename="{safe}"'
+
     def _send_stream(self, code, chunks, ctype="application/octet-stream", extra_headers=None):
         self.close_connection = True
-        self.send_response(code)
+        has_cl = bool(extra_headers) and any(k.lower() == "content-length" for k in extra_headers)
+        use_chunked = (not has_cl) and self._supports_http11(getattr(self, "request_version", "HTTP/1.1"))
+        orig_proto = getattr(self, "protocol_version", "HTTP/1.0")
+        try:
+            if use_chunked:
+                self.protocol_version = "HTTP/1.1"
+            self.send_response(code)
+        finally:
+            self.protocol_version = orig_proto
         self.send_header("Content-Type", ctype)
         has_cc = bool(extra_headers) and any(k.lower() == "cache-control" for k in extra_headers)
         if not has_cc:
@@ -7076,73 +7242,193 @@ class H(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "SAMEORIGIN")
         self.send_header("Connection", "close")
+        if use_chunked:
+            self.send_header("Transfer-Encoding", "chunked")
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)
         self.end_headers()
+        disconnected = False
+        completed = False
         try:
             for chunk in chunks:
                 if not chunk:
                     continue
                 data = chunk.encode("utf-8") if isinstance(chunk, str) else chunk
+                if not data:
+                    continue
                 try:
-                    self.wfile.write(data)
-                except (BrokenPipeError, ConnectionResetError):
+                    if use_chunked:
+                        self.wfile.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
+                    else:
+                        self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+                    disconnected = True
                     break
+            else:
+                completed = True
+            if use_chunked and completed and not disconnected:
+                try:
+                    self.wfile.write(b"0\r\n\r\n")
+                except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+                    pass
         finally:
             close_fn = getattr(chunks, "close", None)
             if callable(close_fn):
                 close_fn()
+
     def _send_json_error(self, code, message, key="error"):
         self._send(code, json.dumps({key: message}))
-    def _send_file_range(self, fp):
+
+    def _send_file_range(
+        self,
+        fp,
+        root_dir=None,
+        content_type=None,
+        attachment_name=None,
+        cache_control="public, max-age=86400",
+        not_found_body=b"not found",
+        not_found_ctype="text/plain",
+    ):
         import mimetypes
-        if not os.path.isfile(fp):
-            self._send(404, b'not found', 'text/plain'); return
-        st = os.stat(fp)
-        sz = st.st_size
-        ext = os.path.splitext(fp)[1].lower()
-        ctype = {'.mp4':'video/mp4','.webm':'video/webm','.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.json':'application/json'}.get(ext) or mimetypes.guess_type(fp)[0] or 'application/octet-stream'
-        etag = f'"{st.st_mtime_ns:x}-{sz:x}"'
-        rng = self.headers.get('Range')
-        if not rng and self.headers.get('If-None-Match') == etag:
-            self.send_response(304)
-            self.send_header('ETag', etag)
-            self.send_header('Cache-Control', 'public, max-age=86400')
-            self.send_header('X-Content-Type-Options', 'nosniff')
-            self.end_headers()
-            return
-        start, end = 0, sz - 1
-        status = 200
-        if rng and rng.startswith('bytes='):
+        open_path = fp
+        if root_dir is not None:
+            if not root_dir or not os.path.isdir(root_dir):
+                self._send(404, not_found_body, not_found_ctype)
+                return
+            base_real = os.path.realpath(root_dir)
             try:
-                spec = rng.split('=', 1)[1].split(',')[0].strip()
-                a, b = spec.split('-', 1)
-                if a: start = int(a)
-                if b: end = int(b)
-                if start < 0: start = 0
-                if end >= sz: end = sz - 1
-                if start <= end:
-                    status = 206
-            except Exception:
-                start, end, status = 0, sz - 1, 200
-        length = max(0, end - start + 1)
-        self.send_response(status)
-        self.send_header('Content-Type', ctype)
-        self.send_header('X-Content-Type-Options', 'nosniff')
-        self.send_header('ETag', etag)
-        self.send_header('Accept-Ranges', 'bytes')
-        self.send_header('Cache-Control', 'public, max-age=86400')
-        if status == 206:
-            self.send_header('Content-Range', f'bytes {start}-{end}/{sz}')
-        self.send_header('Content-Length', str(length))
-        self.end_headers()
-        with open(fp, 'rb') as f:
+                rel = os.path.relpath(os.path.abspath(fp), os.path.abspath(root_dir))
+            except ValueError:
+                self._send(404, not_found_body, not_found_ctype)
+                return
+            if rel in ("", ".") or rel == ".." or rel.startswith(".." + os.sep) or os.path.isabs(rel):
+                self._send(404, not_found_body, not_found_ctype)
+                return
+            cur = base_real
+            for part in rel.split(os.sep):
+                if part in ("", "."):
+                    continue
+                if part == "..":
+                    self._send(404, not_found_body, not_found_ctype)
+                    return
+                cur = os.path.join(cur, part)
+                if os.path.islink(cur):
+                    self._send(404, not_found_body, not_found_ctype)
+                    return
+            cand_real = os.path.realpath(cur)
+            try:
+                if os.path.commonpath([base_real, cand_real]) != base_real:
+                    self._send(404, not_found_body, not_found_ctype)
+                    return
+            except ValueError:
+                self._send(404, not_found_body, not_found_ctype)
+                return
+            open_path = cand_real
+        elif os.path.islink(open_path):
+            self._send(404, not_found_body, not_found_ctype)
+            return
+
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(open_path, flags)
+        except OSError:
+            self._send(404, not_found_body, not_found_ctype)
+            return
+        try:
+            f = os.fdopen(fd, "rb")
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            self._send(404, not_found_body, not_found_ctype)
+            return
+
+        with f:
+            try:
+                st = os.fstat(f.fileno())
+            except OSError:
+                self._send(404, not_found_body, not_found_ctype)
+                return
+            if not stat.S_ISREG(st.st_mode):
+                self._send(404, not_found_body, not_found_ctype)
+                return
+            sz = st.st_size
+            ext = os.path.splitext(open_path)[1].lower()
+            ctype = content_type or {
+                '.mp4': 'video/mp4',
+                '.webm': 'video/webm',
+                '.png': 'image/png',
+                '.jpg': 'image/jpeg',
+                '.jpeg': 'image/jpeg',
+                '.webp': 'image/webp',
+                '.json': 'application/json',
+            }.get(ext) or mimetypes.guess_type(open_path)[0] or 'application/octet-stream'
+            etag = f'"{st.st_mtime_ns:x}-{sz:x}"'
+            rng = self.headers.get('Range')
+            if not rng and self.headers.get('If-None-Match') == etag:
+                self.send_response(304)
+                self.send_header('ETag', etag)
+                self.send_header('Cache-Control', cache_control)
+                self.send_header('X-Content-Type-Options', 'nosniff')
+                self.end_headers()
+                return
+            start, end = 0, sz - 1
+            status = 200
+            if rng and rng.startswith('bytes='):
+                try:
+                    spec = rng.split('=', 1)[1].split(',')[0].strip()
+                    a, b = spec.split('-', 1)
+                    a, b = a.strip(), b.strip()
+                    if a == "" and b != "":
+                        suffix = int(b)
+                        if suffix <= 0 or sz == 0:
+                            self.send_response(416)
+                            self.send_header('Content-Range', f'bytes */{sz}')
+                            self.send_header('Content-Length', '0')
+                            self.send_header('X-Content-Type-Options', 'nosniff')
+                            self.end_headers()
+                            return
+                        start = max(0, sz - suffix)
+                        end = sz - 1
+                        status = 206
+                    elif a != "":
+                        start = int(a)
+                        end = int(b) if b != "" else sz - 1
+                        if start < 0:
+                            start = 0
+                        if sz == 0 or start >= sz or start > end:
+                            self.send_response(416)
+                            self.send_header('Content-Range', f'bytes */{sz}')
+                            self.send_header('Content-Length', '0')
+                            self.send_header('X-Content-Type-Options', 'nosniff')
+                            self.end_headers()
+                            return
+                        if end >= sz:
+                            end = sz - 1
+                        status = 206
+                except Exception:
+                    start, end, status = 0, sz - 1, 200
+            length = max(0, end - start + 1)
+            self.send_response(status)
+            self.send_header('Content-Type', ctype)
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.send_header('ETag', etag)
+            self.send_header('Accept-Ranges', 'bytes')
+            self.send_header('Cache-Control', cache_control)
+            if attachment_name:
+                self.send_header('Content-Disposition', self._safe_attachment_header(attachment_name))
+            if status == 206:
+                self.send_header('Content-Range', f'bytes {start}-{end}/{sz}')
+            self.send_header('Content-Length', str(length))
+            self.end_headers()
             f.seek(start)
             rem = length
             while rem > 0:
                 chunk = f.read(min(65536, rem))
-                if not chunk: break
+                if not chunk:
+                    break
                 try:
                     self.wfile.write(chunk)
                 except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
@@ -7402,7 +7688,8 @@ class H(BaseHTTPRequestHandler):
             self._send(200, json.dumps({'version': v}))
         elif path_only.startswith('/assets/'):
             name = os.path.basename(path_only)
-            self._send_file_range(os.path.join(DECK_DIR, 'assets', name))
+            assets_root = os.path.join(DECK_DIR, 'assets')
+            self._send_file_range(os.path.join(assets_root, name), root_dir=assets_root)
         elif path_only == '/api/operator/list':
             self._send(200, json.dumps(self._op_list()))
         elif path_only == "/map":
@@ -7471,7 +7758,7 @@ class H(BaseHTTPRequestHandler):
         elif path_only == "/api/vault":
             self._send(200, json.dumps(vault()))
         elif path_only == "/api/alerts_export":
-            self._send(200, json.dumps(alerts_export()))
+            self._send_stream(200, iter_alerts_export(), "application/json")
         elif path_only == "/api/actlog":
             self._send(200, json.dumps(actlog_recent()))
         elif path_only == "/api/field_prov":
@@ -7481,15 +7768,29 @@ class H(BaseHTTPRequestHandler):
                 LOGGER.exception("API error on %s", path_only)
                 self._send_json_error(500, "internal server error")
         elif path_only.startswith("/ring/"):
-            name = os.path.basename(path_only)
-            if name.startswith("usb__"):
-                fp = os.path.join(USB_RING, name[5:])
-            else:
-                fp = os.path.join(RING_DIR, name)
-            try:
-                self._send(200, open(fp, "rb").read(), "application/octet-stream")
-            except Exception:
+            raw_name = path_only[len("/ring/"):]
+            if not _is_valid_vault_name(raw_name):
                 self._send(404, b"{}")
+                return
+            if raw_name.startswith("usb__"):
+                target_name = raw_name[5:]
+                if not _is_valid_vault_name(target_name):
+                    self._send(404, b"{}")
+                    return
+                root_dir = USB_RING
+                fp = os.path.join(USB_RING, target_name)
+            else:
+                root_dir = RING_DIR
+                fp = os.path.join(RING_DIR, raw_name)
+            self._send_file_range(
+                fp,
+                root_dir=root_dir,
+                content_type="application/octet-stream",
+                attachment_name=raw_name,
+                cache_control="no-store",
+                not_found_body=b"{}",
+                not_found_ctype="application/json",
+            )
         elif path_only.startswith("/api/export/"):
             node_id, ok_nid = _parse_node_id_query(self.path)
             if not ok_nid:
@@ -7497,11 +7798,46 @@ class H(BaseHTTPRequestHandler):
                 return
             kind = path_only.split("/")[-1]
             if kind == "geojson":
-                self._send_stream(200, iter_geojson_export(node_id=node_id), "application/geo+json")
+                gen = iter_geojson_export(node_id=node_id, raise_on_error=True)
+                ctype = "application/geo+json"
+                filename = "gnss.geojson"
             elif kind in ("wifi", "cells", "events", "gnss"):
-                self._send_stream(200, iter_csv_export(kind, node_id=node_id), "text/csv")
+                gen = iter_csv_export(kind, node_id=node_id, raise_on_error=True)
+                ctype = "text/csv"
+                filename = f"{kind}.csv"
             else:
                 self._send(404, b"{}")
+                return
+            try:
+                first_chunk = next(gen)
+            except StopIteration:
+                gen.close()
+                first_chunk = ""
+            except (sqlite3.Error, OSError) as exc:
+                gen.close()
+                LOGGER.warning("Export DB unavailable on %s: %s", path_only, exc)
+                self._send_json_error(503, "export unavailable")
+                return
+            except Exception:
+                gen.close()
+                LOGGER.exception("Export startup error on %s", path_only)
+                self._send_json_error(500, "internal server error")
+                return
+
+            def _primed_stream(head, tail):
+                try:
+                    if head:
+                        yield head
+                    yield from tail
+                finally:
+                    tail.close()
+
+            self._send_stream(
+                200,
+                _primed_stream(first_chunk, gen),
+                ctype,
+                extra_headers={"Content-Disposition": self._safe_attachment_header(filename)},
+            )
         elif path_only.startswith("/fonts/"):
             name = os.path.basename(path_only)
             try:
@@ -7565,20 +7901,24 @@ class H(BaseHTTPRequestHandler):
                 LOGGER.exception("API error on %s", path_only)
                 self._send_json_error(500, "internal server error")
         elif path_only.startswith("/api/exportfile"):
-            try:
-                q = parse_qs(urlparse(self.path).query)
-                d = q.get("dir", [""])[0]
-                t = q.get("table", [""])[0]
-                okd = d and all(c.isalnum() or c in "_-" for c in d)
-                okt = t and all(c.isalnum() or c in "_-" for c in t)
-                if not (okd and okt):
-                    self._send(404, b"")
-                    return
-                fp = os.path.join(EXPORT_DIR, d, "%s.csv" % t)
-                with open(fp, "rb") as fh:
-                    self._send(200, fh.read(), "text/csv; charset=utf-8")
-            except Exception:
+            q = parse_qs(urlparse(self.path).query)
+            d = q.get("dir", [""])[0]
+            t = q.get("table", [""])[0]
+            okd = d and all(c.isalnum() or c in "_-" for c in d)
+            okt = t and all(c.isalnum() or c in "_-" for c in t)
+            if not (okd and okt):
                 self._send(404, b"")
+                return
+            fp = os.path.join(EXPORT_DIR, d, "%s.csv" % t)
+            self._send_file_range(
+                fp,
+                root_dir=EXPORT_DIR,
+                content_type="text/csv; charset=utf-8",
+                attachment_name=f"{d}_{t}.csv",
+                cache_control="no-store",
+                not_found_body=b"",
+                not_found_ctype="text/plain",
+            )
         elif path_only.startswith("/api/contact"):
             try:
                 self.contact_api()

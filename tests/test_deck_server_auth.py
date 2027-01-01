@@ -1681,6 +1681,66 @@ class TestDeckServerAuth(unittest.TestCase):
                 status, _, _ = self._request(method, path, body=payload, headers=headers)
                 self.assertEqual(status, 401, f"expected 401 for shared fleet token on {method} {path}")
 
+    def test_ring_and_exportfile_range_symlink_rejection_and_zero_resource_warnings(self):
+        orig_ring_dir = deck_server.RING_DIR
+        orig_export_dir = deck_server.EXPORT_DIR
+        ring_dir = os.path.join(self.tmpdir, "ring_sec")
+        export_dir = os.path.join(self.tmpdir, "export_sec")
+        bundle_dir = os.path.join(export_dir, "20261221_120000")
+        os.makedirs(ring_dir, exist_ok=True)
+        os.makedirs(bundle_dir, exist_ok=True)
+
+        ring_bytes = b"PCAP-PAYLOAD-" * 64
+        with open(os.path.join(ring_dir, "sample.pcap"), "wb") as fh:
+            fh.write(ring_bytes)
+        csv_bytes = b"bssid,ssid\r\naa:bb:cc:dd:ee:ff,ghost\r\n"
+        with open(os.path.join(bundle_dir, "wifi.csv"), "wb") as fh:
+            fh.write(csv_bytes)
+
+        secret_file = os.path.join(self.tmpdir, "outside_secret.txt")
+        with open(secret_file, "wb") as fh:
+            fh.write(b"SECRET")
+        os.symlink(secret_file, os.path.join(ring_dir, "link.pcap"))
+        os.symlink(secret_file, os.path.join(bundle_dir, "link.csv"))
+
+        deck_server.RING_DIR = ring_dir
+        deck_server.EXPORT_DIR = export_dir
+        try:
+            import warnings
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", ResourceWarning)
+                auth_hdrs = {"Authorization": f"Bearer {self.token}"}
+
+                code, body, hdrs = self._request("GET", "/ring/sample.pcap", headers={**auth_hdrs, "Range": "bytes=0-15"})
+                self.assertEqual(code, 206)
+                self.assertEqual(body, ring_bytes[:16])
+                hdrs_l = {k.lower(): v for k, v in hdrs.items()}
+                self.assertEqual(hdrs_l.get("cache-control"), "no-store")
+                self.assertIn("attachment", hdrs_l.get("content-disposition", ""))
+
+                code, body, hdrs = self._request(
+                    "GET",
+                    "/api/exportfile?dir=20261221_120000&table=wifi",
+                    headers={**auth_hdrs, "Range": "bytes=0-9"},
+                )
+                self.assertEqual(code, 206)
+                self.assertEqual(body, csv_bytes[:10])
+                hdrs_l = {k.lower(): v for k, v in hdrs.items()}
+                self.assertEqual(hdrs_l.get("cache-control"), "no-store")
+                self.assertIn("attachment", hdrs_l.get("content-disposition", ""))
+
+                code, _, _ = self._request("GET", "/ring/link.pcap", headers=auth_hdrs)
+                self.assertEqual(code, 404)
+
+                code, _, _ = self._request("GET", "/api/exportfile?dir=20261221_120000&table=link", headers=auth_hdrs)
+                self.assertEqual(code, 404)
+
+                res_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
+                self.assertEqual(res_warnings, [], f"Unexpected ResourceWarnings: {res_warnings}")
+        finally:
+            deck_server.RING_DIR = orig_ring_dir
+            deck_server.EXPORT_DIR = orig_export_dir
+
 
 if __name__ == "__main__":
     unittest.main()

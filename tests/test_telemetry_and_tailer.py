@@ -1535,6 +1535,79 @@ class TestTelemetryAndTailer(unittest.TestCase):
             self.assertEqual(failed["ips"], [])
             self.assertEqual(failed["wifi"], {})
 
+    def test_alerts_state_constant_memory_and_streaming_export_large_and_concurrent(self):
+        # Write 5,000 alert records to ALERTS_JSONL
+        with open(self.alerts_path, "w", encoding="utf-8") as f:
+            for i in range(5000):
+                f.write(json.dumps({"ts": 1700000000.0 + i, "id": f"a{i}", "detail": f"alert-{i}"}) + "\n")
+        with open(self.acks_path, "w", encoding="utf-8") as f:
+            json.dump({"a0": "ACK", "a4999": "ACK"}, f)
+
+        self.assertEqual(deck_server.alerts_count(), 5000)
+        # _ALERTS_STATE must not retain an in-memory alerts list
+        self.assertNotIn("alerts", deck_server._ALERTS_STATE)
+        self.assertEqual(deck_server._ALERTS_STATE["line_count"], 5000)
+
+        # HTTP /api/alerts_export streams with HTTP/1.1 Transfer-Encoding: chunked and verified sha256
+        orig_tok = deck_server.AUTH_TOKEN
+        tok = "alerts-stream-test-token-0123456789"
+        deck_server.AUTH_TOKEN = tok
+        httpd = deck_server.ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/alerts_export",
+                headers={"Authorization": f"Bearer {tok}"},
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.headers.get("Content-Type"), "application/json")
+                self.assertEqual(resp.headers.get("Transfer-Encoding"), "chunked")
+                payload = json.loads(resp.read().decode("utf-8"))
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            deck_server.AUTH_TOKEN = orig_tok
+
+        self.assertEqual(len(payload["alerts"]), 5000)
+        self.assertEqual(payload["alerts"][0]["id"], "a0")
+        self.assertEqual(payload["alerts"][-1]["id"], "a4999")
+        self.assertEqual(payload["acks"], {"a0": "ACK", "a4999": "ACK"})
+        expected_sha = hashlib.sha256(
+            json.dumps({"alerts": payload["alerts"], "acks": payload["acks"]}, sort_keys=True).encode()
+        ).hexdigest()
+        self.assertEqual(payload["sha256"], expected_sha)
+
+        # Concurrent append + atomic file rotation between Pass 1 (hash) and Pass 2 (stream body)
+        # must remain self-consistent (sha256 matches exact streamed records).
+        gen = deck_server.iter_alerts_export(batch_records=10)
+        chunks = [next(gen)]  # Pass 1 has completed and opened the snapshot fd
+        # Concurrently append to the open file AND atomically rotate ALERTS_JSONL to a brand new file
+        with open(self.alerts_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": 1700999999.0, "id": "concurrent_append"}) + "\n")
+        rotated_tmp = self.alerts_path + ".rotated"
+        with open(rotated_tmp, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": 1701000000.0, "id": "rotated_only"}) + "\n")
+        os.replace(rotated_tmp, self.alerts_path)
+
+        chunks.extend(gen)
+        streamed = json.loads("".join(chunks))
+        self.assertEqual(len(streamed["alerts"]), 5000)
+        streamed_sha = hashlib.sha256(
+            json.dumps({"alerts": streamed["alerts"], "acks": streamed["acks"]}, sort_keys=True).encode()
+        ).hexdigest()
+        self.assertEqual(streamed["sha256"], streamed_sha)
+
+        # Subsequent call sees the new rotated file cleanly
+        after_rot = json.loads("".join(deck_server.iter_alerts_export()))
+        self.assertEqual([a["id"] for a in after_rot["alerts"]], ["rotated_only"])
+        after_sha = hashlib.sha256(
+            json.dumps({"alerts": after_rot["alerts"], "acks": after_rot["acks"]}, sort_keys=True).encode()
+        ).hexdigest()
+        self.assertEqual(after_rot["sha256"], after_sha)
+
 
 if __name__ == "__main__":
     unittest.main()
