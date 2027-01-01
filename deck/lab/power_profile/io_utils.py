@@ -113,13 +113,51 @@ def append_jsonl(
     )
 
 
-def safe_read_text(path: str) -> Optional[str]:
-    """Read a sysfs or procfs file safely, returning None on any OSError."""
+DEFAULT_MAX_READ_BYTES = 65536
+
+
+def _read_fd_capped(fd: int, max_bytes: int) -> str:
+    """Read at most ``max_bytes`` bytes from an open file descriptor and decode UTF-8."""
+    chunks = []
+    remaining = max(0, int(max_bytes))
+    while remaining > 0:
+        chunk = os.read(fd, min(remaining, 8192))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks).decode("utf-8", errors="replace").strip()
+
+
+def safe_read_text(
+    path: str,
+    *,
+    max_bytes: int = DEFAULT_MAX_READ_BYTES,
+) -> Optional[str]:
+    """Read a regular sysfs or procfs file safely without blocking, returning None on error.
+
+    Follows symlinks (e.g. ``/proc/mounts -> self/mounts``) while opening with
+    ``O_NONBLOCK``, verifying ``stat.S_ISREG`` on the opened descriptor, and
+    capping the read size to ``max_bytes``.
+    """
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    fd: Optional[int] = None
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as handle:
-            return handle.read().strip()
+        fd = os.open(path, flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        return _read_fd_capped(fd, max_bytes)
     except OSError:
         return None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def safe_write_text(path: str, value: str) -> Tuple[bool, Optional[str]]:
@@ -242,10 +280,13 @@ def inspect_sysfs_node(
     read_value: bool = True,
     access_fn: Callable[[str, int], bool] = os.access,
     sysfs_available: bool = True,
+    max_bytes: int = DEFAULT_MAX_READ_BYTES,
 ) -> Dict[str, Any]:
     """Read-only inspection of a single sysfs node's existence, mode bits, and write eligibility.
 
-    Never writes to the filesystem.
+    Never writes to the filesystem. Rejects leaf symlinks and non-regular files
+    while preserving parent directory symlink traversal (e.g. ``/sys/class/*``
+    and ``cpu0/cpufreq``).
     """
     if not sysfs_available:
         return {
@@ -264,7 +305,7 @@ def inspect_sysfs_node(
         }
 
     try:
-        st = os.stat(path)
+        st = os.lstat(path)
     except OSError as exc:
         if exc.errno == errno.ENOENT:
             return {
@@ -297,23 +338,80 @@ def inspect_sysfs_node(
         }
 
     mode_bits = stat.S_IMODE(st.st_mode)
+    if stat.S_ISLNK(st.st_mode):
+        return {
+            "path": path,
+            "exists": True,
+            "mode_octal": f"0o{mode_bits:03o}",
+            "owner_uid": st.st_uid,
+            "owner_gid": st.st_gid,
+            "readable": False,
+            "writable": False,
+            "has_write_mode_bit": False,
+            "write_eligible": False,
+            "value": None,
+            "verification_status": VERIFY_UNVERIFIED,
+            "error": f"OSError: Refusing to inspect symlink: {path}",
+        }
+    if not stat.S_ISREG(st.st_mode):
+        return {
+            "path": path,
+            "exists": True,
+            "mode_octal": f"0o{mode_bits:03o}",
+            "owner_uid": st.st_uid,
+            "owner_gid": st.st_gid,
+            "readable": False,
+            "writable": False,
+            "has_write_mode_bit": False,
+            "write_eligible": False,
+            "value": None,
+            "verification_status": VERIFY_UNVERIFIED,
+            "error": f"OSError: Refusing to inspect non-regular file: {path}",
+        }
+
     has_write_bit = bool(mode_bits & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
     readable = bool(access_fn(path, os.R_OK))
     writable = bool(access_fn(path, os.W_OK))
     # Require both mode write bit and os.access(W_OK) so root checks don't
     # misclassify 0444 read-only sysfs nodes as writable.
     write_eligible = has_write_bit and writable
+    verification_status = VERIFY_WRITABLE if write_eligible else VERIFY_READONLY
 
     value: Optional[str] = None
     read_error: Optional[str] = None
     if read_value and readable:
+        flags = os.O_RDONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        if hasattr(os, "O_NONBLOCK"):
+            flags |= os.O_NONBLOCK
+        fd: Optional[int] = None
         try:
-            with open(path, "r", encoding="utf-8", errors="replace") as handle:
-                value = handle.read().strip()
+            fd = os.open(path, flags)
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                readable = False
+                writable = False
+                has_write_bit = False
+                write_eligible = False
+                verification_status = VERIFY_UNVERIFIED
+                read_error = f"OSError: Refusing to inspect non-regular file: {path}"
+            else:
+                value = _read_fd_capped(fd, max_bytes)
         except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                readable = False
+                writable = False
+                has_write_bit = False
+                write_eligible = False
+                verification_status = VERIFY_UNVERIFIED
             read_error = f"{type(exc).__name__}: {exc}"
-
-    verification_status = VERIFY_WRITABLE if write_eligible else VERIFY_READONLY
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
     return {
         "path": path,
