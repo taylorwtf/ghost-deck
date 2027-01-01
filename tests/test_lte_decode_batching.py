@@ -886,7 +886,9 @@ sys.exit(lte_decode._exit_code_for_result(lte_decode.decode_once()))
 
         stdout_buf = io.StringIO()
         stderr_buf = io.StringIO()
-        with mock.patch.object(lte_decode, "ensure_pycrate", return_value=True), \
+        with tempfile.TemporaryDirectory() as td, \
+             mock.patch.object(lte_decode, "LOCK", os.path.join(td, "lte_decode.lock")), \
+             mock.patch.object(lte_decode, "ensure_pycrate", return_value=True), \
              mock.patch.object(lte_decode, "decode_once", side_effect=fake_decode_once), \
              mock.patch.object(lte_decode.time, "sleep", side_effect=fake_sleep), \
              redirect_stdout(stdout_buf), \

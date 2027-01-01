@@ -11,6 +11,7 @@ BOOT_HEALTH_EXPECTED_UID="${BOOT_HEALTH_EXPECTED_UID:-0}"
 STAGE2_LOG_MAX_BYTES="${STAGE2_LOG_MAX_BYTES:-1048576}"
 STAGE2_LOG_MAX_BACKUPS="${STAGE2_LOG_MAX_BACKUPS:-3}"
 CH="${CH:-/data/local/linux}"
+STAGE2_READY_FILE="${STAGE2_READY_FILE:-$CH/root/deck/run/stage2.ready}"
 DECK_LOG_DIR="${DECK_LOG_DIR:-$CH/root/deck/logs}"
 HOST_DECK_LOG="${HOST_DECK_LOG:-$DECK_LOG_DIR/deck.log}"
 STAGE2_DECK_LOG="${STAGE2_DECK_LOG:-$HOST_DECK_LOG}"
@@ -1065,6 +1066,95 @@ _s2_provision_usb_pull_token() {
   return 0
 }
 
+_s2_write_handoff_marker() {
+  _s2r_file="${1:-${STAGE2_READY_FILE:-$CH/root/deck/run/stage2.ready}}"
+  _s2r_usb_ok="${2:-0}"
+  _s2r_uid="${3:-${BOOT_HEALTH_EXPECTED_UID:-0}}"
+  TRUST_ERR=""
+
+  if [ -z "$_s2r_file" ]; then
+    TRUST_ERR="empty stage2 ready marker path"
+    return 1
+  fi
+  if [ -L "$_s2r_file" ]; then
+    TRUST_ERR="stage2 ready marker $_s2r_file is a symlink"
+    return 1
+  fi
+
+  _s2r_dir=$(dirname "$_s2r_file")
+  if [ -L "$_s2r_dir" ]; then
+    TRUST_ERR="stage2 ready dir $_s2r_dir is a symlink"
+    return 1
+  fi
+  if [ ! -e "$_s2r_dir" ]; then
+    _s2r_parent=$(dirname "$_s2r_dir")
+    if ! _s2_verify_trusted_dir "$_s2r_parent" "$_s2r_uid"; then
+      TRUST_ERR="stage2 ready dir parent $TRUST_ERR"
+      return 1
+    fi
+    (
+      umask 077
+      mkdir -p "$_s2r_dir" && chmod 700 "$_s2r_dir"
+    ) 2>/dev/null || true
+    if [ "$(id -u 2>/dev/null || echo 1)" = "0" ] && [ -d "$_s2r_dir" ] && [ ! -L "$_s2r_dir" ]; then
+      chown 0:0 "$_s2r_dir" 2>/dev/null || true
+    fi
+  fi
+
+  if ! _s2_verify_trusted_dir "$_s2r_dir" "$_s2r_uid"; then
+    return 1
+  fi
+
+  _s2r_tmp="${_s2r_file}.tmp.$$"
+  if [ -L "$_s2r_tmp" ] || [ -e "$_s2r_tmp" ]; then
+    TRUST_ERR="stage2 ready temp $_s2r_tmp already exists"
+    return 1
+  fi
+
+  _s2r_boot_id=$(_rotate_boot_id 2>/dev/null) || _s2r_boot_id=""
+  _s2r_ts=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo "1970-01-01T00:00:00Z")
+
+  if ! (
+    umask 077
+    printf 'ready=1\nboot_id=%s\nhq_ftm_evicted=1\nusb_pull_auth_ok=%s\nupdated_utc=%s\n' \
+      "$_s2r_boot_id" "$_s2r_usb_ok" "$_s2r_ts" > "$_s2r_tmp"
+  ) 2>/dev/null; then
+    rm -f "$_s2r_tmp" 2>/dev/null || true
+    TRUST_ERR="failed to write stage2 ready temp $_s2r_tmp"
+    return 1
+  fi
+
+  chmod 600 "$_s2r_tmp" 2>/dev/null || {
+    rm -f "$_s2r_tmp" 2>/dev/null || true
+    TRUST_ERR="failed to chmod 0600 on $_s2r_tmp"
+    return 1
+  }
+  if [ "$(id -u 2>/dev/null || echo 1)" = "0" ]; then
+    chown 0:0 "$_s2r_tmp" 2>/dev/null || true
+  fi
+
+  if [ -L "$_s2r_file" ]; then
+    rm -f "$_s2r_tmp" 2>/dev/null || true
+    TRUST_ERR="stage2 ready marker $_s2r_file became a symlink"
+    return 1
+  fi
+  if [ -e "$_s2r_file" ] && [ ! -f "$_s2r_file" ]; then
+    rm -f "$_s2r_tmp" 2>/dev/null || true
+    TRUST_ERR="stage2 ready marker $_s2r_file is not a regular file"
+    return 1
+  fi
+
+  if ! mv -f "$_s2r_tmp" "$_s2r_file" 2>/dev/null; then
+    rm -f "$_s2r_tmp" 2>/dev/null || true
+    TRUST_ERR="failed to install stage2 ready marker $_s2r_file"
+    return 1
+  fi
+
+  sync 2>/dev/null || true
+  TRUST_ERR=""
+  return 0
+}
+
 _s2_launch_py() {
   _lp_name="$1"
   _lp_rel="$2"
@@ -1331,27 +1421,8 @@ stage2_main() {
   _s2_refused_count=0
   _s2_refused_targets=""
 
-  pkill -f hq_ftm 2>/dev/null
-  if ! pgrep -f lte_watch.py >/dev/null; then
-    if ! _s2_launch_py "lte_watch" "/root/deck/lte/lte_watch.py" 1; then
-      _s2_refused_count=$((_s2_refused_count + 1))
-      _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}lte_watch"
-    fi
-  else
-    stage2_log "lte_watch already up"
-  fi
-  if ! pgrep -f rf_collector >/dev/null; then
-    if ! _s2_launch_py "rf_collector" "/root/deck/rf_collector.py" 1; then
-      _s2_refused_count=$((_s2_refused_count + 1))
-      _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}rf_collector"
-    fi
-  fi
-  if ! pgrep -f rf_watchdog >/dev/null; then
-    if ! _s2_launch_py "rf_watchdog" "/root/deck/rf_watchdog.py" 1; then
-      _s2_refused_count=$((_s2_refused_count + 1))
-      _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}rf_watchdog"
-    fi
-  fi
+  pkill -f hq_ftm 2>/dev/null || true
+
   TRUST_ERR=""
   MOUNT_ERR=""
   _s2_usb_pull_auth_ok=0
@@ -1368,20 +1439,12 @@ stage2_main() {
     _s2_log "[STAGE2] ERROR: REFUSED usb_pull: ${MOUNT_ERR:-${TRUST_ERR:-usb-pull-auth setup failed}}"
     _s2_refused_count=$((_s2_refused_count + 1))
     _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}usb_pull"
-  elif ! pgrep -f usb_pull >/dev/null; then
-    if ! _s2_launch_py "usb_pull" "/root/deck/usb_pull.py" 1; then
-      _s2_refused_count=$((_s2_refused_count + 1))
-      _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}usb_pull"
-    fi
-  fi
-  if ! pgrep -f lte_decode >/dev/null; then
-    if ! _s2_launch_py "lte_decode" "/root/deck/lte_decode.py" 1; then
-      _s2_refused_count=$((_s2_refused_count + 1))
-      _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}lte_decode"
-    fi
   fi
 
-  # deck_supervisor.py is launched and supervised solely by boot/99-deck.sh.
+  # Core Python daemons (lte_watch.py, rf_collector.py, rf_watchdog.py,
+  # usb_pull.py, lte_decode.py) and com.local.deckkiosk are owned and
+  # supervised solely by deck/deck_supervisor.py after Stage 2 handoff.
+  # deck_supervisor.py itself is launched solely by boot/99-deck.sh.
 
   if ! verify_trusted_script "$CH/root/deck/launch_keep.sh" 0; then
     _s2_log "[STAGE2] REFUSED launch_keep.sh: TRUST_ERR=${TRUST_ERR:-untrusted script}"
@@ -1402,7 +1465,15 @@ stage2_main() {
       chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin DECK_KEEP_LOG=/dev/null; exec /bin/sh /root/deck/launch_keep.sh'
     fi
   fi
-  pgrep -f com.local.deckkiosk >/dev/null 2>&1 || am start -n com.local.deckkiosk/.MainActivity
+
+  if ! _s2_write_handoff_marker "$STAGE2_READY_FILE" "$_s2_usb_pull_auth_ok" "${BOOT_HEALTH_EXPECTED_UID:-0}"; then
+    _s2_log "[STAGE2] ERROR: REFUSED stage2_ready marker ($STAGE2_READY_FILE): TRUST_ERR=${TRUST_ERR:-write failed}"
+    _s2_refused_count=$((_s2_refused_count + 1))
+    _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}stage2_ready"
+  else
+    stage2_log "stage2 handoff ready ($STAGE2_READY_FILE)"
+  fi
+
   if [ "$_s2_refused_count" -gt 0 ]; then
     _s2_write_health "stage2_daemons" "DEGRADED" "$_s2_refused_count" "REFUSED stage2 daemons: $_s2_refused_targets" || true
     stage2_log "stage2 service complete (degraded: refused=$_s2_refused_count targets=$_s2_refused_targets)"

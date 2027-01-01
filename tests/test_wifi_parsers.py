@@ -1342,10 +1342,13 @@ class TestRfCollectorMainLoopGuard(unittest.TestCase):
         self.tmpdir = tempfile.mkdtemp(prefix="rf_main_guard_test_")
         self.db_path = os.path.join(self.tmpdir, "rf.db")
         self.out_path = os.path.join(self.tmpdir, "deck_state.json")
+        self.lock_path = os.path.join(self.tmpdir, "rf_collector.lock")
         self._orig_db = rf_collector.DB
         self._orig_out = rf_collector.OUT
+        self._orig_lock = rf_collector.LOCK
         rf_collector.DB = self.db_path
         rf_collector.OUT = self.out_path
+        rf_collector.LOCK = self.lock_path
         rf_collector.HIST_T.clear()
         rf_collector.WIFISCAN_LAST.clear()
         self.db = rf_collector.db_init()
@@ -1354,6 +1357,7 @@ class TestRfCollectorMainLoopGuard(unittest.TestCase):
         self.db.close()
         rf_collector.DB = self._orig_db
         rf_collector.OUT = self._orig_out
+        rf_collector.LOCK = self._orig_lock
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_main_survives_transient_sqlite_error_rolls_back_and_sleeps(self):
@@ -1547,10 +1551,13 @@ class TestRfCollectorWpaSocketResolution(unittest.TestCase):
         self.tmpdir = tempfile.mkdtemp(prefix="rf_wpa_sock_test_")
         self.db_path = os.path.join(self.tmpdir, "rf.db")
         self.out_path = os.path.join(self.tmpdir, "deck_state.json")
+        self.lock_path = os.path.join(self.tmpdir, "rf_collector.lock")
         self._orig_db = rf_collector.DB
         self._orig_out = rf_collector.OUT
+        self._orig_lock = rf_collector.LOCK
         rf_collector.DB = self.db_path
         rf_collector.OUT = self.out_path
+        rf_collector.LOCK = self.lock_path
         rf_collector.HIST_T.clear()
         rf_collector.WIFISCAN_LAST.clear()
         self.db = rf_collector.db_init()
@@ -1567,6 +1574,7 @@ class TestRfCollectorWpaSocketResolution(unittest.TestCase):
         self.db.close()
         rf_collector.DB = self._orig_db
         rf_collector.OUT = self._orig_out
+        rf_collector.LOCK = self._orig_lock
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def _start_fake_wpa_server(self, sock_path, reply_text):

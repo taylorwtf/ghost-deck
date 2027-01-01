@@ -685,9 +685,9 @@ else
 fi
 
 S2_DECK_LOG="$S2_CH/root/deck/logs/deck.log"
-for _daemon in lte/lte_watch.py rf_collector.py rf_watchdog.py usb_pull.py lte_decode.py; do
-  assert_file_contains "stage2-service.sh redirects $_daemon to unified deck.log" "$S2_DECK_LOG" "$_daemon"
-done
+S2_READY_FILE="$S2_CH/root/deck/run/stage2.ready"
+assert_file_contains "stage2-service.sh writes stage2.ready handoff marker" "$S2_READY_FILE" "ready=1"
+assert_file_contains "stage2-service.sh logs stage2 handoff ready" "$S2_EDGE/stage2-boot.log" "stage2 handoff ready"
 
 # Run stage2-service.sh a second time to verify stage2-boot.log copy-truncate rotation on startup
 S2_LOG_INODE=$(get_inode "$S2_EDGE/stage2-boot.log")

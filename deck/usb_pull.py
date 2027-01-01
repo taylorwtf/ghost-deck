@@ -41,7 +41,7 @@ LOGGER = logging.getLogger("usb_pull")
 _DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 if _DECK_DIR not in sys.path:
     sys.path.insert(0, _DECK_DIR)
-from state_io import atomic_update_json
+from state_io import acquire_singleton_lock, atomic_update_json
 
 BASE = os.environ.get("USB_PULL_BASE", "http://127.0.0.1:8099/")
 OUT = os.environ.get("USB_PULL_OUT", "/root/deck/lte/usb_ring")
@@ -53,7 +53,7 @@ STATE_FILE = _DEFAULT_STATE
 TOKEN_FILE = os.environ.get(
     "USB_PULL_TOKEN_FILE", "/data/adb/edge-core/usb-pull-auth/usb_pull_token"
 )
-LOCK = os.environ.get("USB_PULL_LOCK_FILE", "/root/deck/usb_pull.lock")
+LOCK = os.environ.get("USB_PULL_LOCK_FILE", "/root/deck/run/usb_pull.lock")
 
 CAP = 250 * 1024 * 1024
 MAX_LISTING_BYTES = 256 * 1024
@@ -1047,27 +1047,7 @@ def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
 
 def acquire_lock(lock_path=None):
     path = LOCK if lock_path is None else lock_path
-    parent = os.path.dirname(path)
-    if parent and not os.path.isdir(parent):
-        raise OSError(errno.ENOENT, "Lockfile directory does not exist", parent)
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-        lf = os.fdopen(fd, "r+")
-    except Exception:
-        os.close(fd)
-        raise
-    try:
-        fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError as exc:
-        lf.close()
-        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
-            return None
-        raise
-    lf.seek(0)
-    lf.truncate(0)
-    lf.write(str(os.getpid()))
-    lf.flush()
-    return lf
+    return acquire_singleton_lock(path, create_dir=True)
 
 
 def main():

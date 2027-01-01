@@ -21,7 +21,7 @@ for p in (os.path.dirname(os.path.abspath(__file__)), PYLIBS_DIR):
     if p and p not in sys.path:
         sys.path.insert(0, p)
 
-from state_io import atomic_update_json, atomic_write_json
+from state_io import acquire_singleton_lock, atomic_update_json, atomic_write_json
 try:
     import trusted_io
     from rfdb_fleet import (
@@ -43,6 +43,13 @@ except ImportError:  # pragma: no cover - package import path
 
 RINGS = ["/root/deck/lte/usb_ring", "/root/deck/lte/ring"]
 RING = RINGS[-1]
+LOCK = os.environ.get("LTE_DECODE_LOCK_FILE", "/root/deck/run/lte_decode.lock")
+
+
+def acquire_lock(lock_path=None):
+    """Acquire non-blocking singleton flock for lte_decode.py."""
+    path = LOCK if lock_path is None else lock_path
+    return acquire_singleton_lock(path, create_dir=True)
 
 
 def _ring_node_id(ring):
@@ -1056,17 +1063,57 @@ def _decode_once_locked():
     }
 
 def loop():
-    print("pycrate_ready:", ensure_pycrate(), flush=True)
-    while True:
-        try:
-            decode_once()
-        except Exception as e:
-            print("loop_err", e, file=sys.stderr, flush=True)
-        time.sleep(120)
+    try:
+        lf = acquire_lock(LOCK)
+    except OSError as exc:
+        print(
+            "[lte_decode] failed to open lockfile %s: %s" % (LOCK, exc),
+            file=sys.stderr,
+            flush=True,
+        )
+        sys.exit(EXIT_ERR)
+    if lf is None:
+        print("[lte_decode] another instance holds %s — exiting" % LOCK, flush=True)
+        sys.exit(EXIT_OK)
+    try:
+        print("pycrate_ready:", ensure_pycrate(), flush=True)
+        while True:
+            try:
+                decode_once()
+            except Exception as e:
+                print("loop_err", e, file=sys.stderr, flush=True)
+            time.sleep(120)
+    finally:
+        lf.close()
 
-if __name__ == "__main__":
-    if "--once" in sys.argv:
-        ensure_pycrate()
-        sys.exit(_exit_code_for_result(decode_once()))
+
+def main(argv=None):
+    args = sys.argv[1:] if argv is None else list(argv)
+    if "--once" in args:
+        try:
+            lf = acquire_lock(LOCK)
+        except OSError as exc:
+            print(
+                "[lte_decode] failed to open lockfile %s: %s" % (LOCK, exc),
+                file=sys.stderr,
+                flush=True,
+            )
+            sys.exit(EXIT_ERR)
+        if lf is None:
+            print(
+                "[lte_decode] another instance holds %s — busy, exiting" % LOCK,
+                file=sys.stderr,
+                flush=True,
+            )
+            sys.exit(EXIT_BUSY)
+        try:
+            ensure_pycrate()
+            sys.exit(_exit_code_for_result(decode_once()))
+        finally:
+            lf.close()
     else:
         loop()
+
+
+if __name__ == "__main__":
+    main()

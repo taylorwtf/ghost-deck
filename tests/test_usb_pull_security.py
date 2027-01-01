@@ -845,7 +845,7 @@ class TestUsbPullSecurity(unittest.TestCase):
         self.assertTrue(os.path.exists(old_path))
 
     def test_acquire_lock_security_and_contention(self):
-        self.assertEqual(usb_pull.LOCK, "/root/deck/usb_pull.lock")
+        self.assertEqual(usb_pull.LOCK, "/root/deck/run/usb_pull.lock")
 
         lock_path = os.path.join(self.tmpdir, "usb_pull.lock")
         lf = usb_pull.acquire_lock(lock_path)
@@ -885,11 +885,22 @@ class TestUsbPullSecurity(unittest.TestCase):
         self.assertEqual(ctx.exception.errno, errno.ELOOP)
         self.assertFalse(os.path.exists(dangling_target))
 
-        # Missing parent directory raises ENOENT
-        missing_lock = os.path.join(self.tmpdir, "no_such_dir", "usb_pull.lock")
+        # Missing parent directory is created with mode 0700; symlink parent fails closed with ELOOP
+        run_dir = os.path.join(self.tmpdir, "new_run_dir")
+        nested_lock = os.path.join(run_dir, "usb_pull.lock")
+        nested_lf = usb_pull.acquire_lock(nested_lock)
+        self.assertIsNotNone(nested_lf)
+        try:
+            self.assertEqual(stat.S_IMODE(os.lstat(run_dir).st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(os.lstat(nested_lock).st_mode), 0o600)
+        finally:
+            nested_lf.close()
+
+        sym_parent = os.path.join(self.tmpdir, "sym_run_dir")
+        os.symlink(run_dir, sym_parent)
         with self.assertRaises(OSError) as ctx:
-            usb_pull.acquire_lock(missing_lock)
-        self.assertEqual(ctx.exception.errno, errno.ENOENT)
+            usb_pull.acquire_lock(os.path.join(sym_parent, "usb_pull.lock"))
+        self.assertEqual(ctx.exception.errno, errno.ELOOP)
 
         # main() exits non-zero on symlink lockfile and leaves canary untouched
         env = os.environ.copy()

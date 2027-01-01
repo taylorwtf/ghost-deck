@@ -13,14 +13,15 @@ try:
 except ImportError:  # pragma: no cover - package import path
     from deck.rfdb_fleet import get_local_node_id, table_has_column
 try:
-    from state_io import RotatingJsonlWriter
+    from state_io import RotatingJsonlWriter, acquire_singleton_lock, atomic_write_json
 except ImportError:  # pragma: no cover - package import path
-    from deck.state_io import RotatingJsonlWriter
+    from deck.state_io import RotatingJsonlWriter, acquire_singleton_lock, atomic_write_json
 
 DB = "/root/deck/rf.db"
 STATE = "/data/adb/edge-core/deck_state.json"
 BASE = "/root/deck/watchdog.json"
 OUT = "/data/adb/edge-core/watchdog_state.json"
+LOCK = os.environ.get("RF_WATCHDOG_LOCK_FILE", "/root/deck/run/rf_watchdog.lock")
 ALERTS_JSONL = "/data/local/alerts.jsonl"
 ALERTS_LOG_MAX_BYTES = int(os.environ.get("ALERTS_LOG_MAX_BYTES", str(5 * 1024 * 1024)))
 ALERTS_LOG_BACKUPS = int(os.environ.get("ALERTS_LOG_BACKUPS", "1"))
@@ -693,18 +694,23 @@ def run_cycle(base, alerts, dirty=False):
     if next_hb % 6 == 1:
         pending_pushes.append(("sensor.rfdeck_link", "LIVE", {"deck": "tb-x704v", "cycle": ts}))
     next_alerts = next_alerts[-200:]
-    tmp = OUT + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump({"ts": now(), "watch": "LIVE", "rules_active":
-                   ["NEW_BSSID", "EVIL_TWIN", "OPEN_CIPHER",
-                    "LTE:CELLWATCH_ACTIVE" if cells else "LTE:ARMED_NO_SIM"],
-                   "alerts": next_alerts[-50:], "baseline_bssids": len(next_base["bssids"])}, f)
-    os.replace(tmp, OUT)
+    atomic_write_json(
+        OUT,
+        {
+            "ts": now(),
+            "watch": "LIVE",
+            "rules_active": [
+                "NEW_BSSID",
+                "EVIL_TWIN",
+                "OPEN_CIPHER",
+                "LTE:CELLWATCH_ACTIVE" if cells else "LTE:ARMED_NO_SIM",
+            ],
+            "alerts": next_alerts[-50:],
+            "baseline_bssids": len(next_base["bssids"]),
+        },
+    )
     if next_dirty:
-        tmp = BASE + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(next_base, f)
-        os.replace(tmp, BASE)
+        atomic_write_json(BASE, next_base)
     if reset_stat is not None:
         try:
             cur_stat = os.stat(WD_RESET)
@@ -722,25 +728,46 @@ def run_cycle(base, alerts, dirty=False):
     return next_base, next_alerts, next_dirty
 
 
+def acquire_lock(lock_path=None):
+    """Acquire non-blocking singleton flock for rf_watchdog.py."""
+    path = LOCK if lock_path is None else lock_path
+    return acquire_singleton_lock(path, create_dir=True)
+
+
 def main():
-    base, dirty = load_base()
-    alerts = load_alerts()
-    consec_errs = 0
-    while True:
-        try:
-            base, alerts, _ = run_cycle(base, alerts, dirty=dirty)
-            dirty = False
-            consec_errs = 0
-            delay = CYCLE
-        except Exception as exc:
-            consec_errs += 1
-            delay = min(LOOP_BACKOFF_MAX, LOOP_BACKOFF_BASE * (2 ** (consec_errs - 1)))
-            print(
-                f"{now()} rf_watchdog cycle error ({type(exc).__name__}): {exc}; retrying in {delay:.1f}s",
-                file=sys.stderr,
-                flush=True,
-            )
-        time.sleep(delay)
+    try:
+        lf = acquire_lock(LOCK)
+    except OSError as exc:
+        print(
+            f"[rf_watchdog] failed to open lockfile {LOCK}: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+        sys.exit(1)
+    if lf is None:
+        print(f"[rf_watchdog] another instance holds {LOCK} — exiting", flush=True)
+        sys.exit(0)
+    try:
+        base, dirty = load_base()
+        alerts = load_alerts()
+        consec_errs = 0
+        while True:
+            try:
+                base, alerts, _ = run_cycle(base, alerts, dirty=dirty)
+                dirty = False
+                consec_errs = 0
+                delay = CYCLE
+            except Exception as exc:
+                consec_errs += 1
+                delay = min(LOOP_BACKOFF_MAX, LOOP_BACKOFF_BASE * (2 ** (consec_errs - 1)))
+                print(
+                    f"{now()} rf_watchdog cycle error ({type(exc).__name__}): {exc}; retrying in {delay:.1f}s",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            time.sleep(delay)
+    finally:
+        lf.close()
 
 if __name__ == "__main__":
     main()

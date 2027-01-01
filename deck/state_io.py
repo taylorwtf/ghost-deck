@@ -6,15 +6,92 @@ import errno
 import fcntl
 import json
 import os
+import stat
 import threading
 import time
+
+DEFAULT_RUN_DIR = "/root/deck/run"
+
+
+def acquire_singleton_lock(path, *, create_dir=True):
+    """Acquire a non-blocking exclusive flock on path with O_NOFOLLOW and mode 0600.
+
+    Refuses symlinks on both the lockfile path and its parent directory (raising
+    OSError with errno.ELOOP). When create_dir is True, creates a missing parent
+    directory with mode 0700 (after verifying its parent is not a symlink).
+
+    Returns an open file object (which the caller must keep open for the lifetime
+    of the process) or None if another process already holds the lock.
+    """
+    if not path:
+        raise OSError(errno.EINVAL, "Empty lockfile path")
+    lock_path = os.fspath(path)
+    parent = os.path.dirname(os.path.abspath(lock_path))
+
+    if parent:
+        if os.path.islink(parent):
+            raise OSError(errno.ELOOP, "Refusing symlink lockfile directory", parent)
+        if not os.path.lexists(parent):
+            if not create_dir:
+                raise OSError(errno.ENOENT, "Lockfile directory does not exist", parent)
+            grandparent = os.path.dirname(parent)
+            if grandparent and os.path.islink(grandparent):
+                raise OSError(
+                    errno.ELOOP, "Refusing symlink lockfile parent directory", grandparent
+                )
+            os.makedirs(parent, mode=0o700, exist_ok=True)
+            if os.path.islink(parent):
+                raise OSError(errno.ELOOP, "Refusing symlink lockfile directory", parent)
+            os.chmod(parent, 0o700)
+
+        st = os.lstat(parent)
+        if stat.S_ISLNK(st.st_mode):
+            raise OSError(errno.ELOOP, "Refusing symlink lockfile directory", parent)
+        if not stat.S_ISDIR(st.st_mode):
+            raise OSError(errno.ENOTDIR, "Lockfile parent is not a directory", parent)
+        if create_dir and st.st_uid == os.geteuid() and (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+            os.chmod(parent, 0o700)
+
+    flags = (
+        os.O_CREAT
+        | os.O_RDWR
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = os.open(lock_path, flags, 0o600)
+    try:
+        lf = os.fdopen(fd, "r+", encoding="utf-8")
+    except Exception:
+        os.close(fd)
+        raise
+
+    try:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        lf.close()
+        if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+            return None
+        raise
+
+    try:
+        fst = os.fstat(lf.fileno())
+        if fst.st_uid == os.geteuid() and stat.S_IMODE(fst.st_mode) != 0o600:
+            os.fchmod(lf.fileno(), 0o600)
+        lf.seek(0)
+        lf.truncate(0)
+        lf.write(f"{os.getpid()}\n")
+        lf.flush()
+    except Exception:
+        lf.close()
+        raise
+    return lf
 
 
 def atomic_write_json(path, data, **dump_kwargs):
     """Atomically write JSON data to path using a PID-qualified temp file, fsync, and os.replace."""
     abs_path = os.path.abspath(path)
     parent = os.path.dirname(abs_path)
-    if parent:
+    if parent and not os.path.isdir(parent):
         os.makedirs(parent, exist_ok=True)
     base = os.path.basename(abs_path)
     tmp_path = os.path.join(

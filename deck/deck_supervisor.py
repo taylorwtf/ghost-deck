@@ -7,7 +7,22 @@
 import json, math, os, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, time
 import urllib.request
 
+_DECK_MOD_DIR = os.path.dirname(os.path.abspath(__file__))
+if _DECK_MOD_DIR and _DECK_MOD_DIR not in sys.path:
+    sys.path.insert(0, _DECK_MOD_DIR)
+try:
+    from state_io import acquire_singleton_lock
+except ImportError:  # pragma: no cover - package import path
+    from deck.state_io import acquire_singleton_lock
+
 DECK = os.environ.get("DECK_DIR", "/root/deck")
+LOCK = os.environ.get("DECK_SUPERVISOR_LOCK_FILE", "/root/deck/run/deck_supervisor.lock")
+STAGE2_READY_FILE = os.environ.get(
+    "DECK_STAGE2_READY_FILE", os.path.join(DECK, "run", "stage2.ready")
+)
+STAGE2_HANDOFF_DEFAULT_TIMEOUT = 45.0
+STAGE2_HANDOFF_POLL_INTERVAL = 2.0
+HQ_FTM_EVICT_TIMEOUT = 5.0
 LOG_DIR = os.environ.get("DECK_LOG_DIR", os.path.join(DECK, "logs"))
 LOG = os.environ.get("DECK_LOG_FILE", os.path.join(LOG_DIR, "deck.log"))
 KMSG = os.environ.get("DECK_KMSG", "/dev/kmsg")
@@ -55,6 +70,10 @@ SNTP_HOST = os.environ.get("DECK_SNTP_HOST", SNTP_DEFAULT_HOST).strip()
 SNTP_PORT = _parse_sntp_port(os.environ.get("DECK_SNTP_PORT"), default=SNTP_DEFAULT_PORT)
 SNTP_TIMEOUT = _parse_sntp_timeout(
     os.environ.get("DECK_SNTP_TIMEOUT"), default=SNTP_DEFAULT_TIMEOUT
+)
+STAGE2_HANDOFF_TIMEOUT = _parse_positive_timeout(
+    os.environ.get("DECK_STAGE2_HANDOFF_TIMEOUT"),
+    default=STAGE2_HANDOFF_DEFAULT_TIMEOUT,
 )
 
 PYTHON_BIN = "/usr/bin/python3"
@@ -117,6 +136,17 @@ SHED_DAEMON_REL = (
     "sensor_daemon.py",
     "lab/wifi_motion_lab.py",
 )
+
+STAGE2_DEFERRED_DAEMON_REL = (
+    "lte/lte_watch.py",
+    "usb_pull.py",
+)
+
+
+def acquire_lock(lock_path=None):
+    """Acquire non-blocking singleton flock for deck_supervisor.py."""
+    path = LOCK if lock_path is None else lock_path
+    return acquire_singleton_lock(path, create_dir=True)
 
 
 def verify_trusted_dir(path, expected_uid=0):
@@ -948,6 +978,138 @@ EXPORT_RETRY_COOLDOWN = 60.0
 DAEMONS = [os.path.join(DECK, rel) for rel in CORE_DAEMON_REL]
 _REFUSAL_STATE = {}
 _BATTERY_SHED_STATE = {"shed_ui": False, "shed_daemons": False}
+_STAGE2_HANDOFF_STATE = {"started_mono": None, "released": False, "source": None}
+
+
+def _read_stage2_boot_id(boot_id_path="/proc/sys/kernel/random/boot_id"):
+    if not boot_id_path:
+        return ""
+    try:
+        with open(boot_id_path, "r", encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
+def check_stage2_ready(
+    ready_path=None,
+    expected_uid=0,
+    boot_id_path="/proc/sys/kernel/random/boot_id",
+):
+    """Verify the root-owned Stage 2 handoff marker exists, is trusted, and matches boot_id."""
+    target = STAGE2_READY_FILE if ready_path is None else ready_path
+    if not target:
+        return False, "empty stage2 ready path"
+    ok, err = verify_trusted_script(target, expected_uid=expected_uid)
+    if not ok:
+        return False, err
+    try:
+        with open(target, "r", encoding="utf-8") as fh:
+            raw = fh.read(4096)
+    except OSError as exc:
+        return False, "failed to read %s: %s" % (target, exc)
+    fields = {}
+    for line in raw.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            fields[k.strip()] = v.strip()
+    if "ready" in fields and fields["ready"] != "1":
+        return False, "stage2 ready marker %s has ready=%r" % (target, fields["ready"])
+    marker_boot = fields.get("boot_id", "")
+    if marker_boot:
+        cur_boot = _read_stage2_boot_id(boot_id_path)
+        if cur_boot and marker_boot != cur_boot:
+            return False, "stale stage2 ready marker boot_id=%s (current %s)" % (
+                marker_boot,
+                cur_boot,
+            )
+    return True, ""
+
+
+def evict_hq_ftm(timeout=HQ_FTM_EVICT_TIMEOUT, log_fn=None):
+    """Bounded fallback eviction of hq_ftm when Stage 2 handoff times out."""
+    try:
+        res = subprocess.run(
+            ["pkill", "-f", "hq_ftm"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            timeout=timeout,
+            check=False,
+        )
+        return res.returncode in (0, 1)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        if log_fn is not None:
+            log_fn("[SUP] fallback hq_ftm eviction failed: %s" % exc)
+        return False
+
+
+def _evaluate_stage2_handoff(
+    base_deck,
+    expected_uid,
+    handoff_state,
+    refusal_state,
+    log_line,
+    stage2_ready_path=None,
+    stage2_handoff_timeout=None,
+    boot_id_path="/proc/sys/kernel/random/boot_id",
+    now_mono=None,
+):
+    """Return True if Stage 2 handoff is complete (or timed out with fallback eviction)."""
+    if handoff_state.get("released"):
+        return True
+
+    ts_mono = time.monotonic() if now_mono is None else float(now_mono)
+    if handoff_state.get("started_mono") is None:
+        handoff_state["started_mono"] = ts_mono
+
+    ready_path = (
+        stage2_ready_path
+        if stage2_ready_path is not None
+        else (
+            STAGE2_READY_FILE
+            if base_deck == DECK
+            else os.path.join(base_deck, "run", "stage2.ready")
+        )
+    )
+    timeout = (
+        STAGE2_HANDOFF_TIMEOUT
+        if stage2_handoff_timeout is None
+        else float(stage2_handoff_timeout)
+    )
+
+    ok, err = check_stage2_ready(
+        ready_path=ready_path,
+        expected_uid=expected_uid,
+        boot_id_path=boot_id_path,
+    )
+    if ok:
+        handoff_state["released"] = True
+        handoff_state["source"] = "marker"
+        _clear_refusal("stage2_handoff", refusal_state)
+        log_line("[SUP] stage2 handoff ready (%s)" % ready_path)
+        return True
+
+    elapsed = ts_mono - handoff_state["started_mono"]
+    if elapsed >= timeout:
+        handoff_state["released"] = True
+        handoff_state["source"] = "timeout"
+        _clear_refusal("stage2_handoff", refusal_state)
+        log_line(
+            "[SUP] WARN: stage2 handoff timed out after %.1fs (%s); running fallback hq_ftm eviction"
+            % (elapsed, err)
+        )
+        evict_hq_ftm(timeout=HQ_FTM_EVICT_TIMEOUT, log_fn=log_line)
+        return True
+
+    _record_refusal(
+        "stage2_handoff",
+        ready_path,
+        "waiting for stage2 handoff (%s)" % err,
+        refusal_state,
+        log_line,
+    )
+    return False
 
 
 def read_battery_capacity(path=None):
@@ -1243,6 +1405,12 @@ def run_cycle(
     enable_sensor_daemon=None,
     input_devices_path=None,
     input_dev_dir=None,
+    stage2_ready_path=None,
+    stage2_handoff_timeout=None,
+    handoff_state=None,
+    wait_for_stage2=False,
+    boot_id_path="/proc/sys/kernel/random/boot_id",
+    now_mono=None,
 ):
     """Execute one supervision cycle using a single /proc snapshot and in-process trust checks."""
     global last_sntp
@@ -1287,9 +1455,41 @@ def run_cycle(
         os.path.normpath(os.path.join(base_deck, rel)) for rel in SHED_DAEMON_REL
     }
 
+    # 0b. Stage 2 handoff gate: start deck_server.py immediately, defer
+    # lte/lte_watch.py, usb_pull.py, and com.local.deckkiosk until Stage 2
+    # completes host provisioning (or bounded fallback timeout expires).
+    gate_stage2 = bool(
+        wait_for_stage2
+        or stage2_ready_path is not None
+        or handoff_state is not None
+    )
+    if gate_stage2:
+        hstate = _STAGE2_HANDOFF_STATE if handoff_state is None else handoff_state
+        stage2_ready = _evaluate_stage2_handoff(
+            base_deck=base_deck,
+            expected_uid=uid,
+            handoff_state=hstate,
+            refusal_state=state,
+            log_line=log_line,
+            stage2_ready_path=stage2_ready_path,
+            stage2_handoff_timeout=stage2_handoff_timeout,
+            boot_id_path=boot_id_path,
+            now_mono=now_mono,
+        )
+    else:
+        stage2_ready = True
+
+    deferred_daemon_paths = {
+        os.path.normpath(os.path.join(base_deck, rel))
+        for rel in STAGE2_DEFERRED_DAEMON_REL
+    }
+
     # 1. Core Python daemons
     for path in daemon_list:
-        if bstate.get("shed_daemons") and os.path.normpath(path) in shed_daemon_paths:
+        norm_path = os.path.normpath(path)
+        if not stage2_ready and norm_path in deferred_daemon_paths:
+            continue
+        if bstate.get("shed_daemons") and norm_path in shed_daemon_paths:
             continue
         if is_python_daemon_alive(path, snapshot):
             _clear_refusal(path, state)
@@ -1384,8 +1584,10 @@ def run_cycle(
             _record_refusal("ble_poll", ble_script, err, state, log_line)
 
     # 4. Android kiosk app (com.local.deckkiosk)
-    suppress_kiosk = bstate.get("shed_ui") or (
-        battery_cap is not None and battery_cap < BATTERY_SHED_UI_PCT
+    suppress_kiosk = (
+        not stage2_ready
+        or bstate.get("shed_ui")
+        or (battery_cap is not None and battery_cap < BATTERY_SHED_UI_PCT)
     )
     if suppress_kiosk:
         _clear_refusal("kiosk", state)
@@ -1418,9 +1620,32 @@ def run_cycle(
 
 
 def main():
-    while True:
-        run_cycle()
-        time.sleep(20)
+    try:
+        lf = acquire_lock(LOCK)
+    except OSError as exc:
+        print(
+            "[deck_supervisor] failed to open lockfile %s: %s" % (LOCK, exc),
+            file=sys.stderr,
+            flush=True,
+        )
+        sys.exit(1)
+    if lf is None:
+        print(
+            "[deck_supervisor] another instance holds %s — exiting" % LOCK,
+            flush=True,
+        )
+        sys.exit(0)
+    try:
+        while True:
+            run_cycle(wait_for_stage2=True, handoff_state=_STAGE2_HANDOFF_STATE)
+            sleep_s = (
+                20
+                if _STAGE2_HANDOFF_STATE.get("released")
+                else STAGE2_HANDOFF_POLL_INTERVAL
+            )
+            time.sleep(sleep_s)
+    finally:
+        lf.close()
 
 
 if __name__ == "__main__":

@@ -664,7 +664,7 @@ S2_OUT=$(
   sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
 )
 S2_RC=$?
-wait_for_lines "$STATE_DIR/chroot.log" 6 || true
+wait_for_lines "$STATE_DIR/chroot.log" 1 || true
 
 assert_eq "stage2 recovers on outer cycle 2 and exits 0" "0" "$S2_RC"
 SLEEP_SEQ=$(tr '\n' ' ' < "$STATE_DIR/sleep.log" | sed 's/ $//')
@@ -672,10 +672,12 @@ assert_eq "stage2 recovery slept cycle 1 attempts + backoff (1 1 5)" "1 1 5" "$S
 assert_eq "stage2 recovery writes phase=stage2_complete" "stage2_complete" "$(get_health_field "$STAGE2_HEALTH_FILE" phase)"
 assert_eq "stage2 recovery writes status=HEALTHY" "HEALTHY" "$(get_health_field "$STAGE2_HEALTH_FILE" status)"
 assert_eq "stage2 recovery resets consecutive_failures=0" "0" "$(get_health_field "$STAGE2_HEALTH_FILE" consecutive_failures)"
+assert_eq "stage2 recovery writes stage2.ready marker" "1" "$([ -f "$CH/root/deck/run/stage2.ready" ] && echo 1 || echo 0)"
+assert_eq "stage2.ready marker has mode 600" "600" "$(get_mode "$CH/root/deck/run/stage2.ready")"
 teardown_case
 
 # ==============================================================================
-# 9. stage2-service.sh: never launches duplicate deck_supervisor.py
+# 9. stage2-service.sh: delegates core daemons + kiosk to deck_supervisor.py
 # ==============================================================================
 setup_stage2_case "stage2_supervisor_single_launcher"
 cat > "$MOCK_BIN/pgrep" <<'EOF'
@@ -707,15 +709,20 @@ S2_OUT=$(
   sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
 )
 S2_RC=$?
-wait_for_lines "$STATE_DIR/chroot.log" 6 || true
+wait_for_lines "$STATE_DIR/chroot.log" 1 || true
 CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
 
 assert_eq "stage2 with running deck_supervisor.py exits 0" "0" "$S2_RC"
 assert_not_contains "stage2 skips launching duplicate deck_supervisor.py" "deck_supervisor.py" "$CHROOT_LOG_CONTENT"
-assert_eq "stage2 launches only the 6 missing chroot commands" "6" "$(wc -l < "$STATE_DIR/chroot.log" | tr -d ' ')"
-assert_contains "stage2 still launches missing lte_watch.py" "lte_watch.py" "$CHROOT_LOG_CONTENT"
-assert_contains "stage2 still launches missing rf_collector.py" "rf_collector.py" "$CHROOT_LOG_CONTENT"
-assert_contains "stage2 still launches missing launch_keep.sh" "launch_keep.sh" "$CHROOT_LOG_CONTENT"
+assert_eq "stage2 launches only launch_keep.sh in chroot" "1" "$(wc -l < "$STATE_DIR/chroot.log" | tr -d ' ')"
+assert_not_contains "stage2 does not launch lte_watch.py" "lte_watch.py" "$CHROOT_LOG_CONTENT"
+assert_not_contains "stage2 does not launch rf_collector.py" "rf_collector.py" "$CHROOT_LOG_CONTENT"
+assert_not_contains "stage2 does not launch rf_watchdog.py" "rf_watchdog.py" "$CHROOT_LOG_CONTENT"
+assert_not_contains "stage2 does not launch usb_pull.py" "usb_pull.py" "$CHROOT_LOG_CONTENT"
+assert_not_contains "stage2 does not launch lte_decode.py" "lte_decode.py" "$CHROOT_LOG_CONTENT"
+assert_contains "stage2 still launches launch_keep.sh" "launch_keep.sh" "$CHROOT_LOG_CONTENT"
+assert_contains "stage2 evicts hq_ftm" "hq_ftm" "$(cat "$STATE_DIR/pkill.log")"
+assert_contains "stage2 writes ready=1 in stage2.ready" "ready=1" "$(cat "$CH/root/deck/run/stage2.ready")"
 teardown_case
 
 # ==============================================================================
@@ -780,7 +787,7 @@ S2_OUT=$(
   sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
 )
 S2_RC=$?
-wait_for_lines "$STATE_DIR/chroot.log" 6 || true
+wait_for_lines "$STATE_DIR/chroot.log" 1 || true
 
 assert_eq "Stage 2 completion exits 0" "0" "$S2_RC"
 assert_eq "Stage 2 completion writes HEALTHY to stage2-health.state" "HEALTHY" "$(get_health_field "$STAGE2_HEALTH_FILE" status)"
@@ -790,13 +797,13 @@ assert_eq "Stage 2 completion leaves boot-health.state consecutive_failures=6" "
 teardown_case
 
 # ==============================================================================
-# 11. stage2-service.sh: refused daemon launches report DEGRADED
+# 11. stage2-service.sh: refused Stage 2 targets report DEGRADED
 # ==============================================================================
-# 11a. Single refused daemon (rf_watchdog)
+# 11a. Single refused target (launch_keep.sh symlink)
 setup_stage2_case "stage2_refuse_single_daemon"
-rm -f "$DECK_DIR/rf_watchdog.py"
-printf '#!/bin/sh\n' > "$CASE_DIR/decoy.py"
-ln -s "$CASE_DIR/decoy.py" "$DECK_DIR/rf_watchdog.py"
+rm -f "$DECK_DIR/launch_keep.sh"
+printf '#!/bin/sh\n' > "$CASE_DIR/decoy.sh"
+ln -s "$CASE_DIR/decoy.sh" "$DECK_DIR/launch_keep.sh"
 
 S2_OUT=$(
   STAGE2_NO_EXEC_LOG=1 \
@@ -817,23 +824,19 @@ S2_OUT=$(
   WIFI_SOCKETS_DST="$WIFI_DST" \
   sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
 )
-wait_for_lines "$STATE_DIR/chroot.log" 5 || true
 
-assert_eq "single refused daemon writes phase=stage2_daemons" "stage2_daemons" "$(get_health_field "$STAGE2_HEALTH_FILE" phase)"
-assert_eq "single refused daemon writes status=DEGRADED" "DEGRADED" "$(get_health_field "$STAGE2_HEALTH_FILE" status)"
-assert_eq "single refused daemon records consecutive_failures=1" "1" "$(get_health_field "$STAGE2_HEALTH_FILE" consecutive_failures)"
-assert_contains "single refused daemon records rf_watchdog in last_error" "rf_watchdog" "$(get_health_field "$STAGE2_HEALTH_FILE" last_error)"
+assert_eq "single refused target writes phase=stage2_daemons" "stage2_daemons" "$(get_health_field "$STAGE2_HEALTH_FILE" phase)"
+assert_eq "single refused target writes status=DEGRADED" "DEGRADED" "$(get_health_field "$STAGE2_HEALTH_FILE" status)"
+assert_eq "single refused target records consecutive_failures=1" "1" "$(get_health_field "$STAGE2_HEALTH_FILE" consecutive_failures)"
+assert_contains "single refused target records launch_keep.sh in last_error" "launch_keep.sh" "$(get_health_field "$STAGE2_HEALTH_FILE" last_error)"
 teardown_case
 
-# 11b. All 6 Stage 2 launches refused
+# 11b. Multiple Stage 2 targets refused (launch_keep.sh + stage2_ready symlink)
 setup_stage2_case "stage2_refuse_all_daemons"
-chmod 777 \
-  "$DECK_DIR/lte/lte_watch.py" \
-  "$DECK_DIR/rf_collector.py" \
-  "$DECK_DIR/rf_watchdog.py" \
-  "$DECK_DIR/usb_pull.py" \
-  "$DECK_DIR/lte_decode.py" \
-  "$DECK_DIR/launch_keep.sh"
+chmod 777 "$DECK_DIR/launch_keep.sh"
+mkdir -p "$DECK_DIR/run"
+chmod 700 "$DECK_DIR/run"
+ln -s "$CASE_DIR/decoy_ready" "$DECK_DIR/run/stage2.ready"
 
 S2_OUT=$(
   STAGE2_NO_EXEC_LOG=1 \
@@ -856,11 +859,11 @@ S2_OUT=$(
 )
 
 S2_ALL_ERR=$(get_health_field "$STAGE2_HEALTH_FILE" last_error)
-assert_eq "all refused daemons writes phase=stage2_daemons" "stage2_daemons" "$(get_health_field "$STAGE2_HEALTH_FILE" phase)"
-assert_eq "all refused daemons writes status=DEGRADED" "DEGRADED" "$(get_health_field "$STAGE2_HEALTH_FILE" status)"
-assert_eq "all refused daemons records consecutive_failures=6" "6" "$(get_health_field "$STAGE2_HEALTH_FILE" consecutive_failures)"
-for _t in lte_watch rf_collector rf_watchdog usb_pull lte_decode launch_keep.sh; do
-  assert_contains "all refused daemons last_error includes $_t" "$_t" "$S2_ALL_ERR"
+assert_eq "all refused stage2 targets writes phase=stage2_daemons" "stage2_daemons" "$(get_health_field "$STAGE2_HEALTH_FILE" phase)"
+assert_eq "all refused stage2 targets writes status=DEGRADED" "DEGRADED" "$(get_health_field "$STAGE2_HEALTH_FILE" status)"
+assert_eq "all refused stage2 targets records consecutive_failures=2" "2" "$(get_health_field "$STAGE2_HEALTH_FILE" consecutive_failures)"
+for _t in launch_keep.sh stage2_ready; do
+  assert_contains "all refused stage2 targets last_error includes $_t" "$_t" "$S2_ALL_ERR"
 done
 teardown_case
 
@@ -1276,7 +1279,7 @@ S2_OUT=$(
   sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
 )
 S2_RC=$?
-wait_for_lines "$STATE_DIR/chroot.log" 6 || true
+wait_for_lines "$STATE_DIR/chroot.log" 1 || true
 assert_eq "stage2 IPv4 /proc/net/tcp probe exits 0" "0" "$S2_RC"
 assert_eq "stage2 IPv4 /proc/net/tcp probe writes status=HEALTHY" "HEALTHY" "$(get_health_field "$STAGE2_HEALTH_FILE" status)"
 assert_not_contains "stage2 IPv4 /proc/net/tcp emits no missing-backend warning" "no port 8400 probe backend" "$S2_OUT"
@@ -1316,7 +1319,7 @@ S2_OUT=$(
   sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
 )
 S2_RC=$?
-wait_for_lines "$STATE_DIR/chroot.log" 6 || true
+wait_for_lines "$STATE_DIR/chroot.log" 1 || true
 assert_eq "stage2 IPv6 /proc/net/tcp6 probe exits 0" "0" "$S2_RC"
 assert_eq "stage2 IPv6 /proc/net/tcp6 probe writes status=HEALTHY" "HEALTHY" "$(get_health_field "$STAGE2_HEALTH_FILE" status)"
 teardown_case
@@ -1356,7 +1359,7 @@ S2_OUT=$(
   sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
 )
 S2_RC=$?
-wait_for_lines "$STATE_DIR/chroot.log" 6 || true
+wait_for_lines "$STATE_DIR/chroot.log" 1 || true
 assert_eq "stage2 tab-separated netstat probe exits 0" "0" "$S2_RC"
 assert_eq "stage2 tab-separated netstat probe writes status=HEALTHY" "HEALTHY" "$(get_health_field "$STAGE2_HEALTH_FILE" status)"
 teardown_case
@@ -1393,7 +1396,7 @@ S2_OUT=$(
   sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
 )
 S2_RC=$?
-wait_for_lines "$STATE_DIR/chroot.log" 6 || true
+wait_for_lines "$STATE_DIR/chroot.log" 1 || true
 assert_eq "stage2 ss fallback exits 0 when netstat is absent" "0" "$S2_RC"
 assert_eq "stage2 ss fallback writes status=HEALTHY" "HEALTHY" "$(get_health_field "$STAGE2_HEALTH_FILE" status)"
 teardown_case
