@@ -275,14 +275,15 @@ class TestHudScopeCrosshairAndTouchBrowser(unittest.TestCase):
             self.assertEqual(errors, [], f"Unexpected errors: {errors}")
 
             plot = res["plot"]
-            # Idle sweep stays strictly below y=60 and <= SH-20
+            # Idle sweep stays strictly below y=60 and within clipBot
             self.assertEqual(len(res["idle"]["sweepLines"]), 1)
             self.assertEqual(len(res["idle"]["crosshairLines"]), 0)
             self.assertEqual(len(res["idle"]["readoutChips"]), 0)
             self.assertEqual(len(res["idle"]["topSweepChips"]), 1)
             sw = res["idle"]["sweepLines"][0]
             self.assertGreaterEqual(sw["y0"], 60)
-            self.assertLessEqual(sw["y1"], plot["SH"] - 20)
+            expected_clip_bot = min(plot["SH"] - 12, plot["baseNear"] + 2)
+            self.assertLessEqual(sw["y1"], expected_clip_bot)
 
             # Active mouse inspection in 5 GHz empty band
             a5 = res["active5g"]

@@ -4907,7 +4907,7 @@ function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDG
   var sMhz=SPEC_PROJ.binToMhz(sBin);
   var mxMax=(overflowWatchedCount>0)?Math.max(pL+4,Math.min(pR-88,pillX-88)):(pR-88);
   var mTxt=(sMhz>=3000?(sMhz/1000).toFixed(2)+" GHz":Math.round(sMhz)+" MHz"),mxB=Math.max(pL+4,Math.min(mxMax,sx-42));
-  var sweepTopY=Math.max(60,topLaneY+30),sweepBotY=Math.max(sweepTopY,Math.min(clipBot,SH-20));
+  var sweepTopY=Math.max(60,topLaneY+30),sweepBotY=Math.max(sweepTopY,clipBot);
   x.strokeStyle="rgba(45,204,211,0.34)";x.lineWidth=1;x.beginPath();x.moveTo(sx+0.5,sweepTopY);x.lineTo(sx+0.5,sweepBotY);x.stroke();
   x.fillStyle="#0b1120";x.fillRect(mxB,10,84,15);x.strokeStyle="#2dccd3";x.strokeRect(mxB+0.5,10.5,83,14);
   x.fillStyle="#ffffff";x.font="700 9px 'JetBrains Mono',monospace";x.fillText(mTxt,mxB+12,20);
