@@ -706,10 +706,22 @@ class Camera2BridgeBackend(BaseOpticalBackend):
             mean_luma=round(mean_luma_f, 4),
             min_luma=_opt_float("min_luma", min_val=0.0, max_val=255.0),
             max_luma=_opt_float("max_luma", min_val=0.0, max_val=255.0),
-            luma_std=_opt_float("luma_std", min_val=0.0),
-            motion_energy=_opt_float("motion_energy", min_val=0.0),
-            max_pixel_delta=_opt_float("max_pixel_delta", min_val=0.0, max_val=255.0),
-            changed_fraction=_opt_float("changed_fraction", min_val=0.0, max_val=1.0),
+            luma_std=_opt_float("luma_std", min_val=0.0, max_val=255.0),
+            motion_energy=(
+                None
+                if is_duplicate
+                else _opt_float("motion_energy", min_val=0.0, max_val=255.0)
+            ),
+            max_pixel_delta=(
+                None
+                if is_duplicate
+                else _opt_float("max_pixel_delta", min_val=0.0, max_val=255.0)
+            ),
+            changed_fraction=(
+                None
+                if is_duplicate
+                else _opt_float("changed_fraction", min_val=0.0, max_val=1.0)
+            ),
             frame_width=width,
             frame_height=height,
             pixel_format=pixfmt,

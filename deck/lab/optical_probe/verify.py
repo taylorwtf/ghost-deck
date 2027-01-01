@@ -221,7 +221,7 @@ def verify_motion_energy_spike(
     motions: List[float] = []
     for rec in live_samples:
         motion_val = _parse_finite_float(rec.get("motion_energy"))
-        if motion_val is not None and motion_val >= 0.0:
+        if motion_val is not None and 0.0 <= motion_val <= 255.0:
             motions.append(motion_val)
     if len(motions) < 2:
         return {

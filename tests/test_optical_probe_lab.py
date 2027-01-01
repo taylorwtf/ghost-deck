@@ -1518,12 +1518,12 @@ class TestStageBBackendsAndCorrelator(unittest.TestCase):
 
         with open(frame_path, "w", encoding="utf-8") as fh:
             fh.write(
-                f'{{"ts": {now}, "mean_luma": 120.0, '
+                f'{{"ts": {now + 1.0}, "mean_luma": 120.0, '
                 '"min_luma": NaN, "max_luma": Infinity, "luma_std": Infinity, '
                 '"motion_energy": NaN, "max_pixel_delta": -Infinity, '
                 '"changed_fraction": -0.1}'
             )
-        s_nan = backend.read_sample(now=now)
+        s_nan = backend.read_sample(now=now + 1.0)
         self.assertEqual(s_nan.status, STATUS_LIVE)
         self.assertIsNone(s_nan.min_luma)
         self.assertIsNone(s_nan.max_luma)
@@ -1532,11 +1532,28 @@ class TestStageBBackendsAndCorrelator(unittest.TestCase):
         self.assertIsNone(s_nan.max_pixel_delta)
         self.assertIsNone(s_nan.changed_fraction)
 
+        # Upper-bound (> 255.0) luma_std and motion_energy are sanitized to None
+        with open(frame_path, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "ts": now + 2.0,
+                    "mean_luma": 120.0,
+                    "luma_std": 500.0,
+                    "motion_energy": 99999.0,
+                },
+                fh,
+            )
+        s_hi = backend.read_sample(now=now + 2.0)
+        self.assertEqual(s_hi.status, STATUS_LIVE)
+        self.assertAlmostEqual(s_hi.mean_luma, 120.0, places=3)
+        self.assertIsNone(s_hi.luma_std)
+        self.assertIsNone(s_hi.motion_energy)
+
         # Valid boundary optional fields are preserved
         with open(frame_path, "w", encoding="utf-8") as fh:
             json.dump(
                 {
-                    "ts": now,
+                    "ts": now + 3.0,
                     "mean_luma": 120.0,
                     "min_luma": 0.0,
                     "max_luma": 255.0,
@@ -1547,8 +1564,9 @@ class TestStageBBackendsAndCorrelator(unittest.TestCase):
                 },
                 fh,
             )
-        s_ok = backend.read_sample(now=now)
+        s_ok = backend.read_sample(now=now + 3.0)
         self.assertEqual(s_ok.status, STATUS_LIVE)
+        self.assertFalse(s_ok.is_duplicate)
         self.assertEqual(s_ok.min_luma, 0.0)
         self.assertEqual(s_ok.max_luma, 255.0)
         self.assertEqual(s_ok.luma_std, 0.0)
@@ -1556,6 +1574,23 @@ class TestStageBBackendsAndCorrelator(unittest.TestCase):
         self.assertEqual(s_ok.max_pixel_delta, 255.0)
         self.assertEqual(s_ok.changed_fraction, 1.0)
         self.assertTrue(math.isfinite(s_ok.motion_energy))
+
+        # Valid upper boundary (255.0) for luma_std and motion_energy is preserved
+        with open(frame_path, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "ts": now + 4.0,
+                    "mean_luma": 120.0,
+                    "luma_std": 255.0,
+                    "motion_energy": 255.0,
+                },
+                fh,
+            )
+        s_max = backend.read_sample(now=now + 4.0)
+        self.assertEqual(s_max.status, STATUS_LIVE)
+        self.assertFalse(s_max.is_duplicate)
+        self.assertEqual(s_max.luma_std, 255.0)
+        self.assertEqual(s_max.motion_energy, 255.0)
 
     def test_camera2_bridge_rejects_symlinks_fifos_non_dir_and_preserves_fallback(self) -> None:
         now = 1_766_198_400.0
@@ -1925,19 +1960,38 @@ class TestStageBBackendsAndCorrelator(unittest.TestCase):
         self.assertEqual(p1_static.motion_energy, 0.0)
         self.assertEqual(p1_static.changed_fraction, 0.0)
 
-        # Path 2 (scalar summary): repeated frame_ts sets is_duplicate=True, keeps scalars intact
+        # Path 2 (scalar summary): repeated frame_ts sets is_duplicate=True, suppresses motion fields
         b2 = backends.Camera2BridgeBackend(bridge_dir=self.bridge_dir, stale_sec=30.0)
         with open(frame_path, "w", encoding="utf-8") as fh:
-            json.dump({"ts": now + 10.0, "mean_luma": 120.0, "motion_energy": 1.0}, fh)
+            json.dump(
+                {
+                    "ts": now + 10.0,
+                    "mean_luma": 120.0,
+                    "min_luma": 100.0,
+                    "max_luma": 140.0,
+                    "luma_std": 12.5,
+                    "motion_energy": 1.0,
+                    "max_pixel_delta": 15.0,
+                    "changed_fraction": 0.25,
+                },
+                fh,
+            )
         p2_a = b2.read_sample(now=now + 10.1)
         p2_b = b2.read_sample(now=now + 11.1)
         self.assertEqual(p2_a.status, STATUS_LIVE)
         self.assertFalse(p2_a.is_duplicate)
         self.assertAlmostEqual(p2_a.motion_energy, 1.0, places=3)
+        self.assertAlmostEqual(p2_a.max_pixel_delta, 15.0, places=3)
+        self.assertAlmostEqual(p2_a.changed_fraction, 0.25, places=3)
         self.assertEqual(p2_b.status, STATUS_LIVE)
         self.assertTrue(p2_b.is_duplicate)
         self.assertAlmostEqual(p2_b.mean_luma, 120.0, places=3)
-        self.assertAlmostEqual(p2_b.motion_energy, 1.0, places=3)
+        self.assertAlmostEqual(p2_b.min_luma, 100.0, places=3)
+        self.assertAlmostEqual(p2_b.max_luma, 140.0, places=3)
+        self.assertAlmostEqual(p2_b.luma_std, 12.5, places=3)
+        self.assertIsNone(p2_b.motion_energy)
+        self.assertIsNone(p2_b.max_pixel_delta)
+        self.assertIsNone(p2_b.changed_fraction)
 
         # AutoOpticalBackend stays latched to camera2_bridge across duplicate polls
         empty_dev = os.path.join(self.tmpdir, "empty_dev_dup")
@@ -2804,6 +2858,9 @@ class TestStageBWitnessGuardsAndVerification(unittest.TestCase):
         self.assertEqual(state["live_samples"], 2)
         self.assertEqual(state["duplicate_samples"], 11)
         self.assertTrue(state["last_sample"]["is_duplicate"])
+        self.assertIsNone(state["last_sample"]["motion_energy"])
+        self.assertIsNone(state["last_sample"]["max_pixel_delta"])
+        self.assertIsNone(state["last_sample"]["changed_fraction"])
 
         # verify.py passes all 4 checks with true SNR = 50.0
         report = verify.run_verification(
@@ -3262,12 +3319,14 @@ class TestStageBWitnessGuardsAndVerification(unittest.TestCase):
             max_total_bytes=64 * 1024,
         )
 
-        # 1. Physical bounds on mean_luma [0, 255] and motion_energy >= 0
+        # 1. Physical bounds on mean_luma [0, 255] and motion_energy [0, 255]
         out_of_range_samples = [
             {"ts": t0, "status": STATUS_LIVE, "backend": "b", "mean_luma": 100.0, "motion_energy": 2.0},
             {"ts": t0 + 1.0, "status": STATUS_LIVE, "backend": "b", "mean_luma": 105.0, "motion_energy": 2.5},
             {"ts": t0 + 2.0, "status": STATUS_LIVE, "backend": "b", "mean_luma": -10.0, "motion_energy": -50.0},
             {"ts": t0 + 3.0, "status": STATUS_LIVE, "backend": "b", "mean_luma": 300.0, "motion_energy": -0.1},
+            {"ts": t0 + 4.0, "status": STATUS_LIVE, "backend": "b", "mean_luma": 256.0, "motion_energy": 255.1},
+            {"ts": t0 + 5.0, "status": STATUS_LIVE, "backend": "b", "mean_luma": 999.0, "motion_energy": 99999.0},
         ]
         luma_bounds = verify.verify_luminance_delta(out_of_range_samples)
         self.assertFalse(luma_bounds["passed"])
