@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import io
 import json
+import logging
 import os
 import shutil
 import socket
@@ -1627,8 +1628,14 @@ class TestUsbPull(unittest.TestCase):
     def test_configure_logging_formats_timestamps_and_respects_redirect_stderr(self):
         orig_handlers = list(usb_pull.LOGGER.handlers)
         orig_level = usb_pull.LOGGER.level
+        orig_propagate = usb_pull.LOGGER.propagate
+        root_logger = logging.getLogger()
+        stale_root_buf = io.StringIO()
+        root_handler = logging.StreamHandler(stale_root_buf)
+        root_logger.addHandler(root_handler)
         try:
             usb_pull.LOGGER.handlers = []
+            usb_pull.LOGGER.propagate = True
             usb_pull._configure_logging()
             err_buf = io.StringIO()
             with redirect_stderr(err_buf):
@@ -1639,9 +1646,12 @@ class TestUsbPull(unittest.TestCase):
             self.assertIn("auth_unconfigured test message", output)
             # Timestamp formatted like YYYY-MM-DD HH:MM:SS,mmm
             self.assertRegex(output, r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")
+            self.assertEqual(stale_root_buf.getvalue(), "")
         finally:
+            root_logger.removeHandler(root_handler)
             usb_pull.LOGGER.handlers = orig_handlers
             usb_pull.LOGGER.setLevel(orig_level)
+            usb_pull.LOGGER.propagate = orig_propagate
 
 
 if __name__ == "__main__":

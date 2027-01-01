@@ -790,15 +790,18 @@ class _DynamicStderrHandler(logging.StreamHandler):
 
 
 def _configure_logging():
-    """Configure timestamped warning logging for daemon execution."""
-    if LOGGER.handlers or logging.getLogger().handlers:
-        return
-    handler = _DynamicStderrHandler()
-    handler.setFormatter(
-        logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
-    )
-    LOGGER.addHandler(handler)
+    """Configure timestamped warning logging for usb_pull."""
+    if not LOGGER.handlers:
+        handler = _DynamicStderrHandler()
+        handler.setFormatter(
+            logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+        )
+        LOGGER.addHandler(handler)
     LOGGER.setLevel(logging.INFO)
+    LOGGER.propagate = False
+
+
+_configure_logging()
 
 
 def _validate_token_value(tok):
