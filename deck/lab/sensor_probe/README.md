@@ -4,7 +4,8 @@ Isolated R&D lab under `deck/lab/sensor_probe/` for verifying 9-DOF inertial ori
 
 ## Guardrails
 
-- **ZERO-MOCK**: Absent hardware, unmounted `/sys`, or missing/stale/malformed bridge snapshots always report explicit `STANDBY_*` status (`STANDBY_NO_HARDWARE`, `STANDBY_SYSFS_UNAVAILABLE`, `STANDBY_ENABLE_FAILED`, `STANDBY_NO_DATA`, `STANDBY_READ_ERROR`, `STANDBY_BRIDGE_MISSING`, `STANDBY_BRIDGE_STALE`, `STANDBY_BRIDGE_INVALID`) with `null` values.
+- **ZERO-MOCK**: Absent hardware, unmounted `/sys`, or missing/stale/malformed bridge snapshots always report explicit `STANDBY_*` status (`STANDBY_NO_HARDWARE`, `STANDBY_SYSFS_UNAVAILABLE`, `STANDBY_ENABLE_FAILED`, `STANDBY_NO_DATA`, `STANDBY_READ_ERROR`, `STANDBY_BRIDGE_MISSING`, `STANDBY_BRIDGE_STALE`, `STANDBY_BRIDGE_INVALID`, `STANDBY_SENSOR_BRIDGE_REQUIRED`) with `null` values.
+- **DUMPSYS FALLBACK**: When `/sys` or IIO nodes are absent and the Android `SensorManager` bridge is not yet running, `probe.py` invokes read-only `dumpsys sensorservice` with a short timeout (`--dumpsys-timeout`, default `3.0s`) to inventory SLPI/QMI sensors and recent diagnostic samples. When only `dumpsys` inventory is available, `probe.py` and `fusion_daemon.py` emit `STANDBY_SENSOR_BRIDGE_REQUIRED` because `dumpsys` polling cannot sustain deterministic 20-50 Hz gyroscope integration.
 - **OFFLINE-FIRST**: Pure Python 3 standard library only (zero third-party packages).
 - **SELF-HEALING**: Single-instance `flock` (`/data/local/lab/sensor_probe/sensor_probe.lock`), atomic JSON state snapshots (`/data/local/lab/sensor_probe/sensor_state.json`), clean sensor disable on `SIGINT`/`SIGTERM`, and FD-safe re-scan on transient read errors.
 

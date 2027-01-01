@@ -18,10 +18,12 @@ import json
 import math
 import os
 import re
+import shutil
 import stat
+import subprocess
 import sys
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 try:
     from deck.lab.validation import (
@@ -46,7 +48,9 @@ from . import (
     DEFAULT_BRIDGE_FILENAME,
     DEFAULT_BRIDGE_FUTURE_SKEW_SEC,
     DEFAULT_BRIDGE_STALE_SEC,
+    DEFAULT_DUMPSYS_TIMEOUT_SEC,
     MAX_BRIDGE_FILE_BYTES,
+    MAX_DUMPSYS_OUTPUT_BYTES,
     SENSOR_TYPES,
     STATUS_LIVE,
     STATUS_READY,
@@ -54,6 +58,7 @@ from . import (
     STATUS_STANDBY_BRIDGE_MISSING,
     STATUS_STANDBY_BRIDGE_STALE,
     STATUS_STANDBY_NO_HARDWARE,
+    STATUS_STANDBY_SENSOR_BRIDGE_REQUIRED,
     STATUS_STANDBY_SYSFS_UNAVAILABLE,
     VALID_COORDINATE_FRAMES,
     get_bridge_dir,
@@ -1056,10 +1061,605 @@ class SensorBridgeBackend:
 
 
 @dataclasses.dataclass
+class DumpsysSensorEvent:
+    """Single diagnostic sample parsed from ``dumpsys sensorservice`` recent events."""
+
+    sensor_name: str
+    sensor_type: Optional[str]
+    index: Optional[int]
+    ts_s: Optional[float]
+    wall_time: Optional[str]
+    values: List[float]
+    unit: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "sensor_name": self.sensor_name,
+            "sensor_type": self.sensor_type,
+            "index": self.index,
+            "ts_s": self.ts_s,
+            "wall_time": self.wall_time,
+            "values": list(self.values),
+            "unit": self.unit,
+        }
+
+
+@dataclasses.dataclass
+class DumpsysSensorEntry:
+    """Structured sensor capability entry parsed from ``dumpsys sensorservice``."""
+
+    handle: Optional[str]
+    name: str
+    vendor: Optional[str]
+    version: Optional[int]
+    type_name: Optional[str]
+    type_id: Optional[int]
+    sensor_type: Optional[str]
+    max_range: Optional[float] = None
+    resolution: Optional[float] = None
+    min_delay_us: Optional[int] = None
+    max_delay_us: Optional[int] = None
+    min_rate_hz: Optional[float] = None
+    max_rate_hz: Optional[float] = None
+    reporting_mode: Optional[str] = None
+    wake_up: Optional[bool] = None
+    active: bool = False
+    recent_events: List[DumpsysSensorEvent] = dataclasses.field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "handle": self.handle,
+            "name": self.name,
+            "vendor": self.vendor,
+            "version": self.version,
+            "type_name": self.type_name,
+            "type_id": self.type_id,
+            "sensor_type": self.sensor_type,
+            "max_range": self.max_range,
+            "resolution": self.resolution,
+            "min_delay_us": self.min_delay_us,
+            "max_delay_us": self.max_delay_us,
+            "min_rate_hz": self.min_rate_hz,
+            "max_rate_hz": self.max_rate_hz,
+            "reporting_mode": self.reporting_mode,
+            "wake_up": self.wake_up,
+            "active": self.active,
+            "recent_events": [ev.to_dict() for ev in self.recent_events],
+        }
+
+
+@dataclasses.dataclass
+class DumpsysSensorSnapshot:
+    """Read-only inventory and diagnostic sample snapshot from ``dumpsys sensorservice``."""
+
+    available: bool
+    returncode: Optional[int]
+    error: Optional[str]
+    command: List[str] = dataclasses.field(default_factory=lambda: ["dumpsys", "sensorservice"])
+    sensors: List[DumpsysSensorEntry] = dataclasses.field(default_factory=list)
+    active_sensor_names: List[str] = dataclasses.field(default_factory=list)
+    recent_events: Dict[str, List[DumpsysSensorEvent]] = dataclasses.field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "available": self.available,
+            "returncode": self.returncode,
+            "error": self.error,
+            "command": list(self.command),
+            "sensor_count": len(self.sensors),
+            "active_sensor_names": list(self.active_sensor_names),
+            "sensors": [s.to_dict() for s in self.sensors],
+            "recent_events": {
+                name: [ev.to_dict() for ev in evs]
+                for name, evs in self.recent_events.items()
+            },
+        }
+
+
+# Android primary hardware sensor type mappings (exclude virtual/uncalibrated types)
+ANDROID_PRIMARY_SENSOR_TYPE_MAP: Dict[str, str] = {
+    "android.sensor.accelerometer": "accel",
+    "android.sensor.gyroscope": "gyro",
+    "android.sensor.magnetic_field": "mag",
+    "android.sensor.pressure": "baro",
+}
+
+ANDROID_PRIMARY_SENSOR_TYPE_IDS: Dict[int, str] = {
+    1: "accel",  # TYPE_ACCELEROMETER
+    4: "gyro",   # TYPE_GYROSCOPE
+    2: "mag",    # TYPE_MAGNETIC_FIELD
+    6: "baro",   # TYPE_PRESSURE
+}
+
+_DUMPSYS_SENSOR_HEADER_RE = re.compile(
+    r"^\s*(0x[0-9a-fA-F]+)\)\s+(.+?)\s*\|\s*(.*?)\s*\|\s*ver:\s*(\d+)\s*\|\s*type:\s*([^|(]*?)(?:\((\d+)\))?\s*(?:\||$)"
+)
+_DUMPSYS_ACTIVE_HANDLE_RE = re.compile(
+    r"^\s*(.+?)\s*\(\s*handle\s*=\s*(0x[0-9a-fA-F]+)\b", re.IGNORECASE
+)
+_DUMPSYS_ACTIVE_PREFIX_HANDLE_RE = re.compile(
+    r"^\s*(0x[0-9a-fA-F]+)\)\s+(.+?)(?:\s*\(|$)"
+)
+_DUMPSYS_RECENT_HEADER_RE = re.compile(
+    r"^\s*(.+?):\s*last\s+(\d+)\s+events?\s*$", re.IGNORECASE
+)
+_DUMPSYS_RECENT_EVENT_RE = re.compile(
+    r"^\s*(\d+)\s*\(\s*ts\s*=\s*([^,\s)]+)(?:\s*,\s*wall\s*=\s*([^)\s]+))?\s*\)\s*(.*)$"
+)
+_DUMPSYS_MAX_RANGE_RE = re.compile(
+    r"\bmaxRange\s*[:=]\s*([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)", re.IGNORECASE
+)
+_DUMPSYS_RESOLUTION_RE = re.compile(
+    r"\bresolution\s*[:=]\s*([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)", re.IGNORECASE
+)
+_DUMPSYS_MIN_DELAY_RE = re.compile(
+    r"\bminDelay\s*[:=]\s*(\d+)\s*(?:us)?\b", re.IGNORECASE
+)
+_DUMPSYS_MAX_DELAY_RE = re.compile(
+    r"\bmaxDelay\s*[:=]\s*(\d+)\s*(?:us)?\b", re.IGNORECASE
+)
+_DUMPSYS_MIN_RATE_RE = re.compile(
+    r"\bminRate\s*[:=]\s*([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)\s*Hz\b", re.IGNORECASE
+)
+_DUMPSYS_MAX_RATE_RE = re.compile(
+    r"\bmaxRate\s*[:=]\s*([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)\s*Hz\b", re.IGNORECASE
+)
+_DUMPSYS_REPORTING_MODE_RE = re.compile(
+    r"\b(continuous|on-change|one-shot|special-trigger)\b", re.IGNORECASE
+)
+_MAX_RECENT_EVENTS_PER_SENSOR = 20
+
+
+def classify_android_sensor_type(
+    type_name: Optional[str],
+    type_id: Optional[int],
+    name: str,
+) -> Optional[str]:
+    """Classify an Android sensorservice entry into accel/gyro/mag/baro or None."""
+    norm_type = (type_name or "").strip().lower()
+    if norm_type:
+        if norm_type in ANDROID_PRIMARY_SENSOR_TYPE_MAP:
+            return ANDROID_PRIMARY_SENSOR_TYPE_MAP[norm_type]
+        # Explicit non-primary Android sensor types (uncalibrated, gravity, linear_acceleration,
+        # rotation_vector, proximity, light, etc.) must NOT masquerade as primary hardware slots.
+        if norm_type.startswith("android.sensor."):
+            return None
+    if type_id is not None:
+        if type_id in ANDROID_PRIMARY_SENSOR_TYPE_IDS:
+            return ANDROID_PRIMARY_SENSOR_TYPE_IDS[type_id]
+        # Non-primary standard Android type IDs (< 65536 = SENSOR_TYPE_DEVICE_PRIVATE_BASE)
+        if 0 < type_id < 65536:
+            return None
+    lower_name = (name or "").lower()
+    if "uncalibrated" in lower_name or "linear" in lower_name or "gravity" in lower_name:
+        return None
+    return classify_sensor_name(name)
+
+
+def _normalize_handle(handle: Optional[str]) -> Optional[str]:
+    if not handle:
+        return None
+    try:
+        return f"0x{int(handle, 16):08x}"
+    except ValueError:
+        return handle.strip().lower()
+
+
+def _apply_dumpsys_metadata_line(entry: DumpsysSensorEntry, line: str) -> None:
+    """Extract capability fields from a Sensor List metadata continuation line."""
+    m = _DUMPSYS_MAX_RANGE_RE.search(line)
+    if m:
+        val = _parse_finite_float(m.group(1), allow_str=True)
+        if val is not None and val > 0.0:
+            entry.max_range = val
+
+    m = _DUMPSYS_RESOLUTION_RE.search(line)
+    if m:
+        val = _parse_finite_float(m.group(1), allow_str=True)
+        if val is not None and val > 0.0:
+            entry.resolution = val
+
+    m = _DUMPSYS_MIN_DELAY_RE.search(line)
+    if m:
+        try:
+            entry.min_delay_us = int(m.group(1))
+        except ValueError:
+            pass
+
+    m = _DUMPSYS_MAX_DELAY_RE.search(line)
+    if m:
+        try:
+            entry.max_delay_us = int(m.group(1))
+        except ValueError:
+            pass
+
+    m = _DUMPSYS_MIN_RATE_RE.search(line)
+    if m:
+        val = _parse_finite_float(m.group(1), allow_str=True)
+        if val is not None and val >= 0.0:
+            entry.min_rate_hz = val
+
+    m = _DUMPSYS_MAX_RATE_RE.search(line)
+    if m:
+        val = _parse_finite_float(m.group(1), allow_str=True)
+        if val is not None and val > 0.0:
+            entry.max_rate_hz = val
+
+    m = _DUMPSYS_REPORTING_MODE_RE.search(line)
+    if m and entry.reporting_mode is None:
+        entry.reporting_mode = m.group(1).lower()
+
+    lower = line.lower()
+    if "non-wakeup" in lower:
+        entry.wake_up = False
+    elif re.search(r"\bwakeup\b", lower):
+        entry.wake_up = True
+
+    # Derive min_delay_us <-> max_rate_hz when only one is present (e.g. LineageOS 18.1)
+    if entry.min_delay_us is None and entry.max_rate_hz is not None and entry.max_rate_hz > 0.0:
+        entry.min_delay_us = int(round(1_000_000.0 / entry.max_rate_hz))
+    if entry.max_rate_hz is None and entry.min_delay_us is not None and entry.min_delay_us > 0:
+        entry.max_rate_hz = round(1_000_000.0 / float(entry.min_delay_us), 2)
+    if entry.max_delay_us is None and entry.min_rate_hz is not None and entry.min_rate_hz > 0.0:
+        entry.max_delay_us = int(round(1_000_000.0 / entry.min_rate_hz))
+
+
+def parse_dumpsys_sensorservice(
+    output: str,
+    *,
+    command: Optional[List[str]] = None,
+    returncode: Optional[int] = 0,
+    available: bool = True,
+    error: Optional[str] = None,
+) -> DumpsysSensorSnapshot:
+    """Parse LineageOS 18.1 / Android ``dumpsys sensorservice`` text into structured data."""
+    text = (output or "")[:MAX_DUMPSYS_OUTPUT_BYTES]
+    sensors: List[DumpsysSensorEntry] = []
+    active_handles: set[str] = set()
+    active_names: List[str] = []
+    active_names_set: set[str] = set()
+    recent_events: Dict[str, List[DumpsysSensorEvent]] = {}
+
+    section: str = "header"
+    current_entry: Optional[DumpsysSensorEntry] = None
+    current_recent_sensor: Optional[str] = None
+
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+
+        lower = stripped.lower()
+        if lower.startswith("sensor list:"):
+            section = "sensor_list"
+            current_entry = None
+            current_recent_sensor = None
+            continue
+        if lower.startswith("active sensors:"):
+            section = "active_sensors"
+            current_entry = None
+            current_recent_sensor = None
+            continue
+        if lower.startswith("recent sensor events:"):
+            section = "recent_events"
+            current_entry = None
+            current_recent_sensor = None
+            continue
+        if lower.startswith(
+            (
+                "fusion states",
+                "sensor privacy:",
+                "previous registrations:",
+                "socket buffer size:",
+                "direct connections:",
+                "active connections:",
+                "sensor device:",
+            )
+        ):
+            section = "other"
+            current_entry = None
+            current_recent_sensor = None
+            continue
+
+        if section == "sensor_list":
+            header_m = _DUMPSYS_SENSOR_HEADER_RE.match(raw_line)
+            if header_m:
+                handle_raw = _normalize_handle(header_m.group(1))
+                name = header_m.group(2).strip()
+                vendor = header_m.group(3).strip() or None
+                try:
+                    version: Optional[int] = int(header_m.group(4))
+                except ValueError:
+                    version = None
+                type_name = header_m.group(5).strip() or None
+                type_id: Optional[int] = None
+                if header_m.group(6):
+                    try:
+                        type_id = int(header_m.group(6))
+                    except ValueError:
+                        type_id = None
+                sensor_type = classify_android_sensor_type(type_name, type_id, name)
+                current_entry = DumpsysSensorEntry(
+                    handle=handle_raw,
+                    name=name,
+                    vendor=vendor,
+                    version=version,
+                    type_name=type_name,
+                    type_id=type_id,
+                    sensor_type=sensor_type,
+                )
+                # Also inspect the header line itself in case inline fields exist
+                _apply_dumpsys_metadata_line(current_entry, raw_line)
+                sensors.append(current_entry)
+            elif current_entry is not None and (raw_line.startswith((" ", "\t"))):
+                _apply_dumpsys_metadata_line(current_entry, stripped)
+            continue
+
+        if section == "active_sensors":
+            if lower in ("none", "(none)", "no active sensors"):
+                continue
+            m_handle = _DUMPSYS_ACTIVE_HANDLE_RE.match(raw_line)
+            if m_handle:
+                sname = m_handle.group(1).strip()
+                hnorm = _normalize_handle(m_handle.group(2))
+                if hnorm:
+                    active_handles.add(hnorm)
+                if sname and sname not in active_names_set:
+                    active_names.append(sname)
+                    active_names_set.add(sname)
+                continue
+            m_prefix = _DUMPSYS_ACTIVE_PREFIX_HANDLE_RE.match(raw_line)
+            if m_prefix:
+                hnorm = _normalize_handle(m_prefix.group(1))
+                sname = m_prefix.group(2).strip()
+                if hnorm:
+                    active_handles.add(hnorm)
+                if sname and sname not in active_names_set:
+                    active_names.append(sname)
+                    active_names_set.add(sname)
+                continue
+            continue
+
+        if section == "recent_events":
+            m_hdr = _DUMPSYS_RECENT_HEADER_RE.match(raw_line)
+            if m_hdr:
+                current_recent_sensor = m_hdr.group(1).strip()
+                recent_events.setdefault(current_recent_sensor, [])
+                continue
+            if current_recent_sensor is not None:
+                m_ev = _DUMPSYS_RECENT_EVENT_RE.match(raw_line)
+                if m_ev:
+                    ev_list = recent_events.setdefault(current_recent_sensor, [])
+                    if len(ev_list) >= _MAX_RECENT_EVENTS_PER_SENSOR:
+                        continue
+                    try:
+                        idx: Optional[int] = int(m_ev.group(1))
+                    except ValueError:
+                        idx = None
+                    ts_val = _parse_finite_float(m_ev.group(2), allow_str=True)
+                    wall_time = m_ev.group(3).strip() if m_ev.group(3) else None
+                    raw_vals = m_ev.group(4).strip()
+                    vals: List[float] = []
+                    for tok in raw_vals.split(","):
+                        tok_s = tok.strip()
+                        if not tok_s:
+                            continue
+                        fv = _parse_finite_float(tok_s, allow_str=True)
+                        if fv is not None:
+                            vals.append(fv)
+                    if vals:
+                        ev_list.append(
+                            DumpsysSensorEvent(
+                                sensor_name=current_recent_sensor,
+                                sensor_type=None,
+                                index=idx,
+                                ts_s=ts_val,
+                                wall_time=wall_time,
+                                values=vals,
+                                unit=None,
+                            )
+                        )
+
+    # Link active status and recent events back onto sensor entries
+    by_name: Dict[str, DumpsysSensorEntry] = {}
+    for entry in sensors:
+        if (entry.handle and entry.handle in active_handles) or (
+            entry.name in active_names_set
+        ):
+            entry.active = True
+        if entry.name not in by_name:
+            by_name[entry.name] = entry
+
+    for sname, ev_list in recent_events.items():
+        matched = by_name.get(sname)
+        stype = matched.sensor_type if matched is not None else classify_sensor_name(sname)
+        unit = SENSOR_UNITS.get(stype) if stype else None
+        for ev in ev_list:
+            ev.sensor_type = stype
+            ev.unit = unit
+        if matched is not None:
+            matched.recent_events = list(ev_list)
+
+    return DumpsysSensorSnapshot(
+        available=available,
+        returncode=returncode,
+        error=error,
+        command=list(command) if command is not None else ["dumpsys", "sensorservice"],
+        sensors=sensors,
+        active_sensor_names=active_names,
+        recent_events=recent_events,
+    )
+
+
+def _resolve_dumpsys_binary(dumpsys_bin: Optional[str] = None) -> str:
+    """Resolve the Android ``dumpsys`` binary path, defaulting to ``dumpsys``."""
+    if dumpsys_bin:
+        return dumpsys_bin
+    found = shutil.which("dumpsys")
+    if found:
+        return found
+    for candidate in ("/system/bin/dumpsys", "/system/xbin/dumpsys"):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return "dumpsys"
+
+
+def run_dumpsys_sensorservice(
+    timeout_s: float = DEFAULT_DUMPSYS_TIMEOUT_SEC,
+    *,
+    runner: Optional[Callable[[List[str], float], Tuple[int, str, str]]] = None,
+    dumpsys_bin: Optional[str] = None,
+) -> DumpsysSensorSnapshot:
+    """Run ``dumpsys sensorservice`` safely with a short timeout and parse its output."""
+    validated_timeout = require_bounded_float(
+        timeout_s, "dumpsys_timeout_s", min_value=0.1, clamp=True
+    )
+    cmd = [_resolve_dumpsys_binary(dumpsys_bin), "sensorservice"]
+
+    if runner is not None:
+        try:
+            rc, stdout, stderr = runner(cmd, validated_timeout)
+        except FileNotFoundError:
+            return DumpsysSensorSnapshot(
+                available=False,
+                returncode=None,
+                error="dumpsys_not_found",
+                command=cmd,
+            )
+        except subprocess.TimeoutExpired:
+            return DumpsysSensorSnapshot(
+                available=False,
+                returncode=None,
+                error="dumpsys_timeout",
+                command=cmd,
+            )
+        except OSError as exc:
+            return DumpsysSensorSnapshot(
+                available=False,
+                returncode=None,
+                error=f"dumpsys_os_error:{exc}",
+                command=cmd,
+            )
+        except Exception as exc:
+            return DumpsysSensorSnapshot(
+                available=False,
+                returncode=None,
+                error=f"dumpsys_runner_error:{exc}",
+                command=cmd,
+            )
+    else:
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=validated_timeout,
+                check=False,
+            )
+            rc, stdout, stderr = proc.returncode, proc.stdout, proc.stderr
+        except FileNotFoundError:
+            return DumpsysSensorSnapshot(
+                available=False,
+                returncode=None,
+                error="dumpsys_not_found",
+                command=cmd,
+            )
+        except subprocess.TimeoutExpired:
+            return DumpsysSensorSnapshot(
+                available=False,
+                returncode=None,
+                error="dumpsys_timeout",
+                command=cmd,
+            )
+        except OSError as exc:
+            return DumpsysSensorSnapshot(
+                available=False,
+                returncode=None,
+                error=f"dumpsys_os_error:{exc}",
+                command=cmd,
+            )
+
+    if rc != 0:
+        err_msg = (stderr or f"exit_code_{rc}").strip()[:200]
+        return parse_dumpsys_sensorservice(
+            stdout or "",
+            command=cmd,
+            returncode=rc,
+            available=False,
+            error=err_msg,
+        )
+
+    return parse_dumpsys_sensorservice(
+        stdout or "",
+        command=cmd,
+        returncode=0,
+        available=True,
+        error=None,
+    )
+
+
+def _select_dumpsys_sensors_by_type(
+    snapshot: DumpsysSensorSnapshot,
+) -> Dict[str, DumpsysSensorEntry]:
+    """Select the best representative dumpsys sensor per canonical sensor type."""
+    selected: Dict[str, Tuple[Tuple[int, int, int, int], DumpsysSensorEntry]] = {}
+    for idx, entry in enumerate(snapshot.sensors):
+        stype = entry.sensor_type
+        if stype not in SENSOR_TYPES:
+            continue
+        is_exact_android_type = 0 if (
+            (entry.type_name or "").strip().lower() in ANDROID_PRIMARY_SENSOR_TYPE_MAP
+            or (entry.type_id in ANDROID_PRIMARY_SENSOR_TYPE_IDS)
+        ) else 1
+        is_wakeup = 1 if entry.wake_up is True else 0
+        is_inactive = 0 if entry.active else 1
+        rank = (is_exact_android_type, is_wakeup, is_inactive, idx)
+        prev = selected.get(stype)
+        if prev is None or rank < prev[0]:
+            selected[stype] = (rank, entry)
+    return {stype: pair[1] for stype, pair in selected.items()}
+
+
+def _dumpsys_descriptor_for_sensor(
+    stype: str,
+    entry: DumpsysSensorEntry,
+    *,
+    unit: str,
+    overrides: Dict[str, float],
+) -> SensorDescriptor:
+    if stype in overrides:
+        scale = overrides[stype]
+        scale_src = "override"
+    elif entry.resolution is not None and entry.resolution > 0.0:
+        scale = entry.resolution
+        scale_src = "dumpsys_resolution"
+    else:
+        scale = 1.0
+        scale_src = "dumpsys_sensorservice"
+    return SensorDescriptor(
+        sensor_type=stype,
+        status=STATUS_STANDBY_SENSOR_BRIDGE_REQUIRED,
+        source_kind="dumpsys_sensorservice",
+        device_name=entry.name,
+        evdev_path=None,
+        sysfs_enable_path=None,
+        iio_node=None,
+        scale=scale,
+        scale_source=scale_src,
+        offset=0.0,
+        unit=unit,
+        bridge_path=None,
+        dumpsys_sensor=entry,
+    )
+
+
+@dataclasses.dataclass
 class SensorDescriptor:
     sensor_type: str
     status: str
-    source_kind: str  # "evdev", "iio", "android_bridge", "none"
+    source_kind: str  # "evdev", "iio", "android_bridge", "dumpsys_sensorservice", "none"
     device_name: Optional[str]
     evdev_path: Optional[str]
     sysfs_enable_path: Optional[str]
@@ -1069,6 +1669,7 @@ class SensorDescriptor:
     offset: float
     unit: str
     bridge_path: Optional[str] = None
+    dumpsys_sensor: Optional[DumpsysSensorEntry] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -1080,6 +1681,7 @@ class SensorDescriptor:
             "sysfs_enable_path": self.sysfs_enable_path,
             "iio_device_path": self.iio_node.path if self.iio_node else None,
             "bridge_path": self.bridge_path,
+            "dumpsys_sensor": self.dumpsys_sensor.to_dict() if self.dumpsys_sensor else None,
             "scale": self.scale,
             "scale_source": self.scale_source,
             "offset": self.offset,
@@ -1096,12 +1698,14 @@ class HardwareInventory:
     sysfs_sensor_nodes: List[SysfsSensorNode]
     iio_devices: List[IioSensorNode]
     bridge: Optional[BridgeSnapshot] = None
+    dumpsys: Optional[DumpsysSensorSnapshot] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "ts": self.ts,
             "sysfs": self.sysfs.to_dict(),
             "android_bridge": self.bridge.to_dict() if self.bridge else None,
+            "dumpsys_sensorservice": self.dumpsys.to_dict() if self.dumpsys else None,
             "sensors": {k: v.to_dict() for k, v in self.sensors.items()},
             "discovered_input_devices": [d.to_dict() for d in self.input_devices],
             "discovered_sysfs_sensors": [s.to_dict() for s in self.sysfs_sensor_nodes],
@@ -1180,14 +1784,20 @@ def probe_hardware(
     bridge_stale_sec: float = DEFAULT_BRIDGE_STALE_SEC,
     backend_mode: str = "auto",
     now: Optional[float] = None,
+    dumpsys_timeout_s: float = DEFAULT_DUMPSYS_TIMEOUT_SEC,
+    enable_dumpsys_fallback: bool = True,
+    dumpsys_runner: Optional[Callable[[List[str], float], Tuple[int, str, str]]] = None,
 ) -> HardwareInventory:
-    """Run full hardware feasibility probe across /sys, IIO, evdev, and Android bridge."""
+    """Run full hardware feasibility probe across /sys, IIO, evdev, Android bridge, and dumpsys."""
     mode = (backend_mode or "auto").strip().lower()
     if mode not in ("auto", "sysfs", "bridge"):
         raise ValueError(f"Unsupported backend_mode: {backend_mode!r}")
 
     validated_bridge_stale_sec = require_bounded_float(
         bridge_stale_sec, "bridge_stale_sec", min_value=0.1, clamp=True
+    )
+    validated_dumpsys_timeout_s = require_bounded_float(
+        dumpsys_timeout_s, "dumpsys_timeout_s", min_value=0.1, clamp=True
     )
     validated_now = (
         require_finite_float(now, "now") if now is not None else None
@@ -1226,6 +1836,31 @@ def probe_hardware(
         if inode.sensor_type not in iio_by_type:
             iio_by_type[inode.sensor_type] = inode
 
+    # Invoke read-only dumpsys sensorservice fallback when /sys or IIO nodes are absent
+    # and the Android SensorManager bridge is not yet active.
+    dumpsys_snap: Optional[DumpsysSensorSnapshot] = None
+    dumpsys_by_type: Dict[str, DumpsysSensorEntry] = {}
+    bridge_active = (
+        bridge_snap is not None and bridge_snap.status != STATUS_STANDBY_BRIDGE_MISSING
+    )
+    if (
+        mode == "auto"
+        and enable_dumpsys_fallback
+        and not bridge_active
+        and (not sysfs_status.mounted or not iio_devices)
+    ):
+        needs_fallback = (not sysfs_status.mounted) or any(
+            (stype not in iio_by_type) and (stype not in evdev_by_type)
+            for stype in SENSOR_TYPES
+        )
+        if needs_fallback:
+            dumpsys_snap = run_dumpsys_sensorservice(
+                timeout_s=validated_dumpsys_timeout_s,
+                runner=dumpsys_runner,
+            )
+            if dumpsys_snap.available:
+                dumpsys_by_type = _select_dumpsys_sensors_by_type(dumpsys_snap)
+
     sensors: Dict[str, SensorDescriptor] = {}
     for stype in SENSOR_TYPES:
         unit = SENSOR_UNITS[stype]
@@ -1236,6 +1871,7 @@ def probe_hardware(
         ev_entry = evdev_by_type.get(stype)
         sf_node = sysfs_by_type.get(stype)
         ii_node = iio_by_type.get(stype)
+        ds_entry = dumpsys_by_type.get(stype)
 
         if not sysfs_status.mounted:
             # Prefer Android SensorManager bridge when active, or surface bridge stale/invalid
@@ -1244,7 +1880,13 @@ def probe_hardware(
                     stype, bridge_snap, unit=unit
                 )
                 continue
-            # Chroot /sys unmounted and no bridge: report STANDBY_SYSFS_UNAVAILABLE explicitly
+            # Fall back to dumpsys sensorservice inventory when reachable (read-only)
+            if ds_entry is not None:
+                sensors[stype] = _dumpsys_descriptor_for_sensor(
+                    stype, ds_entry, unit=unit, overrides=overrides
+                )
+                continue
+            # Chroot /sys unmounted and no bridge/dumpsys: report STANDBY_SYSFS_UNAVAILABLE explicitly
             sensors[stype] = SensorDescriptor(
                 sensor_type=stype,
                 status=STATUS_STANDBY_SYSFS_UNAVAILABLE,
@@ -1327,7 +1969,14 @@ def probe_hardware(
             sensors[stype] = _bridge_descriptor_for_sensor(stype, bridge_snap, unit=unit)
             continue
 
-        # No evdev, IIO, or bridge channels found
+        # Fall back to dumpsys sensorservice inventory when reachable (read-only)
+        if ds_entry is not None:
+            sensors[stype] = _dumpsys_descriptor_for_sensor(
+                stype, ds_entry, unit=unit, overrides=overrides
+            )
+            continue
+
+        # No evdev, IIO, bridge, or dumpsys channels found
         sensors[stype] = SensorDescriptor(
             sensor_type=stype,
             status=STATUS_STANDBY_NO_HARDWARE,
@@ -1350,6 +1999,7 @@ def probe_hardware(
         sysfs_sensor_nodes=sysfs_nodes,
         iio_devices=iio_devices,
         bridge=bridge_snap,
+        dumpsys=dumpsys_snap,
     )
 
 
