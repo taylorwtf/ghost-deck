@@ -39,6 +39,7 @@ if __package__ in (None, ""):  # pragma: no cover - direct script execution
         lab_runtime_dir,
     )
     from deck.lab.mainline_probe.artifacts import validate_all_offline_artifacts
+    from deck.lab.mainline_probe.downstream_dts_extractor import extract_from_downstream_dts
     from deck.lab.mainline_probe.feasibility_matrix import build_feasibility_matrix
     from deck.lab.mainline_probe.lte_parity_gate import (
         evaluate_lte_parity,
@@ -63,6 +64,7 @@ else:
         lab_runtime_dir,
     )
     from .artifacts import validate_all_offline_artifacts
+    from .downstream_dts_extractor import extract_from_downstream_dts
     from .feasibility_matrix import build_feasibility_matrix
     from .lte_parity_gate import evaluate_lte_parity, load_qmi_observation_file
     from .ram_boot import detect_fastboot_devices, run_ram_boot
@@ -151,6 +153,11 @@ def execute_probe(
     allow_qmi_only_waiver: bool = False,
     dts_path: Optional[str] = None,
     panel_manifest_path: Optional[str] = None,
+    kernel_dts_dir: Optional[str] = None,
+    cpp_bin: str = "cpp",
+    dtc_bin: str = "dtc",
+    downstream_dts_path: Optional[str] = None,
+    output_manifest_path: Optional[str] = None,
     runner: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
     """Run one mainline_probe action with opt-in gating, flock, and bounded JSONL logging."""
@@ -186,6 +193,10 @@ def execute_probe(
             artifacts = validate_all_offline_artifacts(
                 dts_path=dts_path,
                 manifest_path=panel_manifest_path,
+                kernel_dts_dir=kernel_dts_dir,
+                cpp_bin=cpp_bin,
+                dtc_bin=dtc_bin,
+                runner=runner,
             )
             payload: Dict[str, Any] = {
                 "module": MODULE_NAME,
@@ -195,6 +206,31 @@ def execute_probe(
                 "reason": "OK" if artifacts["valid"] else FAIL_ARTIFACT_VALIDATION,
                 "artifacts": artifacts,
             }
+        elif action == "extract":
+            if not downstream_dts_path:
+                payload = {
+                    "module": MODULE_NAME,
+                    "action": action,
+                    "timestamp": ts,
+                    "status": STATUS_FAIL,
+                    "reason": FAIL_ARTIFACT_VALIDATION,
+                    "detail": "Missing required --downstream-dts path for extract action.",
+                }
+            else:
+                ext_res = extract_from_downstream_dts(
+                    downstream_dts_path,
+                    panel_manifest_path=panel_manifest_path,
+                    output_manifest_path=output_manifest_path,
+                    board_dts_path=dts_path,
+                )
+                payload = {
+                    "module": MODULE_NAME,
+                    "action": action,
+                    "timestamp": ts,
+                    "status": STATUS_OK if ext_res.get("ok") else STATUS_FAIL,
+                    "reason": "OK" if ext_res.get("ok") else FAIL_ARTIFACT_VALIDATION,
+                    "extraction": ext_res,
+                }
         elif action == "ram-boot":
             boot_res = run_ram_boot(
                 image_path=image_path,
@@ -259,6 +295,10 @@ def execute_probe(
             artifacts = validate_all_offline_artifacts(
                 dts_path=dts_path,
                 manifest_path=panel_manifest_path,
+                kernel_dts_dir=kernel_dts_dir,
+                cpp_bin=cpp_bin,
+                dtc_bin=dtc_bin,
+                runner=runner,
             )
             fb_res = detect_fastboot_devices(
                 fastboot_bin=fastboot_bin,
@@ -359,6 +399,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_val.add_argument("--runtime-dir", default=argparse.SUPPRESS, help=runtime_dir_help)
     p_val.add_argument("--dts", default=None)
     p_val.add_argument("--panel-manifest", default=None)
+    p_val.add_argument(
+        "--kernel-dts-dir",
+        default=None,
+        help="Optional local Linux kernel DTS include tree to run cpp + dtc compilation checks.",
+    )
+    p_val.add_argument("--cpp-bin", default="cpp", help="C preprocessor binary for optional dtc check.")
+    p_val.add_argument("--dtc-bin", default="dtc", help="Device Tree Compiler binary for optional dtc check.")
+
+    p_ext = sub.add_parser(
+        "extract",
+        help="Extract NT51021B panel manifest fields from a decompiled downstream DTS dump.",
+    )
+    p_ext.add_argument("--runtime-dir", default=argparse.SUPPRESS, help=runtime_dir_help)
+    p_ext.add_argument(
+        "--downstream-dts",
+        required=True,
+        help="Path to decompiled downstream DTS text file (from dtc -I fs -O dts).",
+    )
+    p_ext.add_argument("--panel-manifest", default=None, help="Optional base panel manifest JSON path.")
+    p_ext.add_argument("--output", default=None, help="Optional output JSON path for extracted manifest.")
+    p_ext.add_argument("--dts", default=None, help="Optional board DTS path for UNVERIFIED marker audit.")
 
     p_boot = sub.add_parser("ram-boot", help="Verify SHA-256 and RAM-boot an image via fastboot boot.")
     p_boot.add_argument("--runtime-dir", default=argparse.SUPPRESS, help=runtime_dir_help)
@@ -408,6 +469,11 @@ def main(
         allow_qmi_only_waiver=bool(getattr(args, "allow_qmi_only_waiver", False)),
         dts_path=getattr(args, "dts", None),
         panel_manifest_path=getattr(args, "panel_manifest", None),
+        kernel_dts_dir=getattr(args, "kernel_dts_dir", None),
+        cpp_bin=getattr(args, "cpp_bin", "cpp"),
+        dtc_bin=getattr(args, "dtc_bin", "dtc"),
+        downstream_dts_path=getattr(args, "downstream_dts", None),
+        output_manifest_path=getattr(args, "output", None),
     )
 
     print(json.dumps(result, indent=2, sort_keys=True))

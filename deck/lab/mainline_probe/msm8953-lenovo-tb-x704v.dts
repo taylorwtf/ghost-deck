@@ -52,6 +52,24 @@
 		#size-cells = <2>;
 		ranges;
 
+		/* UNVERIFIED: confirm MPSS modem reserved region from downstream TB-X704V DTB */
+		mpss_mem: mpss@86800000 {
+			reg = <0x0 0x86800000 0x0 0x05800000>;
+			no-map;
+		};
+
+		/* UNVERIFIED: confirm WCNSS Wi-Fi/BT reserved region from downstream TB-X704V DTB */
+		wcnss_mem: wcnss@8c000000 {
+			reg = <0x0 0x8c000000 0x0 0x00700000>;
+			no-map;
+		};
+
+		/* UNVERIFIED: confirm Adreno 506 zap-shader reserved region from downstream TB-X704V DTB */
+		gpu_mem: gpu@8f500000 {
+			reg = <0x0 0x8f500000 0x0 0x00200000>;
+			no-map;
+		};
+
 		/* UNVERIFIED: confirm ramoops/pstore address on TB-X704V */
 		ramoops@9ff00000 {
 			compatible = "ramoops";
@@ -77,25 +95,56 @@
 		};
 	};
 
-	/* UNVERIFIED: confirm fixed regulators (panel AVDD/AVEE, touch VDD) from downstream DTB */
+	/*
+	 * UNVERIFIED: confirm panel AVDD (+5.5V) / AVEE (-5.5V) bias regulators
+	 * from downstream TB-X704V DTB (PMI8950 LAB/IBB vs external I2C bias IC).
+	 * VSN/AVEE is a negative -5.5V rail and must NOT be modeled as a positive
+	 * +5.5V regulator-fixed node.
+	 */
 	reg_lcd_vsp: regulator-lcd-vsp {
 		compatible = "regulator-fixed";
 		regulator-name = "lcd_vsp";
 		regulator-min-microvolt = <5500000>;
 		regulator-max-microvolt = <5500000>;
-		/* UNVERIFIED: placeholder GPIO from kuntao reference */
+		/* UNVERIFIED: placeholder GPIO from kuntao reference; may move to PMI8950 LAB */
 		gpio = <&tlmm 94 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
 	};
 
-	reg_lcd_vsn: regulator-lcd-vsn {
-		compatible = "regulator-fixed";
-		regulator-name = "lcd_vsn";
-		regulator-min-microvolt = <5500000>;
-		regulator-max-microvolt = <5500000>;
-		/* UNVERIFIED: placeholder GPIO from kuntao reference */
-		gpio = <&tlmm 95 GPIO_ACTIVE_HIGH>;
-		enable-active-high;
+	/*
+	 * PMI8950 LAB/IBB inverting buck-boost placeholder for negative AVEE (-5.5V).
+	 * UNVERIFIED: confirm PMI8950 IBB vs external I2C negative bias IC in downstream DTB.
+	 */
+	labibb {
+		compatible = "qcom,pmi8950-lab-ibb-regulator";
+
+		reg_lcd_vsn: ibb {
+			regulator-name = "lcd_vsn_avee";
+			/* Negative AVEE rail (-5.5V nominal inverting buck-boost magnitude) */
+			regulator-min-microvolt = <4600000>;
+			regulator-max-microvolt = <6000000>;
+			qcom,discharge-resistor-kohms = <300>;
+		};
+	};
+
+	/*
+	 * Display backlight controller placeholder.
+	 * UNVERIFIED: confirm PMI8950 WLED vs external I2C/PWM/GPIO backlight controller
+	 * in downstream TB-X704V DTB.
+	 */
+	panel_backlight: backlight {
+		compatible = "gpio-backlight";
+		gpios = <&tlmm 93 GPIO_ACTIVE_HIGH>; /* UNVERIFIED: placeholder backlight enable GPIO */
+		default-on;
+	};
+
+	/*
+	 * USB OTG / VBUS extcon placeholder.
+	 * UNVERIFIED: confirm PMI8950 USBIN extcon vs GPIO VBUS/ID detection on TB-X704V.
+	 */
+	usb_extcon: extcon-usb-gpio {
+		compatible = "linux,extcon-usb-gpio";
+		id-gpios = <&tlmm 134 GPIO_ACTIVE_HIGH>; /* UNVERIFIED: placeholder USB ID GPIO */
 	};
 };
 
@@ -139,6 +188,12 @@
  * Adreno 506 GPU + ZAP shader PIL firmware.
  * VERIFIED: a506_zap.mdt, a506_zap.b00, a506_zap.b01, a506_zap.b02 exist in
  *           /firmware/image and are integrity-checked by boot/10-a506-zap-pil.sh:L1-L27.
+ * PIL-SQUASHER WORKFLOW: Mainline msm DRM loads a single squashed ELF .mbn
+ *           (qcom/msm8953/a506_zap.mbn) rather than split PIL segments. Operators
+ *           must stage the squashed blob locally during a maintenance window using:
+ *             pil-squasher a506_zap.mbn /firmware/image/a506_zap.mdt
+ *           and install it under /lib/firmware/qcom/msm8953/a506_zap.mbn.
+ *           Never commit split segments or squashed .mbn blobs to Git.
  * UNVERIFIED: Mainline msm DRM + Adreno 506 zap-shader loading on Linux 7.3.0
  *             requires on-device RAM-boot dmesg verification.
  */
@@ -147,8 +202,22 @@
 
 	zap-shader {
 		memory-region = <&gpu_mem>;
-		firmware-name = "qcom/msm8953/a506_zap.mbn"; /* VERIFIED source: /firmware/image/a506_zap.{mdt,b00,b01,b02} */
+		firmware-name = "qcom/msm8953/a506_zap.mbn"; /* VERIFIED source: /firmware/image/a506_zap.{mdt,b00,b01,b02} via pil-squasher */
 	};
+};
+
+/*
+ * Modem Peripheral Subsystem (MPSS) remoteproc for LTE QMI/QRTR/SMD bring-up.
+ * Required to unblock the mandatory live LTE QMI parity graduation gate in
+ * deck/lab/mainline_probe/feasibility_matrix.py:L160-L166.
+ * UNVERIFIED: Confirm mpss_mem address, modem firmware paths (squashed mba.mbn
+ *             and modem.mbn via pil-squasher from /firmware/image), QRTR/SMD
+ *             IPC channel readiness, and QMI service enumeration on TB-X704V.
+ */
+&mpss {
+	status = "okay";
+	memory-region = <&mpss_mem>;
+	firmware-name = "qcom/msm8953/mba.mbn", "qcom/msm8953/modem.mbn"; /* UNVERIFIED: stage locally via pil-squasher */
 };
 
 /*
@@ -171,9 +240,10 @@
 		compatible = "lenovo,tb-x704v-nt51021b"; /* UNVERIFIED: draft compatible for generator output */
 		reg = <0>;
 
-		/* UNVERIFIED: confirm panel power rails and reset GPIO on-device */
+		/* UNVERIFIED: confirm panel power rails, backlight phandle, and reset GPIO on-device */
 		vsp-supply = <&reg_lcd_vsp>;
 		vsn-supply = <&reg_lcd_vsn>;
+		backlight = <&panel_backlight>; /* UNVERIFIED: confirm WLED vs GPIO/PWM backlight controller */
 		reset-gpios = <&tlmm 61 GPIO_ACTIVE_LOW>; /* UNVERIFIED: placeholder GPIO 61 */
 
 		pinctrl-0 = <&panel_reset_default>;
@@ -209,15 +279,35 @@
 };
 
 /*
+ * External microSD card slot (SDHC2, aliased as mmc1).
+ * UNVERIFIED: regulator rails, card-detect GPIO, and pinctrl from downstream DTB.
+ */
+&sdhc_2 {
+	status = "okay";
+	vmmc-supply = <&pm8953_l11>; /* UNVERIFIED: confirm microSD vmmc rail */
+	vqmmc-supply = <&pm8953_l12>; /* UNVERIFIED: confirm microSD vqmmc rail */
+	cd-gpios = <&tlmm 133 GPIO_ACTIVE_LOW>; /* UNVERIFIED: placeholder CD GPIO */
+};
+
+/*
  * USB OTG / gadget console for RAM-boot verification.
- * UNVERIFIED: PMI8950 extcon / VBUS detection wiring on TB-X704V.
+ * UNVERIFIED: PMI8950 extcon / VBUS detection and HS PHY supplies on TB-X704V.
  */
 &usb3 {
 	status = "okay";
+	extcon = <&usb_extcon>; /* UNVERIFIED: confirm extcon phandle (pmi8950_usbin vs extcon-usb-gpio) */
 };
 
 &usb3_dwc3 {
 	dr_mode = "peripheral";
+	extcon = <&usb_extcon>; /* UNVERIFIED: confirm extcon phandle for DWC3 peripheral VBUS */
+};
+
+&usb_hs_phy {
+	status = "okay";
+	vdd-supply = <&pm8953_l3>; /* UNVERIFIED: confirm USB HS PHY core supply */
+	vdda-pll-supply = <&pm8953_l7>; /* UNVERIFIED: confirm USB HS PHY PLL supply */
+	vdda-phy-dpdm-supply = <&pm8953_l13>; /* UNVERIFIED: confirm USB HS PHY DP/DM supply */
 };
 
 /*
@@ -227,6 +317,7 @@
  */
 &wcnss {
 	status = "okay";
+	memory-region = <&wcnss_mem>;
 	vddpx-supply = <&pm8953_l5>; /* UNVERIFIED: confirm WCNSS rails */
 	vddxo-supply = <&pm8953_l7>;
 	vddrf-supply = <&pm8953_l9>;
@@ -286,6 +377,21 @@
 		pm8953_l10: l10 {
 			regulator-min-microvolt = <2800000>;
 			regulator-max-microvolt = <3000000>;
+		};
+
+		pm8953_l11: l11 {
+			regulator-min-microvolt = <2950000>;
+			regulator-max-microvolt = <2950000>;
+		};
+
+		pm8953_l12: l12 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <2950000>;
+		};
+
+		pm8953_l13: l13 {
+			regulator-min-microvolt = <3075000>;
+			regulator-max-microvolt = <3125000>;
 		};
 
 		pm8953_l19: l19 {

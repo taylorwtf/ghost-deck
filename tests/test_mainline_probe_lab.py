@@ -22,6 +22,7 @@ if str(REPO_ROOT) not in sys.path:
 from deck.lab import mainline_probe as pkg
 from deck.lab.mainline_probe import (
     artifacts,
+    downstream_dts_extractor,
     feasibility_matrix,
     lte_parity_gate,
     probe,
@@ -556,16 +557,110 @@ class TestOfflineDtsAndManifestValidation(unittest.TestCase):
 / {
     model = "Lenovo Tab 4 10 Plus (TB-X704V)";
     compatible = "lenovo,tb-x704v", "qcom,msm8953";
-    a506_zap_ref = "a506_zap";
-    touch = "goodix";
-    panel = "nt51021b";
-    wifi = "wcn3680";
+
+    reserved-memory {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+
+        mpss_mem: mpss@86800000 {
+            reg = <0x0 0x86800000 0x0 0x05800000>;
+            no-map;
+        };
+
+        wcnss_mem: wcnss@8c000000 {
+            reg = <0x0 0x8c000000 0x0 0x00700000>;
+            no-map;
+        };
+
+        gpu_mem: gpu@8f500000 {
+            reg = <0x0 0x8f500000 0x0 0x00200000>;
+            no-map;
+        };
+    };
+
+    panel_backlight: backlight {
+        compatible = "gpio-backlight";
+    };
+
+    usb_extcon: extcon-usb-gpio {
+        compatible = "linux,extcon-usb-gpio";
+    };
+
+    labibb {
+        compatible = "qcom,pmi8950-lab-ibb-regulator";
+        reg_lcd_vsn: ibb {
+            regulator-min-microvolt = <4600000>;
+            regulator-max-microvolt = <6000000>;
+        };
+    };
+};
+
+&blsp_i2c3 {
+    status = "okay";
+    touchscreen@5d {
+        compatible = "goodix,gt911";
+        reg = <0x5d>;
+    };
+};
+
+&gpu {
+    status = "okay";
+    zap-shader {
+        memory-region = <&gpu_mem>;
+        firmware-name = "qcom/msm8953/a506_zap.mbn";
+    };
+};
+
+&mpss {
+    status = "okay";
+    memory-region = <&mpss_mem>;
+};
+
+&mdss_dsi0 {
+    status = "okay";
+    panel@0 {
+        compatible = "lenovo,tb-x704v-nt51021b";
+        reg = <0>;
+        vsn-supply = <&reg_lcd_vsn>;
+        backlight = <&panel_backlight>;
+    };
+};
+
+&usb3 {
+    status = "okay";
+    extcon = <&usb_extcon>;
+};
+
+&usb_hs_phy {
+    status = "okay";
+    vdd-supply = <&pm8953_l3>;
+    vdda-pll-supply = <&pm8953_l7>;
+    vdda-phy-dpdm-supply = <&pm8953_l13>;
+};
+
+&wcnss {
+    status = "okay";
+    memory-region = <&wcnss_mem>;
+};
+
+&wcnss_iris {
+    compatible = "qcom,wcn3680";
+};
+
+&rpm_requests {
+    regulators-0 {
+        pm8953_l3: l3 { regulator-min-microvolt = <925000>; regulator-max-microvolt = <925000>; };
+        pm8953_l7: l7 { regulator-min-microvolt = <1800000>; regulator-max-microvolt = <1900000>; };
+        pm8953_l13: l13 { regulator-min-microvolt = <3075000>; regulator-max-microvolt = <3125000>; };
+    };
 };
 """,
             encoding="utf-8",
         )
         res = artifacts.validate_dts_draft(graduated_dts)
         self.assertTrue(res["valid"], msg=f"Unexpected DTS errors: {res['errors']}")
+        self.assertFalse(res["dtc_checked"])
         self.assertEqual(res["warnings"], [])
         self.assertEqual(res["metrics"]["unverified_markers"], 0)
         self.assertEqual(res["metrics"]["verified_markers"], 2)
@@ -1977,6 +2072,421 @@ class TestFeasibilityMatrixAndIsolation(unittest.TestCase):
                     forbidden_exts,
                     msg=f"Proprietary/binary artifact must never be committed: {path}",
                 )
+
+
+class TestDtsSemanticValidationAndDownstreamExtractor(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="mainline_semantic_test_")
+        self.repo_dts_text = pkg.DTS_DRAFT_PATH.read_text(encoding="utf-8")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _write_dts(self, name: str, content: str) -> Path:
+        p = Path(self.tmpdir) / name
+        p.write_text(content, encoding="utf-8")
+        return p
+
+    def test_repo_dts_and_all_artifacts_pass_semantic_validation_offline(self) -> None:
+        res = artifacts.validate_all_offline_artifacts()
+        self.assertTrue(res["valid"], msg=f"Errors: {res}")
+        self.assertEqual(res["dts"]["errors"], [])
+        self.assertFalse(res["dts"]["dtc_checked"])
+        self.assertEqual(res["dts"]["dtc"]["reason"], "offline_no_kernel_dts_dir")
+        self.assertGreaterEqual(res["dts"]["metrics"]["local_labels"], 20)
+        self.assertGreaterEqual(res["dts"]["metrics"]["phandle_refs"], 30)
+        self.assertEqual(res["dts"]["metrics"]["aliases"], 3)
+
+    def test_validator_rejects_previous_broken_dts_with_specific_errors(self) -> None:
+        broken_dts = """// SPDX-License-Identifier: GPL-2.0-only
+/* VERIFIED: a506_zap PIL blobs */
+/* VERIFIED: goodix-ts input */
+/dts-v1/;
+#include "msm8953.dtsi"
+#include "pm8953.dtsi"
+#include "pmi8950.dtsi"
+
+/ {
+    model = "Lenovo Tab 4 10 Plus (TB-X704V)";
+    compatible = "lenovo,tb-x704v", "qcom,msm8953";
+
+    aliases {
+        serial0 = &blsp1_uart0;
+        mmc0 = &sdhc_1;
+        mmc1 = &sdhc_2;
+    };
+
+    reserved-memory {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+        ramoops@9ff00000 {
+            compatible = "ramoops";
+            reg = <0x0 0x9ff00000 0x0 0x00100000>;
+        };
+    };
+
+    reg_lcd_vsp: regulator-lcd-vsp {
+        compatible = "regulator-fixed";
+        regulator-min-microvolt = <5500000>;
+        regulator-max-microvolt = <5500000>;
+    };
+
+    reg_lcd_vsn: regulator-lcd-vsn {
+        compatible = "regulator-fixed";
+        regulator-name = "lcd_vsn";
+        regulator-min-microvolt = <5500000>;
+        regulator-max-microvolt = <5500000>;
+    };
+};
+
+&blsp1_uart0 { status = "okay"; };
+&sdhc_1 { status = "okay"; };
+
+&blsp_i2c3 {
+    status = "okay";
+    touchscreen@5d {
+        compatible = "goodix,gt911";
+        reg = <0x5d>;
+    };
+};
+
+&gpu {
+    status = "okay";
+    zap-shader {
+        memory-region = <&gpu_mem>;
+        firmware-name = "qcom/msm8953/a506_zap.mbn";
+    };
+};
+
+&mdss_dsi0 {
+    status = "okay";
+    panel@0 {
+        compatible = "lenovo,tb-x704v-nt51021b";
+        reg = <0>;
+        vsp-supply = <&reg_lcd_vsp>;
+        vsn-supply = <&reg_lcd_vsn>;
+    };
+};
+
+&usb3 { status = "okay"; };
+&usb3_dwc3 { dr_mode = "peripheral"; };
+&wcnss { status = "okay"; };
+&wcnss_iris { compatible = "qcom,wcn3680"; };
+"""
+        path = self._write_dts("previous_broken.dts", broken_dts)
+        res = artifacts.validate_dts_draft(path)
+        self.assertFalse(res["valid"])
+        joined = "\n".join(res["errors"])
+        self.assertIn("gpu_mem", joined)
+        self.assertIn("mpss_mem", joined)
+        self.assertIn("wcnss_mem", joined)
+        self.assertIn("&mpss", joined)
+        self.assertIn("backlight", joined)
+        self.assertIn("&usb_hs_phy", joined)
+        self.assertIn("extcon", joined)
+        self.assertIn("mmc1 = &sdhc_2", joined)
+        self.assertIn("polarity", joined.lower())
+
+    def test_validator_rejects_unresolved_phandle_and_dangling_alias(self) -> None:
+        bad_phandle_text = self.repo_dts_text.replace(
+            "backlight = <&panel_backlight>;",
+            "backlight = <&nonexistent_backlight_ctrl>;",
+        )
+        res1 = artifacts.validate_dts_draft(self._write_dts("bad_phandle.dts", bad_phandle_text))
+        self.assertFalse(res1["valid"])
+        self.assertTrue(
+            any("nonexistent_backlight_ctrl" in e for e in res1["errors"]),
+            msg=f"Expected unresolved phandle error, got: {res1['errors']}",
+        )
+
+        bad_alias_text = self.repo_dts_text.replace(
+            "mmc1 = &sdhc_2;",
+            "mmc1 = &sdhc_2;\n\t\tserial1 = &blsp2_uart0;",
+        )
+        res2 = artifacts.validate_dts_draft(self._write_dts("dangling_alias.dts", bad_alias_text))
+        self.assertFalse(res2["valid"])
+        self.assertTrue(
+            any("Dangling alias 'serial1 = &blsp2_uart0'" in e for e in res2["errors"]),
+            msg=f"Expected dangling alias error, got: {res2['errors']}",
+        )
+
+    def test_optional_dtc_mode_mocked_success_and_failures(self) -> None:
+        fake_kdir = Path(self.tmpdir) / "fake_linux_7_3"
+        (fake_kdir / "arch" / "arm64" / "boot" / "dts" / "qcom").mkdir(parents=True)
+        (fake_kdir / "include").mkdir(parents=True)
+
+        calls: list[list[str]] = []
+
+        def _ok_runner(cmd, **kwargs):
+            calls.append(list(cmd))
+            if cmd[0] == "cpp":
+                return subprocess.CompletedProcess(cmd, 0, stdout="/dts-v1/; / {};\n", stderr="")
+            self.assertIn("/dts-v1/;", kwargs.get("input", ""))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        res_ok = artifacts.validate_dts_draft(
+            kernel_dts_dir=fake_kdir,
+            runner=_ok_runner,
+        )
+        self.assertTrue(res_ok["valid"], msg=f"Unexpected errors: {res_ok['errors']}")
+        self.assertTrue(res_ok["dtc_checked"])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][0], "cpp")
+        self.assertEqual(calls[1][0], "dtc")
+
+        # dtc failure surfaces compiler error
+        def _dtc_fail_runner(cmd, **kwargs):
+            if cmd[0] == "cpp":
+                return subprocess.CompletedProcess(cmd, 0, stdout="/dts-v1/; / {};\n", stderr="")
+            return subprocess.CompletedProcess(
+                cmd, 1, stdout="", stderr="Error: syntax error near line 42"
+            )
+
+        res_dtc_fail = artifacts.validate_dts_draft(
+            kernel_dts_dir=fake_kdir,
+            runner=_dtc_fail_runner,
+        )
+        self.assertFalse(res_dtc_fail["valid"])
+        self.assertTrue(res_dtc_fail["dtc_checked"])
+        self.assertTrue(any("syntax error near line 42" in e for e in res_dtc_fail["errors"]))
+
+        # cpp failure
+        def _cpp_fail_runner(cmd, **kwargs):
+            return subprocess.CompletedProcess(
+                cmd, 1, stdout="", stderr="fatal error: msm8953.dtsi: No such file or directory"
+            )
+
+        res_cpp_fail = artifacts.validate_dts_draft(
+            kernel_dts_dir=fake_kdir,
+            runner=_cpp_fail_runner,
+        )
+        self.assertFalse(res_cpp_fail["valid"])
+        self.assertFalse(res_cpp_fail["dtc_checked"])
+        self.assertTrue(any("cpp preprocessing failed" in e for e in res_cpp_fail["errors"]))
+
+        # Missing dtc binary
+        def _missing_dtc_runner(cmd, **kwargs):
+            if cmd[0] == "cpp":
+                return subprocess.CompletedProcess(cmd, 0, stdout="/dts-v1/; / {};\n", stderr="")
+            raise FileNotFoundError("dtc")
+
+        res_no_dtc = artifacts.validate_dts_draft(
+            kernel_dts_dir=fake_kdir,
+            runner=_missing_dtc_runner,
+        )
+        self.assertFalse(res_no_dtc["valid"])
+        self.assertFalse(res_no_dtc["dtc_checked"])
+        self.assertTrue(any("dtc binary not found" in e for e in res_no_dtc["errors"]))
+
+        # Non-existent kernel_dts_dir
+        res_bad_dir = artifacts.validate_dts_draft(
+            kernel_dts_dir=Path(self.tmpdir) / "does_not_exist"
+        )
+        self.assertFalse(res_bad_dir["valid"])
+        self.assertFalse(res_bad_dir["dtc_checked"])
+        self.assertTrue(any("does not exist" in e for e in res_bad_dir["errors"]))
+
+    def test_optional_dtc_mode_real_when_dtc_available(self) -> None:
+        if not (shutil.which("cpp") and shutil.which("dtc")):
+            self.skipTest("cpp and dtc are not both installed in this environment")
+        # Build a minimal stub include tree so real cpp + dtc compiles the repo DTS
+        stub_dir = Path(self.tmpdir) / "stub_kernel"
+        (stub_dir / "dt-bindings" / "gpio").mkdir(parents=True)
+        (stub_dir / "dt-bindings" / "input").mkdir(parents=True)
+        (stub_dir / "dt-bindings" / "interrupt-controller").mkdir(parents=True)
+        (stub_dir / "dt-bindings" / "pinctrl").mkdir(parents=True)
+        (stub_dir / "dt-bindings" / "gpio" / "gpio.h").write_text(
+            "#define GPIO_ACTIVE_HIGH 0\n#define GPIO_ACTIVE_LOW 1\n", encoding="utf-8"
+        )
+        (stub_dir / "dt-bindings" / "input" / "input.h").write_text(
+            "#define KEY_VOLUMEUP 115\n", encoding="utf-8"
+        )
+        (stub_dir / "dt-bindings" / "interrupt-controller" / "irq.h").write_text(
+            "#define IRQ_TYPE_EDGE_FALLING 2\n", encoding="utf-8"
+        )
+        (stub_dir / "dt-bindings" / "pinctrl" / "qcom,pmic-gpio.h").write_text("\n", encoding="utf-8")
+        (stub_dir / "msm8953.dtsi").write_text(
+            """/ {
+    tlmm: pinctrl@1000000 { #gpio-cells = <2>; #interrupt-cells = <2>; };
+    blsp1_uart0: serial@78af000 {};
+    blsp_i2c3: i2c@78b7000 { #address-cells = <1>; #size-cells = <0>; };
+    gpu: gpu@1c00000 {};
+    mpss: remoteproc@4080000 {};
+    mdss: mdss@1a00000 {
+        mdss_dsi0: dsi@1a94000 {
+            #address-cells = <1>;
+            #size-cells = <0>;
+            ports { port@1 { mdss_dsi0_out: endpoint {}; }; };
+        };
+        mdss_dsi0_phy: phy@1a94400 {};
+    };
+    sdhc_1: mmc@7824900 {};
+    sdhc_2: mmc@7864900 {};
+    usb3: usb@70f8800 { usb3_dwc3: dwc3@7000000 {}; };
+    usb_hs_phy: phy@78000 {};
+    wcnss: remoteproc@a21b000 { wcnss_iris: iris {}; };
+    rpm_requests: rpm-requests {};
+};
+""",
+            encoding="utf-8",
+        )
+        (stub_dir / "pm8953.dtsi").write_text("/ {};\n", encoding="utf-8")
+        (stub_dir / "pmi8950.dtsi").write_text("/ {};\n", encoding="utf-8")
+
+        res = artifacts.validate_dts_draft(kernel_dts_dir=stub_dir)
+        self.assertTrue(res["valid"], msg=f"Real dtc errors: {res['errors']}")
+        self.assertTrue(res["dtc_checked"])
+
+    def _synthetic_downstream_dts(self) -> str:
+        return """/dts-v1/;
+
+/ {
+    model = "Lenovo Tab 4 10 Plus (TB-X704V)";
+    soc {
+        qcom,mdss_dsi_ctrl0 {
+            vsp-supply = <&lab_regulator>;
+            vsn-supply = <&ibb_regulator>;
+            vddio-supply = <&pm8953_l6>;
+            qcom,platform-reset-gpio = <&tlmm 61 0>;
+            qcom,platform-bklight-en-gpio = <&tlmm 93 0>;
+            qcom,mdss-dsi-vsp-gpio = <&tlmm 94 0>;
+            qcom,mdss-dsi-vsn-gpio = <&tlmm 95 0>;
+        };
+
+        qcom,mdss_dsi_nt51021b_1200p_video {
+            qcom,mdss-dsi-panel-name = "NT51021B 1200p video mode dsi panel";
+            qcom,mdss-dsi-panel-type = "dsi_video_mode";
+            qcom,mdss-dsi-traffic-mode = "burst_mode";
+            qcom,mdss-dsi-bpp = <24>;
+            qcom,mdss-dsi-lane-0-state;
+            qcom,mdss-dsi-lane-1-state;
+            qcom,mdss-dsi-lane-2-state;
+            qcom,mdss-dsi-lane-3-state;
+            qcom,mdss-dsi-h-sync-pulse = <0>;
+            qcom,mdss-dsi-eot-packet-disable;
+            qcom,mdss-pan-physical-width-dimension = <217>;
+            qcom,mdss-pan-physical-height-dimension = <136>;
+            qcom,mdss-dsi-panel-width = <1920>;
+            qcom,mdss-dsi-panel-height = <1200>;
+            qcom,mdss-dsi-h-front-porch = <80>;
+            qcom,mdss-dsi-h-pulse-width = <32>;
+            qcom,mdss-dsi-h-back-porch = <48>;
+            qcom,mdss-dsi-v-front-porch = <10>;
+            qcom,mdss-dsi-v-pulse-width = <6>;
+            qcom,mdss-dsi-v-back-porch = <14>;
+            qcom,mdss-dsi-panel-framerate = <60>;
+            qcom,mdss-dsi-panel-clockrate = <154000000>;
+            qcom,mdss-dsi-on-command = [
+                15 01 00 00 00 00 02 8f a5
+                05 01 00 00 78 00 02 11 00
+                05 01 00 00 14 00 02 29 00
+            ];
+            qcom,mdss-dsi-off-command = [
+                05 01 00 00 32 00 02 28 00
+                05 01 00 00 78 00 02 10 00
+            ];
+            qcom,mdss-dsi-reset-sequence = <1 10>, <0 10>, <1 20>;
+        };
+    };
+};
+"""
+
+    def test_downstream_dts_extractor_produces_verified_manifest_passing_validator(self) -> None:
+        src_dts = self._write_dts("downstream_tb_x704v.dts", self._synthetic_downstream_dts())
+        out_manifest = Path(self.tmpdir) / "nt51021b_verified.json"
+        expected_sha = hashlib.sha256(src_dts.read_bytes()).hexdigest()
+
+        res = downstream_dts_extractor.extract_from_downstream_dts(
+            src_dts,
+            output_manifest_path=out_manifest,
+            extracted_at_utc="2026-12-25T10:00:00Z",
+        )
+        self.assertTrue(res["ok"], msg=f"Extraction failed: {res}")
+        self.assertTrue(out_manifest.is_file())
+        self.assertEqual(res["summary"]["verification_status"], "VERIFIED")
+        self.assertTrue(res["summary"]["all_sections_verified"])
+        self.assertEqual(res["summary"]["unverified_sections"], [])
+
+        # Validate written manifest with validate_panel_manifest()
+        val_res = artifacts.validate_panel_manifest(out_manifest)
+        self.assertTrue(val_res["valid"], msg=f"Manifest validation errors: {val_res['errors']}")
+
+        manifest = json.loads(out_manifest.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["panel"]["verification_status"], "VERIFIED")
+        self.assertEqual(manifest["extraction_provenance"]["source_dtb_sha256"], expected_sha)
+        self.assertEqual(manifest["extraction_provenance"]["extracted_at_utc"], "2026-12-25T10:00:00Z")
+        self.assertEqual(manifest["timings"]["clock_khz"], 154000)
+        self.assertEqual(manifest["timings"]["hfront_porch"], 80)
+        self.assertEqual(len(manifest["init_sequence_placeholders"]["on_commands"]), 3)
+        self.assertEqual(len(manifest["init_sequence_placeholders"]["off_commands"]), 2)
+        self.assertEqual(
+            manifest["init_sequence_placeholders"]["reset_sequence"],
+            ["1 10", "0 10", "1 20"],
+        )
+
+        # Audit of remaining UNVERIFIED DTS markers is populated
+        self.assertTrue(res["dts_unverified_audit"]["ok"])
+        self.assertGreater(res["dts_unverified_audit"]["total_unverified_markers"], 0)
+
+    def test_downstream_dts_extractor_partial_extraction_preserves_zero_mock(self) -> None:
+        partial_dts = """/dts-v1/;
+/ {
+    soc {
+        qcom,mdss_dsi_nt51021b_1200p_video {
+            qcom,mdss-pan-physical-width-dimension = <217>;
+            qcom,mdss-pan-physical-height-dimension = <136>;
+            qcom,mdss-dsi-panel-width = <1920>;
+            qcom,mdss-dsi-panel-height = <1200>;
+        };
+    };
+};
+"""
+        src_dts = self._write_dts("partial_downstream.dts", partial_dts)
+        out_manifest = Path(self.tmpdir) / "nt51021b_partial.json"
+
+        res = downstream_dts_extractor.extract_from_downstream_dts(
+            src_dts,
+            output_manifest_path=out_manifest,
+        )
+        self.assertTrue(res["ok"], msg=f"Partial extraction should still validate cleanly: {res}")
+        self.assertIn("UNVERIFIED", res["summary"]["verification_status"])
+        self.assertFalse(res["summary"]["all_sections_verified"])
+        self.assertIn("physical", res["summary"]["extracted_sections"])
+        self.assertIn("timings", res["summary"]["unverified_sections"])
+        val_res = artifacts.validate_panel_manifest(out_manifest)
+        self.assertTrue(val_res["valid"], msg=f"Unexpected errors: {val_res['errors']}")
+
+    def test_probe_cli_extract_and_standalone_extractor_help(self) -> None:
+        src_dts = self._write_dts("cli_downstream.dts", self._synthetic_downstream_dts())
+        out_manifest = Path(self.tmpdir) / "cli_verified_manifest.json"
+        rt_dir = Path(self.tmpdir) / "rt_extract"
+        env = {pkg.ENV_OPT_IN: "1", ENV_RUNTIME_ROOT: str(rt_dir)}
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = probe.main(
+                ["extract", "--downstream-dts", str(src_dts), "--output", str(out_manifest)],
+                env=env,
+            )
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertEqual(data["status"], pkg.STATUS_OK)
+        self.assertEqual(data["extraction"]["summary"]["verification_status"], "VERIFIED")
+        self.assertTrue(out_manifest.is_file())
+
+        # Standalone --help without PYTHONPATH must succeed cleanly
+        script_path = REPO_ROOT / "deck" / "lab" / "mainline_probe" / "downstream_dts_extractor.py"
+        clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        proc = subprocess.run(
+            [sys.executable, str(script_path), "--help"],
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"stderr: {proc.stderr}")
+        self.assertIn("--downstream-dts", proc.stdout)
 
 
 if __name__ == "__main__":

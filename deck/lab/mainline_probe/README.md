@@ -20,7 +20,8 @@ This package (`deck/lab/mainline_probe/`) establishes a strictly isolated, non-d
 
 - `msm8953-lenovo-tb-x704v.dts`: Text-only mainline DTS draft derived from `msm8953-lenovo-kuntao.dts`, wiring verified `a506_zap` PIL firmware (`boot/10-a506-zap-pil.sh:L1-L27`) and `goodix-ts` (`deck/talk_ptt.py:L4-L28`), with explicit `UNVERIFIED:` markers on board GPIOs, regulators, `NT51021B` panel, and `wcn36xx`.
 - `nt51021b_panel_manifest.json`: Text-only `NT51021B` manifest compatible with `linux-mdss-dsi-panel-driver-generator`, with empty ZERO-MOCK init command placeholders and live downstream DTB extraction steps.
-- `artifacts.py`: Offline Python 3 stdlib syntax and schema validators for the DTS draft and panel manifest.
+- `artifacts.py`: Offline Python 3 stdlib semantic DTS validator (labels, phandles, aliases, subsystem bindings, regulator polarity, and optional `cpp` + `dtc` mode) and panel manifest schema validator.
+- `downstream_dts_extractor.py`: Offline Python 3 stdlib parser for `dtc -I fs -O dts` dumps that populates `nt51021b_panel_manifest.json` with SHA-256 `extraction_provenance` and audits remaining `UNVERIFIED` DTS markers.
 - `ram_boot.py`: Non-destructive `fastboot boot` harness with forbidden-command rejection and offline SHA-256 verification.
 - `lte_parity_gate.py`: Mainline QMI vs `/dev/diag` (`0xB0C0` LTE RRC OTA, `0xB112` PHY RSSI) telemetry parity gate.
 - `feasibility_matrix.py`: Structured hardware feasibility matrix, 4-point real-signal verification plan, and graduation criteria.
@@ -34,8 +35,21 @@ On Linux hosts where `/data/local` is unavailable, opted-in runs automatically f
 # Without opt-in -> STANDBY with zero side effects
 python3 -m deck.lab.mainline_probe
 
-# Offline validation of TB-X704V DTS draft and NT51021B manifest
+# Offline validation of TB-X704V DTS draft and NT51021B manifest (dtc_checked: false)
 DECK_LAB_MAINLINE_PROBE=1 python3 -m deck.lab.mainline_probe validate
+
+# Optional cpp + dtc compilation check against a local Linux 7.3 kernel checkout
+DECK_LAB_MAINLINE_PROBE=1 python3 -m deck.lab.mainline_probe validate \
+  --kernel-dts-dir /path/to/linux-7.3
+
+# Extract NT51021B panel manifest fields from a decompiled downstream DTS dump
+DECK_LAB_MAINLINE_PROBE=1 python3 -m deck.lab.mainline_probe extract \
+  --downstream-dts ./tb_x704v_downstream.dts \
+  --output /tmp/nt51021b_panel_manifest_verified.json
+
+# Stage squashed Adreno 506 ZAP shader firmware locally during maintenance window
+# (converts split /firmware/image/a506_zap.{mdt,b00,b01,b02} into a506_zap.mbn; never commit blobs)
+pil-squasher a506_zap.mbn /firmware/image/a506_zap.mdt
 
 # Override runtime state directory explicitly (works before or after subcommand)
 DECK_LAB_MAINLINE_PROBE=1 python3 -m deck.lab.mainline_probe status \
