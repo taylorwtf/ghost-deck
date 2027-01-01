@@ -65,6 +65,10 @@ try:
     from rf_collector import freq_to_chan, is_valid_wifi_row
 except ImportError:  # pragma: no cover - package import path
     from deck.rf_collector import freq_to_chan, is_valid_wifi_row
+try:
+    from state_io import RotatingJsonlWriter
+except ImportError:  # pragma: no cover - package import path
+    from deck.state_io import RotatingJsonlWriter
 GUARD_SCRIPT = os.path.join(DECK_DIR, "lab", "power_profile", "battery_guard.py")
 GUARD_EXTRA_ARGS = ()
 GUARD_READY_TIMEOUT = 1.5
@@ -4202,7 +4206,39 @@ def hist_bundle(node_id=None, raise_db_errors=False):
 
 _FLEET_MIN_EPOCH = 1577836800.0  # 2020-01-01T00:00:00Z
 _FLEET_MAX_FUTURE_S = 300.0
+FLEET_INGEST_MAX_PAST_S = 7 * 86400.0
 FLEET_INGEST_MAX_ROWS = 2000
+FLEET_INGEST_MAX_SAMPLES = 500
+FLEET_INGEST_MAX_CELLS_PER_SAMPLE = 64
+FLEET_INGEST_MAX_DEDUP_ROWS = 10000
+FLEET_INGEST_LOG = os.environ.get("DECK_FLEET_INGEST_LOG", "/data/local/fleet_ingest.jsonl")
+FLEET_INGEST_LOG_MAX_BYTES = 10 * 1024 * 1024
+FLEET_INGEST_LOG_BACKUPS = 1
+FLEET_INGEST_SRC = "fleet_ingest"
+_ANDROID_UNAVAILABLE_SENTINELS = frozenset((2147483647, -2147483648))
+_SURVEY_SAMPLE_KEYS = frozenset(("ts", "sample_id", "sim", "cells", "gnss"))
+_SURVEY_CELL_KEYS = frozenset((
+    "pci", "earfcn", "ci", "tac", "mcc", "mnc",
+    "rsrp", "rsrq", "rssi", "band", "dl_mhz", "registered",
+))
+_SURVEY_GNSS_KEYS = frozenset((
+    "lat", "lon", "alt_m", "accuracy_m", "speed_mps", "provider", "reported_time",
+))
+_SURVEY_ID_RE = re.compile(r"^[A-Za-z0-9._:@/-]{1,128}$")
+_PLMN_MCC_RE = re.compile(r"^[0-9]{3}$")
+_PLMN_MNC_RE = re.compile(r"^[0-9]{2,3}$")
+FLEET_INGEST_DEDUP_DDL = (
+    "CREATE TABLE IF NOT EXISTS fleet_ingest_dedup("
+    "node_id TEXT NOT NULL,"
+    "dedup_key TEXT NOT NULL,"
+    "sample_ts REAL NOT NULL,"
+    "recv_ts REAL NOT NULL,"
+    "PRIMARY KEY(node_id, dedup_key))"
+)
+FLEET_INGEST_DEDUP_IDX_DDL = (
+    "CREATE INDEX IF NOT EXISTS idx_fleet_ingest_dedup_node_recv "
+    "ON fleet_ingest_dedup(node_id, recv_ts)"
+)
 FLEET_INGEST_MAX_META_BYTES = MAX_FLEET_META_BYTES
 FLEET_MAX_SSID_LEN = 128
 FLEET_MAX_EVENT_SRC_LEN = 64
@@ -4275,11 +4311,18 @@ def _parse_node_id_query(raw_path):
     return nid, True
 
 
-def _valid_ingest_ts(val, now):
+def _reject_non_finite_json(constant):
+    raise ValueError(f"non_finite_json:{constant}")
+
+
+def _valid_ingest_ts(val, now, max_past_s=None):
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         return None
     f = float(val)
-    if not math.isfinite(f) or f < _FLEET_MIN_EPOCH or f > now + _FLEET_MAX_FUTURE_S:
+    min_epoch = _FLEET_MIN_EPOCH
+    if max_past_s is not None:
+        min_epoch = max(min_epoch, now - float(max_past_s))
+    if not math.isfinite(f) or f < min_epoch or f > now + _FLEET_MAX_FUTURE_S:
         return None
     return f
 
@@ -4477,6 +4520,473 @@ def fleet_status(usb_entries=None, state=None, conn=None, now=None):
     return nodes
 
 
+def _append_fleet_survey_log(records):
+    """Append validated survey records to the size-bounded rotating JSONL log."""
+    if not records:
+        return
+    log_path = FLEET_INGEST_LOG
+    if not log_path:
+        return
+    try:
+        writer = RotatingJsonlWriter(
+            log_path,
+            max_bytes=FLEET_INGEST_LOG_MAX_BYTES,
+            backup_count=FLEET_INGEST_LOG_BACKUPS,
+            keep_open=False,
+            compact=True,
+            file_lock=True,
+        )
+        for rec in records:
+            writer.write_record(rec)
+    except OSError as exc:
+        LOGGER.warning("fleet_ingest survey log write skipped (%s): %s", log_path, exc)
+
+
+def _validate_survey_id(raw, field_name):
+    if not isinstance(raw, str):
+        raise ValueError(f"invalid_{field_name}")
+    cleaned = raw.strip()
+    if not cleaned or not _SURVEY_ID_RE.match(cleaned):
+        raise ValueError(f"invalid_{field_name}")
+    return cleaned
+
+
+def _validate_fleet_survey_cell(cell, node_id, sample_ts, recv_ts):
+    if not isinstance(cell, dict):
+        raise ValueError("invalid_survey_cell")
+    unknown = set(cell.keys()) - _SURVEY_CELL_KEYS
+    if unknown:
+        raise ValueError(f"unknown_cell_field:{sorted(unknown)[0]}")
+
+    def _opt_int(key, lo, hi):
+        raw = cell.get(key)
+        if raw is None:
+            return None
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            raise ValueError(f"invalid_cell_{key}")
+        if raw in _ANDROID_UNAVAILABLE_SENTINELS or raw < lo or raw > hi:
+            raise ValueError(f"invalid_cell_{key}")
+        return raw
+
+    def _opt_num(key, lo, hi):
+        raw = cell.get(key)
+        if raw is None:
+            return None
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            raise ValueError(f"invalid_cell_{key}")
+        f = float(raw)
+        if not math.isfinite(f) or raw in _ANDROID_UNAVAILABLE_SENTINELS or f < lo or f > hi:
+            raise ValueError(f"invalid_cell_{key}")
+        return int(raw) if isinstance(raw, int) else f
+
+    pci = _opt_int("pci", 0, 503)
+    earfcn = _opt_int("earfcn", 0, 262143)
+    ci = _opt_int("ci", 0, 268435455)
+    tac = _opt_int("tac", 0, 65535)
+    rsrp = _opt_num("rsrp", -140.0, -43.0)
+    rsrq = _opt_num("rsrq", -34.0, 3.0)
+    rssi = _opt_num("rssi", -140.0, -20.0)
+    dl_mhz = _opt_num("dl_mhz", 100.0, 10000.0)
+
+    mcc_raw = cell.get("mcc")
+    if mcc_raw is None:
+        mcc = None
+    elif isinstance(mcc_raw, str) and _PLMN_MCC_RE.match(mcc_raw.strip()):
+        mcc = mcc_raw.strip()
+    else:
+        raise ValueError("invalid_cell_mcc")
+
+    mnc_raw = cell.get("mnc")
+    if mnc_raw is None:
+        mnc = None
+    elif isinstance(mnc_raw, str) and _PLMN_MNC_RE.match(mnc_raw.strip()):
+        mnc = mnc_raw.strip()
+    else:
+        raise ValueError("invalid_cell_mnc")
+
+    band_raw = cell.get("band")
+    if band_raw is None:
+        band = None
+    elif isinstance(band_raw, str) and 1 <= len(band_raw.strip()) <= 16:
+        band = band_raw.strip()
+    else:
+        raise ValueError("invalid_cell_band")
+
+    reg_raw = cell.get("registered")
+    if reg_raw is None:
+        registered = None
+    elif isinstance(reg_raw, bool):
+        registered = reg_raw
+    else:
+        raise ValueError("invalid_cell_registered")
+
+    if pci is None and earfcn is None:
+        raise ValueError("empty_survey_cell")
+
+    return {
+        "pci": pci,
+        "earfcn": earfcn,
+        "ci": ci,
+        "tac": tac,
+        "mcc": mcc,
+        "mnc": mnc,
+        "rsrp": rsrp,
+        "rsrq": rsrq,
+        "rssi": rssi,
+        "band": band,
+        "dl_mhz": dl_mhz,
+        "registered": registered,
+        "node_id": node_id,
+        "src": FLEET_INGEST_SRC,
+        "sample_ts": sample_ts,
+        "recv_ts": recv_ts,
+    }
+
+
+def _validate_fleet_survey_gnss(gnss):
+    if gnss is None:
+        return None
+    if not isinstance(gnss, dict):
+        raise ValueError("invalid_survey_gnss")
+    unknown = set(gnss.keys()) - _SURVEY_GNSS_KEYS
+    if unknown:
+        raise ValueError(f"unknown_gnss_field:{sorted(unknown)[0]}")
+    lat = _valid_ingest_float(gnss.get("lat"), min_v=-90.0, max_v=90.0)
+    lon = _valid_ingest_float(gnss.get("lon"), min_v=-180.0, max_v=180.0)
+    if lat is None or lon is None:
+        raise ValueError("invalid_survey_gnss_coords")
+
+    alt_m = gnss.get("alt_m")
+    if alt_m is not None:
+        alt_m = _valid_ingest_float(alt_m, min_v=-1000.0, max_v=100000.0)
+        if alt_m is None:
+            raise ValueError("invalid_survey_gnss_alt")
+
+    accuracy_m = gnss.get("accuracy_m")
+    if accuracy_m is not None:
+        accuracy_m = _valid_ingest_float(accuracy_m, min_v=0.0, max_v=100000.0)
+        if accuracy_m is None:
+            raise ValueError("invalid_survey_gnss_accuracy")
+
+    speed_mps = gnss.get("speed_mps")
+    if speed_mps is not None:
+        speed_mps = _valid_ingest_float(speed_mps, min_v=0.0, max_v=1000.0)
+        if speed_mps is None:
+            raise ValueError("invalid_survey_gnss_speed")
+
+    provider = gnss.get("provider")
+    if provider is not None:
+        if not isinstance(provider, str) or not provider.strip() or len(provider.strip()) > 32:
+            raise ValueError("invalid_survey_gnss_provider")
+        provider = provider.strip()
+
+    reported_time = gnss.get("reported_time")
+    if reported_time is not None:
+        if not isinstance(reported_time, str) or not reported_time.strip() or len(reported_time.strip()) > 64:
+            raise ValueError("invalid_survey_gnss_reported_time")
+        reported_time = reported_time.strip()
+
+    return {
+        "lat": lat,
+        "lon": lon,
+        "alt_m": alt_m,
+        "accuracy_m": accuracy_m,
+        "speed_mps": speed_mps,
+        "provider": provider,
+        "reported_time": reported_time,
+    }
+
+
+def _extract_survey_cell_rssi_hist(cells, sample_ts, node_id):
+    dedup = {}
+    order = []
+    for cell in cells:
+        pci = cell.get("pci")
+        if pci is None:
+            continue
+        sig = cell.get("rsrp") if cell.get("rsrp") is not None else cell.get("rssi")
+        if sig is None:
+            continue
+        key = "c:" + str(pci)
+        prev = dedup.get(key)
+        if prev is None:
+            dedup[key] = float(sig)
+            order.append(key)
+        elif float(sig) > prev:
+            dedup[key] = float(sig)
+    return [(k, sample_ts, dedup[k], node_id) for k in order]
+
+
+def _ingest_fleet_survey_batch(
+    payload,
+    node_id,
+    now_ts,
+    role=None,
+    diag_state=None,
+    diag_bytes=None,
+    meta_json=None,
+):
+    """Validate and atomically ingest a Scout/fleet survey batch (`samples`)."""
+    raw_batch_id = payload.get("batch_id")
+    batch_id = None
+    if raw_batch_id is not None:
+        batch_id = _validate_survey_id(raw_batch_id, "batch_id")
+
+    raw_samples = payload.get("samples")
+    if not isinstance(raw_samples, list) or not raw_samples:
+        raise ValueError("invalid_samples")
+    if len(raw_samples) > FLEET_INGEST_MAX_SAMPLES:
+        raise ValueError("too_many_samples")
+
+    validated_samples = []
+    for raw_sample in raw_samples:
+        if not isinstance(raw_sample, dict):
+            raise ValueError("invalid_sample")
+        unknown = set(raw_sample.keys()) - _SURVEY_SAMPLE_KEYS
+        if unknown:
+            raise ValueError(f"unknown_sample_field:{sorted(unknown)[0]}")
+        sample_ts = _valid_ingest_ts(
+            raw_sample.get("ts"), now_ts, max_past_s=FLEET_INGEST_MAX_PAST_S
+        )
+        if sample_ts is None:
+            raise ValueError("invalid_sample_timestamp")
+
+        raw_sid = raw_sample.get("sample_id")
+        sample_id = _validate_survey_id(raw_sid, "sample_id") if raw_sid is not None else None
+
+        raw_cells = raw_sample.get("cells")
+        norm_cells = []
+        if raw_cells is not None:
+            if not isinstance(raw_cells, list):
+                raise ValueError("invalid_sample_cells")
+            if len(raw_cells) > FLEET_INGEST_MAX_CELLS_PER_SAMPLE:
+                raise ValueError("too_many_cells")
+            for cell in raw_cells:
+                norm_cells.append(
+                    _validate_fleet_survey_cell(cell, node_id, sample_ts, now_ts)
+                )
+
+        norm_gnss = _validate_fleet_survey_gnss(raw_sample.get("gnss"))
+
+        if not norm_cells and norm_gnss is None:
+            raise ValueError("empty_sample")
+
+        raw_sim = raw_sample.get("sim")
+        if raw_sim is None:
+            sim = "READY" if any(c.get("registered") for c in norm_cells) else "UNKNOWN"
+        elif isinstance(raw_sim, str) and raw_sim.strip() and len(raw_sim.strip()) <= 32:
+            sim = raw_sim.strip()
+        else:
+            raise ValueError("invalid_sample_sim")
+
+        if sample_id is not None:
+            dedup_key = "sid:" + sample_id
+        else:
+            canon = json.dumps(
+                {
+                    "ts": sample_ts,
+                    "sim": sim,
+                    "cells": [
+                        {k: v for k, v in c.items() if k not in ("recv_ts",)}
+                        for c in norm_cells
+                    ],
+                    "gnss": norm_gnss,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            dedup_key = "h:" + hashlib.sha256(canon).hexdigest()[:32]
+
+        cells_json = (
+            json.dumps(norm_cells, sort_keys=True, separators=(",", ":"))
+            if norm_cells
+            else None
+        )
+        if cells_json is not None and len(cells_json) > FLEET_MAX_CELLS_DATA_LEN:
+            raise ValueError("cells_data_too_large")
+
+        validated_samples.append({
+            "sample_ts": sample_ts,
+            "sample_id": sample_id,
+            "dedup_key": dedup_key,
+            "sim": sim,
+            "cells": norm_cells,
+            "cells_json": cells_json,
+            "gnss": norm_gnss,
+        })
+
+    latest_sample_ts = max(s["sample_ts"] for s in validated_samples)
+    accepted_samples = []
+    duplicates = 0
+    cells_rows_written = 0
+    gnss_rows_written = 0
+    rssi_hist_rows_written = 0
+    events_rows_written = 0
+
+    c = wr_db()
+    try:
+        c.execute("PRAGMA busy_timeout=15000")
+        c.execute("PRAGMA journal_mode=WAL")
+        if MAX_FLEET_NODES > 0 and table_exists(c, "fleet_nodes"):
+            exists = c.execute(
+                "SELECT 1 FROM fleet_nodes WHERE node_id=?",
+                (node_id,),
+            ).fetchone()
+            if exists is None:
+                cur_count = c.execute("SELECT COUNT(*) FROM fleet_nodes").fetchone()[0]
+                if cur_count >= MAX_FLEET_NODES:
+                    raise ValueError("fleet_node_limit_exceeded")
+        c.execute("BEGIN IMMEDIATE")
+        for tbl in ("cells", "gnss", "events", "rssi_hist"):
+            c.execute(_FLEET_ENSURE_DDL[tbl])
+        c.execute(FLEET_INGEST_DEDUP_DDL)
+        c.execute(FLEET_INGEST_DEDUP_IDX_DDL)
+        migrate_rfdb_node_provenance(c)
+
+        for sample in validated_samples:
+            cur = c.execute(
+                "INSERT OR IGNORE INTO fleet_ingest_dedup(node_id, dedup_key, sample_ts, recv_ts) "
+                "VALUES(?,?,?,?)",
+                (node_id, sample["dedup_key"], sample["sample_ts"], now_ts),
+            )
+            if cur.rowcount == 0:
+                duplicates += 1
+                continue
+
+            accepted_samples.append(sample)
+            gnss = sample["gnss"]
+            if gnss is not None:
+                c.execute(
+                    "INSERT INTO gnss(ts,lat,lon,alt,sats,cn0,node_id) VALUES(?,?,?,?,?,?,?)",
+                    (
+                        sample["sample_ts"],
+                        gnss["lat"],
+                        gnss["lon"],
+                        gnss["alt_m"],
+                        None,
+                        None,
+                        node_id,
+                    ),
+                )
+                gnss_rows_written += 1
+
+            if sample["cells_json"] is not None:
+                c.execute(
+                    "INSERT INTO cells(ts,sim,data,node_id) VALUES(?,?,?,?)",
+                    (sample["sample_ts"], sample["sim"], sample["cells_json"], node_id),
+                )
+                cells_rows_written += 1
+                hist_rows = _extract_survey_cell_rssi_hist(
+                    sample["cells"], sample["sample_ts"], node_id
+                )
+                if hist_rows:
+                    c.executemany(
+                        "INSERT INTO rssi_hist(key,ts,v,node_id) VALUES(?,?,?,?)",
+                        hist_rows,
+                    )
+                    rssi_hist_rows_written += len(hist_rows)
+
+        if accepted_samples:
+            evt_payload = json.dumps(
+                {
+                    "node_id": node_id,
+                    "batch_id": batch_id,
+                    "accepted": len(accepted_samples),
+                    "duplicates": duplicates,
+                    "cells_rows": cells_rows_written,
+                    "gnss_rows": gnss_rows_written,
+                    "sample_ts_min": min(s["sample_ts"] for s in accepted_samples),
+                    "sample_ts_max": max(s["sample_ts"] for s in accepted_samples),
+                    "recv_ts": now_ts,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            c.execute(
+                "INSERT INTO events(ts,src,kind,data,node_id) VALUES(?,?,?,?,?)",
+                (now_ts, FLEET_INGEST_SRC, "fleet_survey_batch", evt_payload, node_id),
+            )
+            events_rows_written = 1
+
+            # Keep dedup table bounded per node
+            dedup_count = c.execute(
+                "SELECT COUNT(*) FROM fleet_ingest_dedup WHERE node_id=?",
+                (node_id,),
+            ).fetchone()[0]
+            if dedup_count > FLEET_INGEST_MAX_DEDUP_ROWS:
+                excess = dedup_count - FLEET_INGEST_MAX_DEDUP_ROWS
+                c.execute(
+                    "DELETE FROM fleet_ingest_dedup WHERE rowid IN ("
+                    "SELECT rowid FROM fleet_ingest_dedup WHERE node_id=? "
+                    "ORDER BY recv_ts ASC, rowid ASC LIMIT ?)",
+                    (node_id, excess),
+                )
+
+        upsert_fleet_node(
+            c,
+            node_id=node_id,
+            role=role or "scout",
+            last_seen=latest_sample_ts,
+            diag_state=diag_state,
+            diag_bytes=diag_bytes,
+            meta=meta_json,
+            max_nodes=MAX_FLEET_NODES,
+        )
+        c.execute("COMMIT")
+    except Exception:
+        if c.in_transaction:
+            try:
+                c.execute("ROLLBACK")
+            except Exception:
+                pass
+        raise
+    finally:
+        c.close()
+
+    if accepted_samples:
+        log_records = [
+            {
+                "type": "survey_sample",
+                "src": FLEET_INGEST_SRC,
+                "node_id": node_id,
+                "batch_id": batch_id,
+                "sample_id": s["sample_id"],
+                "sample_ts": s["sample_ts"],
+                "recv_ts": now_ts,
+                "sim": s["sim"],
+                "cells": s["cells"],
+                "gnss": s["gnss"],
+            }
+            for s in accepted_samples
+        ]
+        _append_fleet_survey_log(log_records)
+        invalidate_s2_cache()
+        invalidate_field_cache()
+        invalidate_graph_snapshot_cache()
+
+    counts = {}
+    if cells_rows_written:
+        counts["cells"] = cells_rows_written
+    if gnss_rows_written:
+        counts["gnss"] = gnss_rows_written
+    if rssi_hist_rows_written:
+        counts["rssi_hist"] = rssi_hist_rows_written
+    if events_rows_written:
+        counts["events"] = events_rows_written
+
+    return {
+        "ok": True,
+        "node_id": node_id,
+        "batch_id": batch_id,
+        "recv_ts": now_ts,
+        "last_seen": latest_sample_ts,
+        "accepted": len(accepted_samples),
+        "duplicates": duplicates,
+        "ingested": counts,
+        "total": sum(counts.values()),
+    }
+
+
 def fleet_ingest(payload, now=None, authenticated_node_id=None):
     """Validate and atomically ingest a remote node's telemetry batch into rf.db."""
     if not isinstance(payload, dict):
@@ -4537,6 +5047,27 @@ def fleet_ingest(payload, now=None, authenticated_node_id=None):
                 raise ValueError("meta_too_large")
     else:
         meta_json = None
+
+    # Support strict survey batch schema (`samples` + optional `batch_id`)
+    if "samples" in payload or "batch_id" in payload:
+        survey_meta_keys = {
+            "node_id", "role", "ts", "last_seen", "diag_state",
+            "diag_bytes", "meta", "samples", "batch_id",
+        }
+        extra_keys = set(payload.keys()) - survey_meta_keys
+        if extra_keys:
+            if any(k in TELEMETRY_TABLES or k == "tables" for k in extra_keys):
+                raise ValueError("mixed_ingest_schema")
+            raise ValueError(f"unknown_field:{sorted(extra_keys)[0]}")
+        return _ingest_fleet_survey_batch(
+            payload,
+            node_id=node_id,
+            now_ts=now_ts,
+            role=role,
+            diag_state=diag_state,
+            diag_bytes=diag_bytes,
+            meta_json=meta_json,
+        )
 
     # Collect table batches from top-level keys and/or nested "tables" dict
     meta_keys = {"node_id", "role", "ts", "last_seen", "diag_state", "diag_bytes", "meta", "tables"}
@@ -7833,7 +8364,7 @@ class H(BaseHTTPRequestHandler):
         if path_only == "/api/fleet/ingest":
             try:
                 raw = self.rfile.read(n) if n else b"{}"
-                p = json.loads(raw)
+                p = json.loads(raw, parse_constant=_reject_non_finite_json)
             except (ValueError, UnicodeDecodeError):
                 self._send(400, json.dumps({"ok": False, "err": "invalid_json"}))
                 return
