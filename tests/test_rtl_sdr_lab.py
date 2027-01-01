@@ -6,6 +6,7 @@ import contextlib
 import errno
 import io
 import json
+import math
 import os
 import select
 import signal
@@ -2527,7 +2528,13 @@ class TestSoakAndGates(_RtlSdrTestCase):
             (out_dir / "latest_probe.json").write_text(json.dumps(payload))
             g1 = evaluate_gate_1(out_dir)
             assert g1["status"] == "FAIL", f"expected FAIL for rss_budget={rss_case!r}"
-            assert "RSS budget" in g1["reason"]
+            has_non_finite = isinstance(rss_case, dict) and any(
+                isinstance(v, float) and not math.isfinite(v) for v in rss_case.values()
+            )
+            if has_non_finite:
+                assert "invalid JSON" in g1["reason"]
+            else:
+                assert "RSS budget" in g1["reason"]
 
     def test_gate1_rejects_malformed_elapsed_sec_without_raising(self) -> None:
         out_dir = self.tmp_path / "out"
@@ -2539,7 +2546,10 @@ class TestSoakAndGates(_RtlSdrTestCase):
             (out_dir / "latest_probe.json").write_text(json.dumps(payload))
             g1 = evaluate_gate_1(out_dir)
             assert g1["status"] == "FAIL", f"expected FAIL for elapsed_sec={bad_elapsed!r}"
-            assert "elapsed_sec" in g1["reason"]
+            if isinstance(bad_elapsed, float) and not math.isfinite(bad_elapsed):
+                assert "invalid JSON" in g1["reason"]
+            else:
+                assert "elapsed_sec" in g1["reason"]
 
     def test_gate1_rejects_excessive_lost_bytes_loss_pct_and_early_exit(self) -> None:
         out_dir = self.tmp_path / "out"
@@ -2573,19 +2583,26 @@ class TestSoakAndGates(_RtlSdrTestCase):
 
         # Malformed or non-finite loss metrics must fail closed without raising.
         for bad_val in (None, "100", True, False, -1, float("nan"), float("inf"), float("-inf")):
+            is_non_finite = isinstance(bad_val, float) and not math.isfinite(bad_val)
             bad_bytes = self._valid_probe_payload()
             bad_bytes["checks"]["rtl_test"]["metrics"]["total_lost_bytes"] = bad_val
             (out_dir / "latest_probe.json").write_text(json.dumps(bad_bytes))
             g1_bad_b = evaluate_gate_1(out_dir)
             assert g1_bad_b["status"] == "FAIL", f"expected FAIL for total_lost_bytes={bad_val!r}"
-            assert "total_lost_bytes" in g1_bad_b["reason"]
+            if is_non_finite:
+                assert "invalid JSON" in g1_bad_b["reason"]
+            else:
+                assert "total_lost_bytes" in g1_bad_b["reason"]
 
             bad_pct = self._valid_probe_payload()
             bad_pct["checks"]["rtl_test"]["metrics"]["sample_loss_pct"] = bad_val
             (out_dir / "latest_probe.json").write_text(json.dumps(bad_pct))
             g1_bad_p = evaluate_gate_1(out_dir)
             assert g1_bad_p["status"] == "FAIL", f"expected FAIL for sample_loss_pct={bad_val!r}"
-            assert "sample_loss_pct" in g1_bad_p["reason"]
+            if is_non_finite:
+                assert "invalid JSON" in g1_bad_p["reason"]
+            else:
+                assert "sample_loss_pct" in g1_bad_p["reason"]
 
         # Boundary values within caps with early_exit=False must PASS.
         ok = self._valid_probe_payload()
