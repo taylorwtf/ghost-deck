@@ -75,9 +75,14 @@ class TestHudWaterfallStatic(unittest.TestCase):
     def test_sleep_mode_waterfall_dirty_gating_present(self):
         update_body = _extract_function_body(self.html, "function updateHudScope(cons)")
         self.assertIn("var HUD_WF_DIRTY=false;", self.html)
+        self.assertIn("var HUD_WF_SEED=false;", self.html)
         self.assertIn("HUD_WF_DIRTY=true;", update_body)
         self.assertIn("HUD_WF_DIRTY=false;", self.wf_clear_body)
-        self.assertIn("isSleep&&!wfDirty", self.hud_body)
+        self.assertIn("HUD_WF_SEED=true;", self.wf_clear_body)
+        self.assertIn("function paintWfSlice(paintH)", self.hud_body)
+        self.assertIn("isSleep&&!wfDirty&&!wfSeed", self.hud_body)
+        self.assertIn("wfPaused&&wfSeed&&peaks.length>0", self.hud_body)
+        self.assertIn("else if(isSleep&&wfSeed)", self.hud_body)
         self.assertIn("var wfMaxGapMs=isSleep?5000:1000;", self.hud_body)
         self.assertIn("if(elapsed>wfMaxGapMs)", self.hud_body)
         for pattern, label in (
@@ -1438,6 +1443,223 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                     self.assertEqual(res["patrolStallGapLit"], 0)
                     self.assertTrue(res["patrolStallTsMatched"])
                     self.assertFalse(res["patrolDirtyAfter"])
+                finally:
+                    ctx.close()
+
+    def test_sleep_returns_and_paused_tm_scrub_seed_top_waterfall_row(self):
+        for dpr in (1, 2):
+            with self.subTest(dpr=dpr):
+                ctx, page, errors = self._open_hud_page(dpr=dpr)
+                try:
+                    res = page.evaluate(
+                        """() => {
+                            var origDateNow = Date.now;
+                            var origPerfNow = performance.now;
+                            var origRAF = window.requestAnimationFrame;
+                            var origHiddenDesc = Object.getOwnPropertyDescriptor(Document.prototype, "hidden")
+                                || Object.getOwnPropertyDescriptor(document, "hidden");
+                            var simNow = 1766100000000;
+                            var simMono = 60000;
+                            var simHidden = false;
+                            Date.now = function() { return simNow; };
+                            performance.now = function() { return simMono; };
+                            window.requestAnimationFrame = function() { return 0; };
+                            Object.defineProperty(document, "hidden", {
+                                configurable: true,
+                                get: function() { return simHidden; }
+                            });
+
+                            try {
+                                if (typeof window.pauseLiveLink === "function") window.pauseLiveLink();
+                                window.VIEW = "hud";
+                                window.SCENE = "sleep";
+                                window.TM.on = false;
+                                window.TM.play = false;
+                                window.IS_CACHED = false;
+                                window.lastMsg = simNow;
+                                window.HUD_HOVER = null;
+                                window.WATCH = { "w:aa:bb:cc:dd:ee:01": 1 };
+                                var tSec = simNow / 1000;
+                                window.HISTS = {
+                                    "w:aa:bb:cc:dd:ee:01": [[tSec - 960, -48], [tSec - 900, -46]],
+                                    "w:22:33:44:55:66:02": [[tSec - 960, -60], [tSec - 900, -58]]
+                                };
+                                window.TM_HISTS = null;
+                                window.M = {
+                                    ts: tSec,
+                                    state: {},
+                                    watchdog: { alerts: [] },
+                                    wifi: [
+                                        { bssid: "aa:bb:cc:dd:ee:01", ssid: "SLEEP_LOCK", mhz: 2437, chan: 6, rssi: -46, first: tSec - 3600, last: tSec },
+                                        { bssid: "22:33:44:55:66:02", ssid: "SLEEP_PEER", mhz: 5180, chan: 36, rssi: -58, first: tSec - 3600, last: tSec }
+                                    ],
+                                    cells: []
+                                };
+                                var cons = [
+                                    { skey: "w:aa:bb:cc:dd:ee:01", id: "SLEEP_LOCK", type: "WIFI BSS", mhz: 2437, sig: -46 },
+                                    { skey: "w:22:33:44:55:66:02", id: "SLEEP_PEER", type: "WIFI BSS", mhz: 5180, sig: -58 }
+                                ];
+
+                                window.resetHudScopeHistory();
+                                window.HUD_LAST_TS = 0;
+                                window.HUD_RAF = 0;
+                                window.render();
+                                simNow += 2000;
+                                simMono += 2000;
+                                window.lastMsg = simNow;
+                                window.hudScopeLoop();
+
+                                var wf = window.HUD_WF;
+                                var wfDpr = (typeof wf._dpr === "number" && wf._dpr > 0) ? wf._dpr : 1;
+                                var WH = wf._logH || wf.height;
+                                var topRowPx = Math.round(1 * wfDpr);
+
+                                function countRowsLit(fromY, toY) {
+                                    var curWf = window.HUD_WF;
+                                    var c = curWf.getContext("2d");
+                                    var y0 = Math.max(0, fromY);
+                                    var y1 = Math.min(curWf.height, toY);
+                                    if (y1 <= y0) return 0;
+                                    var d = c.getImageData(0, y0, curWf.width, y1 - y0).data;
+                                    var n = 0;
+                                    for (var p = 0; p < d.length; p += 4) {
+                                        if (d[p] > 10 || d[p + 1] > 10 || d[p + 2] > 10) n++;
+                                    }
+                                    return n;
+                                }
+
+                                // 1. SLEEP 1500ms short absence return: row 0 seeded, gap rows below black, older rows shifted, HUD_RAF === 0
+                                var gapMs1500 = 1500;
+                                var gapRows1500 = Math.min(WH, Math.floor(gapMs1500 / (10000 / WH)));
+                                var gapPx1500 = Math.min(wf.height, Math.round(gapRows1500 * wfDpr));
+                                window.setView("wifi");
+                                simNow += gapMs1500;
+                                simMono += gapMs1500;
+                                window.lastMsg = simNow;
+                                window.setView("hud");
+                                window.hudScopeLoop();
+                                var sleep1500Row0Lit = countRowsLit(0, topRowPx);
+                                var sleep1500GapBelowLit = countRowsLit(topRowPx, gapPx1500);
+                                var sleep1500ShiftedOldLit = countRowsLit(gapPx1500, wf.height);
+                                var sleep1500Raf = window.HUD_RAF;
+                                var sleep1500SeedAfter = window.HUD_WF_SEED;
+
+                                // 2. SLEEP 5300ms long absence return: row 0 seeded, rows below row 0 black, HUD_RAF === 0
+                                window.setView("alerts");
+                                simNow += 5300;
+                                simMono += 5300;
+                                window.lastMsg = simNow;
+                                window.setView("hud");
+                                window.hudScopeLoop();
+                                var sleep5300Row0Lit = countRowsLit(0, topRowPx);
+                                var sleep5300BelowRow0Lit = countRowsLit(topRowPx, wf.height);
+                                var sleep5300Raf = window.HUD_RAF;
+                                var sleep5300SeedAfter = window.HUD_WF_SEED;
+
+                                // 3. SLEEP hidden-tab return: row 0 seeded, rows below row 0 black, HUD_RAF === 0
+                                simHidden = true;
+                                document.dispatchEvent(new Event("visibilitychange"));
+                                simNow += 1200;
+                                simMono += 1200;
+                                window.lastMsg = simNow;
+                                simHidden = false;
+                                document.dispatchEvent(new Event("visibilitychange"));
+                                window.hudScopeLoop();
+                                var sleepHiddenRow0Lit = countRowsLit(0, topRowPx);
+                                var sleepHiddenBelowRow0Lit = countRowsLit(topRowPx, wf.height);
+                                var sleepHiddenRaf = window.HUD_RAF;
+                                var sleepHiddenSeedAfter = window.HUD_WF_SEED;
+
+                                // 4. Paused Time Machine tmSet(15) scrub: row 0 seeded, rows below row 0 black, HUD_RAF === 0
+                                window.tmSet(15);
+                                window.hudScopeLoop();
+                                var tmPausedRow0Lit = countRowsLit(0, topRowPx);
+                                var tmPausedBelowRow0Lit = countRowsLit(topRowPx, wf.height);
+                                var tmPausedRaf = window.HUD_RAF;
+                                var tmPausedSeedAfter = window.HUD_WF_SEED;
+
+                                // 5. Paused scrub with 0 carriers stays clean black (ZERO-MOCK)
+                                window.hudWfClear();
+                                window.HUD_CONS = [];
+                                window.hudScopeLoop();
+                                var tmEmptyLit = countRowsLit(0, wf.height);
+
+                                // 6. Stale live telemetry (!wfPaused) must not seed row 0 on wfFrozen
+                                window.TM.on = false;
+                                window.TM.play = false;
+                                window.IS_CACHED = true;
+                                window.HUD_CONS = cons;
+                                window.hudWfClear();
+                                window.hudScopeLoop();
+                                var staleFrozenLit = countRowsLit(0, wf.height);
+
+                                return {
+                                    topRowPx: topRowPx,
+                                    gapPx1500: gapPx1500,
+                                    sleep1500Row0Lit: sleep1500Row0Lit,
+                                    sleep1500GapBelowLit: sleep1500GapBelowLit,
+                                    sleep1500ShiftedOldLit: sleep1500ShiftedOldLit,
+                                    sleep1500Raf: sleep1500Raf,
+                                    sleep1500SeedAfter: sleep1500SeedAfter,
+                                    sleep5300Row0Lit: sleep5300Row0Lit,
+                                    sleep5300BelowRow0Lit: sleep5300BelowRow0Lit,
+                                    sleep5300Raf: sleep5300Raf,
+                                    sleep5300SeedAfter: sleep5300SeedAfter,
+                                    sleepHiddenRow0Lit: sleepHiddenRow0Lit,
+                                    sleepHiddenBelowRow0Lit: sleepHiddenBelowRow0Lit,
+                                    sleepHiddenRaf: sleepHiddenRaf,
+                                    sleepHiddenSeedAfter: sleepHiddenSeedAfter,
+                                    tmPausedRow0Lit: tmPausedRow0Lit,
+                                    tmPausedBelowRow0Lit: tmPausedBelowRow0Lit,
+                                    tmPausedRaf: tmPausedRaf,
+                                    tmPausedSeedAfter: tmPausedSeedAfter,
+                                    tmEmptyLit: tmEmptyLit,
+                                    staleFrozenLit: staleFrozenLit
+                                };
+                            } finally {
+                                window.TM.on = false;
+                                window.TM.play = false;
+                                window.IS_CACHED = false;
+                                if (origHiddenDesc) {
+                                    Object.defineProperty(document, "hidden", origHiddenDesc);
+                                } else {
+                                    delete document.hidden;
+                                }
+                                window.requestAnimationFrame = origRAF;
+                                performance.now = origPerfNow;
+                                Date.now = origDateNow;
+                            }
+                        }"""
+                    )
+
+                    self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
+                    self.assertEqual(res["topRowPx"], dpr)
+                    self.assertGreater(res["gapPx1500"], res["topRowPx"])
+                    # 1. SLEEP 1500ms absence
+                    self.assertGreater(res["sleep1500Row0Lit"], 0)
+                    self.assertEqual(res["sleep1500GapBelowLit"], 0)
+                    self.assertGreater(res["sleep1500ShiftedOldLit"], 0)
+                    self.assertEqual(res["sleep1500Raf"], 0)
+                    self.assertFalse(res["sleep1500SeedAfter"])
+                    # 2. SLEEP 5300ms absence
+                    self.assertGreater(res["sleep5300Row0Lit"], 0)
+                    self.assertEqual(res["sleep5300BelowRow0Lit"], 0)
+                    self.assertEqual(res["sleep5300Raf"], 0)
+                    self.assertFalse(res["sleep5300SeedAfter"])
+                    # 3. SLEEP hidden-tab return
+                    self.assertGreater(res["sleepHiddenRow0Lit"], 0)
+                    self.assertEqual(res["sleepHiddenBelowRow0Lit"], 0)
+                    self.assertEqual(res["sleepHiddenRaf"], 0)
+                    self.assertFalse(res["sleepHiddenSeedAfter"])
+                    # 4. Paused Time Machine tmSet(15) scrub
+                    self.assertGreater(res["tmPausedRow0Lit"], 0)
+                    self.assertEqual(res["tmPausedBelowRow0Lit"], 0)
+                    self.assertEqual(res["tmPausedRaf"], 0)
+                    self.assertFalse(res["tmPausedSeedAfter"])
+                    # 5. Zero carriers stays clean black
+                    self.assertEqual(res["tmEmptyLit"], 0)
+                    # 6. Stale live telemetry stays untouched
+                    self.assertEqual(res["staleFrozenLit"], 0)
                 finally:
                     ctx.close()
 
