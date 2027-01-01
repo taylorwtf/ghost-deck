@@ -2163,100 +2163,127 @@ else
   fail "boot/power-governor.sh is retired" "file still exists"
 fi
 
-# 14a. prep() mounts full sysfs at $CH/sys idempotently without battery bind fallback
-setup_case "full_sysfs_mount_and_idempotent"
-BAT_SRC="$CASE_DIR/host_battery_sysfs"
-BAT_DST="$CH/sys/class/power_supply/battery"
-mkdir -p "$BAT_SRC"
-printf '50\n' > "$BAT_SRC/capacity"
-BATTERY_SYSFS_SRC="$BAT_SRC"
-BATTERY_SYSFS_DST="$BAT_DST"
+# 14a. prep() bind-mounts required sysfs subpaths (resolving /sys/class/* symlinks) without mounting full /sys
+setup_case "sysfs_subpath_mounts_and_idempotent"
+HOST_SYS="$CASE_DIR/host_sys"
+REAL_BAT="$HOST_SYS/devices/soc/qpnp-fg/power_supply/battery"
+REAL_USB="$HOST_SYS/devices/soc/qpnp-smb/power_supply/usb"
+REAL_CPU0="$HOST_SYS/devices/system/cpu/cpufreq/policy0"
+REAL_GPU="$HOST_SYS/devices/soc/1c00000.qcom,kgsl-3d0/devfreq/1c00000.qcom,kgsl-3d0"
+REAL_TZ0="$HOST_SYS/devices/virtual/thermal/thermal_zone0"
+REAL_ZRAM="$HOST_SYS/devices/virtual/block/zram0"
+REAL_BL="$HOST_SYS/devices/soc/1a98000.qcom,mdss_mdp/leds/lcd-backlight"
+
+mkdir -p "$REAL_BAT" "$REAL_USB" "$REAL_CPU0" "$REAL_GPU" "$REAL_TZ0" "$REAL_ZRAM" "$REAL_BL"
+mkdir -p "$HOST_SYS/class/power_supply" "$HOST_SYS/devices/system/cpu/cpu0" \
+  "$HOST_SYS/class/devfreq" "$HOST_SYS/class/thermal" "$HOST_SYS/block" "$HOST_SYS/class/leds"
+ln -s "$REAL_BAT" "$HOST_SYS/class/power_supply/battery"
+ln -s "$REAL_USB" "$HOST_SYS/class/power_supply/usb"
+ln -s "$REAL_CPU0" "$HOST_SYS/devices/system/cpu/cpu0/cpufreq"
+ln -s "$REAL_GPU" "$HOST_SYS/class/devfreq/1c00000.qcom,kgsl-3d0"
+ln -s "$REAL_TZ0" "$HOST_SYS/class/thermal/thermal_zone0"
+ln -s "$REAL_ZRAM" "$HOST_SYS/block/zram0"
+ln -s "$REAL_BL" "$HOST_SYS/class/leds/lcd-backlight"
+# Add a dangling symlink under devfreq to confirm it is skipped safely
+ln -s "$HOST_SYS/devices/does_not_exist" "$HOST_SYS/class/devfreq/dangling-dev"
+
+SYSFS_SRC_ROOT="$HOST_SYS"
+BATTERY_SYSFS_SRC="$HOST_SYS/class/power_supply/battery"
+BATTERY_SYSFS_DST="$CH/sys/class/power_supply/battery"
+USB_SYSFS_SRC="$HOST_SYS/class/power_supply/usb"
+USB_SYSFS_DST="$CH/sys/class/power_supply/usb"
 cat > "$MOCK_BIN/mount" <<EOF
 #!/bin/sh
 for _arg in "\$@"; do _tgt="\$_arg"; done
 printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
-if [ "\$_tgt" = "$CH/sys" ]; then
-  printf 'sysfs %s sysfs rw,relatime 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
-else
-  printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
-fi
+case "\$_tgt" in
+  "$CH/sys"/*) printf 'sysfs %s sysfs rw,relatime 0 0\n' "\$_tgt" >> "$PROC_MOUNTS" ;;
+  *) printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS" ;;
+esac
 exit 0
 EOF
 chmod 755 "$MOCK_BIN/mount"
 
 if prep; then
-  pass "prep() mounts full sysfs into chroot"
+  pass "prep() bind-mounts required sysfs subpaths into chroot"
 else
-  fail "prep() mounts full sysfs into chroot" "returned non-zero: $MOUNT_ERR"
+  fail "prep() bind-mounts required sysfs subpaths into chroot" "returned non-zero: $MOUNT_ERR"
 fi
 MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
-assert_contains "prep() mounts full sysfs at \$CH/sys" "-t sysfs sysfs $CH/sys" "$MOUNT_LOG_CONTENT"
-assert_not_contains "prep() skips battery bind fallback when full sysfs succeeds" "$BAT_DST" "$MOUNT_LOG_CONTENT"
-PROC_MOUNTS_CONTENT=$(cat "$PROC_MOUNTS")
-assert_contains "proc mounts contains sysfs entry at \$CH/sys" "sysfs $CH/sys sysfs" "$PROC_MOUNTS_CONTENT"
+assert_not_contains "prep() does not mount full sysfs at \$CH/sys" "-t sysfs sysfs $CH/sys" "$MOUNT_LOG_CONTENT"
+assert_contains "prep() bind-mounts resolved battery sysfs subpath" "-o bind $REAL_BAT $CH/sys/class/power_supply/battery" "$MOUNT_LOG_CONTENT"
+assert_contains "prep() bind-mounts resolved usb sysfs subpath" "-o bind $REAL_USB $CH/sys/class/power_supply/usb" "$MOUNT_LOG_CONTENT"
+assert_contains "prep() bind-mounts resolved cpufreq sysfs subpath" "-o bind $REAL_CPU0 $CH/sys/devices/system/cpu/cpu0/cpufreq" "$MOUNT_LOG_CONTENT"
+assert_contains "prep() bind-mounts resolved devfreq sysfs subpath" "-o bind $REAL_GPU $CH/sys/class/devfreq/1c00000.qcom,kgsl-3d0" "$MOUNT_LOG_CONTENT"
+assert_contains "prep() bind-mounts resolved thermal sysfs subpath" "-o bind $REAL_TZ0 $CH/sys/class/thermal/thermal_zone0" "$MOUNT_LOG_CONTENT"
+assert_contains "prep() bind-mounts resolved zram0 sysfs subpath" "-o bind $REAL_ZRAM $CH/sys/block/zram0" "$MOUNT_LOG_CONTENT"
+assert_contains "prep() bind-mounts resolved lcd-backlight sysfs subpath" "-o bind $REAL_BL $CH/sys/class/leds/lcd-backlight" "$MOUNT_LOG_CONTENT"
+assert_not_contains "prep() skips dangling symlink devfreq source" "dangling-dev" "$MOUNT_LOG_CONTENT"
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_contains "prep() logs dangling symlink skip warning" "is a dangling symlink" "$LOG_CONTENT"
 
 # Second prep() call must be idempotent (0 additional mount calls)
 : > "$STATE_DIR/mount.log"
 if prep; then
-  pass "prep() is idempotent when full sysfs and other mounts are present"
+  pass "prep() is idempotent when sysfs subpath mounts and other mounts are present"
 else
-  fail "prep() is idempotent when full sysfs and other mounts are present" "returned non-zero: $MOUNT_ERR"
+  fail "prep() is idempotent when sysfs subpath mounts and other mounts are present" "returned non-zero: $MOUNT_ERR"
 fi
 assert_eq "second prep() invokes mount 0 times" "0" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
+SYSFS_SRC_ROOT="/sys"
 BATTERY_SYSFS_SRC="/sys/class/power_supply/battery"
 BATTERY_SYSFS_DST=""
+USB_SYSFS_SRC="/sys/class/power_supply/usb"
+USB_SYSFS_DST=""
 teardown_case
 
-# 14b. When full sysfs mount fails, prep() falls back to battery bind mount and stays healthy
-setup_case "full_sysfs_fails_battery_fallback"
-BAT_SRC="$CASE_DIR/host_battery_sysfs"
-BAT_DST="$CH/sys/class/power_supply/battery"
-mkdir -p "$BAT_SRC"
-printf '50\n' > "$BAT_SRC/capacity"
-BATTERY_SYSFS_SRC="$BAT_SRC"
-BATTERY_SYSFS_DST="$BAT_DST"
+# 14b. Missing optional sysfs subpaths are skipped cleanly without blocking boot
+setup_case "sysfs_subpaths_missing_absent"
+HOST_SYS="$CASE_DIR/empty_host_sys"
+mkdir -p "$HOST_SYS"
+SYSFS_SRC_ROOT="$HOST_SYS"
+BATTERY_SYSFS_SRC="$HOST_SYS/class/power_supply/battery"
+BATTERY_SYSFS_DST="$CH/sys/class/power_supply/battery"
+USB_SYSFS_SRC="$HOST_SYS/class/power_supply/usb"
+USB_SYSFS_DST="$CH/sys/class/power_supply/usb"
 cat > "$MOCK_BIN/mount" <<EOF
 #!/bin/sh
 for _arg in "\$@"; do _tgt="\$_arg"; done
 printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
-if [ "\$_tgt" = "$CH/sys" ]; then
-  printf 'EPERM: sysfs mount blocked\n' >&2
-  exit 32
-fi
 printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
 exit 0
 EOF
 chmod 755 "$MOCK_BIN/mount"
 
 if prep; then
-  pass "prep() falls back to battery bind mount when full sysfs fails"
+  pass "prep() succeeds when all optional sysfs subpaths are absent"
 else
-  fail "prep() falls back to battery bind mount when full sysfs fails" "returned non-zero: $MOUNT_ERR"
+  fail "prep() succeeds when all optional sysfs subpaths are absent" "returned non-zero: $MOUNT_ERR"
 fi
 MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
-assert_contains "prep() attempts full sysfs mount first" "-t sysfs sysfs $CH/sys" "$MOUNT_LOG_CONTENT"
-assert_contains "prep() falls back to binding BATTERY_SYSFS_SRC to BATTERY_SYSFS_DST" "-o bind $BAT_SRC $BAT_DST" "$MOUNT_LOG_CONTENT"
-LOG_CONTENT=$(cat "$HOST_LOG")
-assert_contains "full sysfs failure logs optional mount degraded warning" "WARN optional mount degraded" "$LOG_CONTENT"
-assert_contains "full sysfs failure logs stderr" "sysfs mount blocked" "$LOG_CONTENT"
+assert_not_contains "prep() does not attempt mount for missing sysfs subpaths" "$CH/sys/" "$MOUNT_LOG_CONTENT"
+SYSFS_SRC_ROOT="/sys"
 BATTERY_SYSFS_SRC="/sys/class/power_supply/battery"
 BATTERY_SYSFS_DST=""
+USB_SYSFS_SRC="/sys/class/power_supply/usb"
+USB_SYSFS_DST=""
 teardown_case
 
-# 14c. Optional full sysfs + battery fallback failure both degrade gracefully (prep() returns 0)
+# 14c. Optional sysfs subpath bind-mount failure degrades gracefully (prep() returns 0)
 setup_case "battery_sysfs_optional_degraded"
-BAT_SRC="$CASE_DIR/missing_battery_sysfs"
+HOST_SYS="$CASE_DIR/host_sys_err"
+BAT_SRC="$HOST_SYS/class/power_supply/battery"
 BAT_DST="$CH/sys/class/power_supply/battery"
+mkdir -p "$BAT_SRC"
+SYSFS_SRC_ROOT="$HOST_SYS"
 BATTERY_SYSFS_SRC="$BAT_SRC"
 BATTERY_SYSFS_DST="$BAT_DST"
+USB_SYSFS_SRC="$HOST_SYS/class/power_supply/usb"
+USB_SYSFS_DST="$CH/sys/class/power_supply/usb"
 cat > "$MOCK_BIN/mount" <<EOF
 #!/bin/sh
 for _arg in "\$@"; do _tgt="\$_arg"; done
 printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
-if [ "\$_tgt" = "$CH/sys" ]; then
-  printf 'EPERM: sysfs mount unavailable\n' >&2
-  exit 32
-fi
 if [ "\$_tgt" = "$BAT_DST" ]; then
   printf 'ENOENT: battery sysfs unavailable\n' >&2
   exit 2
@@ -2267,19 +2294,29 @@ EOF
 chmod 755 "$MOCK_BIN/mount"
 
 if prep; then
-  pass "prep() returns 0 when both optional full sysfs and battery fallback fail"
+  pass "prep() returns 0 when optional battery sysfs subpath mount fails"
 else
-  fail "prep() returns 0 when both optional full sysfs and battery fallback fail" "returned non-zero: $MOUNT_ERR"
+  fail "prep() returns 0 when optional battery sysfs subpath mount fails" "returned non-zero: $MOUNT_ERR"
 fi
 LOG_CONTENT=$(cat "$HOST_LOG")
 assert_contains "battery sysfs failure logs degraded warning" "WARN optional mount degraded" "$LOG_CONTENT"
 assert_contains "battery sysfs failure logs stderr" "battery sysfs unavailable" "$LOG_CONTENT"
+SYSFS_SRC_ROOT="/sys"
 BATTERY_SYSFS_SRC="/sys/class/power_supply/battery"
 BATTERY_SYSFS_DST=""
+USB_SYSFS_SRC="/sys/class/power_supply/usb"
+USB_SYSFS_DST=""
 teardown_case
 
-# 14d. Symlink at $CH/sys is refused without mounting full sysfs or traversing into battery fallback
+# 14d. Symlink at $CH/sys is refused without traversing into any sysfs subpath bind-mount
 setup_case "full_sysfs_symlink_target"
+HOST_SYS="$CASE_DIR/host_sys_sym"
+mkdir -p "$HOST_SYS/class/power_supply/battery" "$HOST_SYS/block/zram0"
+SYSFS_SRC_ROOT="$HOST_SYS"
+BATTERY_SYSFS_SRC="$HOST_SYS/class/power_supply/battery"
+BATTERY_SYSFS_DST="$CH/sys/class/power_supply/battery"
+USB_SYSFS_SRC="$HOST_SYS/class/power_supply/usb"
+USB_SYSFS_DST="$CH/sys/class/power_supply/usb"
 SYS_REAL="$CASE_DIR/real_sys"
 mkdir -p "$SYS_REAL"
 ln -s "$SYS_REAL" "$CH/sys"
@@ -2298,29 +2335,36 @@ else
   fail "prep() stays healthy when \$CH/sys symlink is refused" "returned non-zero: $MOUNT_ERR"
 fi
 MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
-assert_not_contains "prep() does not mount over symlink \$CH/sys" "-t sysfs sysfs $CH/sys" "$MOUNT_LOG_CONTENT"
-assert_not_contains "prep() does not fall back through symlink \$CH/sys" "$CH/sys/class/power_supply/battery" "$MOUNT_LOG_CONTENT"
+assert_not_contains "prep() does not mount full sysfs over symlink \$CH/sys" "-t sysfs sysfs $CH/sys" "$MOUNT_LOG_CONTENT"
+assert_not_contains "prep() does not bind-mount subpaths through symlink \$CH/sys" "$CH/sys/" "$MOUNT_LOG_CONTENT"
 LOG_CONTENT=$(cat "$HOST_LOG")
 assert_contains "prep() logs \$CH/sys symlink refusal" "sysfs target $CH/sys is a symlink" "$LOG_CONTENT"
+SYSFS_SRC_ROOT="/sys"
+BATTERY_SYSFS_SRC="/sys/class/power_supply/battery"
+BATTERY_SYSFS_DST=""
+USB_SYSFS_SRC="/sys/class/power_supply/usb"
+USB_SYSFS_DST=""
 teardown_case
 
-# 14e. Symlink battery sysfs fallback target is refused without mounting when full sysfs fails
+# 14e. Symlink sysfs subpath target (or intermediate parent) is refused without mounting
 setup_case "battery_sysfs_symlink_target"
-BAT_SRC="$CASE_DIR/host_battery_sysfs"
+HOST_SYS="$CASE_DIR/host_sys_subsym"
+BAT_SRC="$HOST_SYS/class/power_supply/battery"
+USB_SRC="$HOST_SYS/class/power_supply/usb"
 BAT_REAL="$CASE_DIR/real_target"
 BAT_DST="$CH/sys/class/power_supply/battery"
-mkdir -p "$BAT_SRC" "$BAT_REAL" "$(dirname "$BAT_DST")"
+USB_DST="$CH/sys/class/power_supply/usb"
+mkdir -p "$BAT_SRC" "$USB_SRC" "$BAT_REAL" "$(dirname "$BAT_DST")"
 ln -s "$BAT_REAL" "$BAT_DST"
+SYSFS_SRC_ROOT="$HOST_SYS"
 BATTERY_SYSFS_SRC="$BAT_SRC"
 BATTERY_SYSFS_DST="$BAT_DST"
+USB_SYSFS_SRC="$USB_SRC"
+USB_SYSFS_DST="$USB_DST"
 cat > "$MOCK_BIN/mount" <<EOF
 #!/bin/sh
 for _arg in "\$@"; do _tgt="\$_arg"; done
 printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
-if [ "\$_tgt" = "$CH/sys" ]; then
-  printf 'EPERM: sysfs mount unavailable\n' >&2
-  exit 32
-fi
 printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
 exit 0
 EOF
@@ -2333,10 +2377,14 @@ else
 fi
 MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
 assert_not_contains "prep() does not mount over symlink battery sysfs target" "$BAT_DST" "$MOUNT_LOG_CONTENT"
+assert_contains "prep() still bind-mounts sibling non-symlink usb sysfs target" "$USB_DST" "$MOUNT_LOG_CONTENT"
 LOG_CONTENT=$(cat "$HOST_LOG")
 assert_contains "prep() logs battery sysfs symlink refusal" "battery sysfs target" "$LOG_CONTENT"
+SYSFS_SRC_ROOT="/sys"
 BATTERY_SYSFS_SRC="/sys/class/power_supply/battery"
 BATTERY_SYSFS_DST=""
+USB_SYSFS_SRC="/sys/class/power_supply/usb"
+USB_SYSFS_DST=""
 teardown_case
 
 # ==============================================================================

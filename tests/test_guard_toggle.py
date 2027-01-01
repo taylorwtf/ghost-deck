@@ -1066,6 +1066,126 @@ class TestGuardToggle(unittest.TestCase):
         pid_file.write_text("", encoding="utf-8")
         self.assertEqual(deck_server.battery()["guard"], "off")
 
+    def test_guard_sh_shim_launches_single_instance_nonblocking_and_stops_via_toggle(self) -> None:
+        guard_sh = REPO_ROOT / "boot" / "guard.sh"
+        self.assertTrue(guard_sh.is_file())
+        pid_file = Path(self.sent_dir) / "guard-daemon.pid"
+        state_file = Path(self.sent_dir) / "guard.state"
+        ctrl_file = self.sys_root / "class" / "power_supply" / "battery" / "charging_enabled"
+        lock_path = os.path.join(self.tmpdir, "guard_shim.lock")
+        log_path = os.path.join(self.tmpdir, "guard_shim.jsonl")
+
+        # Configure subpath-only sysfs mount in /proc/mounts to verify full end-to-end flow
+        bat_subpath = str(self.sys_root / "class" / "power_supply" / "battery")
+        (self.proc_root / "mounts").write_text(
+            f"proc /proc proc rw,relatime 0 0\n"
+            f"sysfs {bat_subpath} sysfs rw,relatime 0 0\n",
+            encoding="utf-8",
+        )
+
+        env = os.environ.copy()
+        env.pop("DECK_LAB_POWER_PROFILE", None)
+        env["GUARD_PYTHON"] = sys.executable
+        env["GUARD_SCRIPT"] = str(REPO_ROOT / "deck" / "lab" / "power_profile" / "battery_guard.py")
+        env["GUARD_STATE_DIR"] = self.sent_dir
+        env["GUARD_PID_FILE"] = str(pid_file)
+        env["GUARD_STATE_FILE"] = str(state_file)
+
+        shim_cmd = [
+            "sh",
+            str(guard_sh),
+            "--interval",
+            "0.1",
+            "--sys-root",
+            str(self.sys_root),
+            "--proc-root",
+            str(self.proc_root),
+            "--lock-path",
+            lock_path,
+            "--log-path",
+            log_path,
+        ]
+
+        # 1. Running guard.sh via subprocess.run must return exit code 0 promptly without blocking
+        t0 = time.monotonic()
+        proc = subprocess.run(
+            shim_cmd,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+        elapsed = time.monotonic() - t0
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertLess(elapsed, 3.0)
+        self.assertTrue(pid_file.is_file())
+        pid = int(pid_file.read_text(encoding="utf-8").strip())
+        self._spawned_pids.append(pid)
+
+        # Wait for battery_guard.py to apply hysteresis (85% -> paused, charging_enabled=0)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if state_file.is_file() and ctrl_file.read_text(encoding="utf-8").strip() == "0":
+                break
+            time.sleep(0.05)
+
+        self.assertTrue(deck_server._is_guard_pid_alive(pid))
+        self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "0")
+        parts = state_file.read_text(encoding="utf-8").strip().split()
+        self.assertEqual(len(parts), 3)
+        self.assertEqual(parts[0], "paused")
+        self.assertEqual(parts[1], "85")
+        self.assertTrue(parts[2].isdigit())
+
+        # 2. Second invocation of guard.sh must not spawn a duplicate instance
+        proc2 = subprocess.run(
+            shim_cmd,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+        self.assertEqual(proc2.returncode, 0, msg=proc2.stderr)
+        self.assertEqual(int(pid_file.read_text(encoding="utf-8").strip()), pid)
+
+        # 3. Toggling guard_toggle off in deck_server.py stops the guard cleanly and writes atomic off state
+        res_off = deck_server.do_action(
+            {"action": "guard_toggle", "value": "off"}, auth_token=self.token
+        )
+        self.assertEqual(res_off, {"ok": True})
+        self.assertFalse(deck_server._is_guard_pid_alive(pid))
+        self.assertEqual(pid_file.read_text(encoding="utf-8"), "")
+        self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "1")
+        off_parts = state_file.read_text(encoding="utf-8").strip().split()
+        self.assertEqual(len(off_parts), 3)
+        self.assertEqual(off_parts[0], "off")
+        self.assertEqual(off_parts[1], "85")
+        self.assertTrue(off_parts[2].isdigit())
+
+    def test_guard_sh_shim_refuses_symlink_pid_file(self) -> None:
+        guard_sh = REPO_ROOT / "boot" / "guard.sh"
+        decoy = Path(self.tmpdir) / "decoy.pid"
+        decoy.write_text("original\n", encoding="utf-8")
+        sym_pid = Path(self.sent_dir) / "guard-daemon.pid"
+        os.symlink(decoy, sym_pid)
+
+        env = os.environ.copy()
+        env["GUARD_PYTHON"] = sys.executable
+        env["GUARD_SCRIPT"] = str(REPO_ROOT / "deck" / "lab" / "power_profile" / "battery_guard.py")
+        env["GUARD_PID_FILE"] = str(sym_pid)
+        env["GUARD_STATE_FILE"] = str(Path(self.sent_dir) / "guard.state")
+
+        proc = subprocess.run(
+            ["sh", str(guard_sh)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("symlink", proc.stderr)
+        self.assertEqual(decoy.read_text(encoding="utf-8"), "original\n")
+
 
 if __name__ == "__main__":
     unittest.main()

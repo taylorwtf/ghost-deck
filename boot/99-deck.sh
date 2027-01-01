@@ -41,9 +41,11 @@ WIFI_SOCKETS_LEGACY_SRC="${WIFI_SOCKETS_LEGACY_SRC:-/data/misc/wifi/sockets}"
 WIFI_SOCKETS_SRC="${WIFI_SOCKETS_SRC:-}"
 WIFI_SOCKETS_DST="${WIFI_SOCKETS_DST:-}"
 WIFI_SOCKETS_VENDOR_DST="${WIFI_SOCKETS_VENDOR_DST:-}"
+SYSFS_SRC_ROOT="${SYSFS_SRC_ROOT:-/sys}"
 BATTERY_SYSFS_SRC="${BATTERY_SYSFS_SRC:-/sys/class/power_supply/battery}"
 BATTERY_SYSFS_DST="${BATTERY_SYSFS_DST:-}"
 USB_SYSFS_SRC="${USB_SYSFS_SRC:-/sys/class/power_supply/usb}"
+USB_SYSFS_DST="${USB_SYSFS_DST:-}"
 USB_INPUT_CURRENT_MAX_UA="${USB_INPUT_CURRENT_MAX_UA:-}"
 WIFISCAN_PKG_DIR="${WIFISCAN_PKG_DIR:-/data/data/com.local.wifiscan}"
 WIFISCAN_SRC="${WIFISCAN_SRC:-}"
@@ -1578,6 +1580,48 @@ _check_mount_target_not_symlink() {
   return 0
 }
 
+# Bind-mount an optional sysfs subpath into the chroot, resolving real sysfs
+# directories so symlinks under /sys/class/* do not become dangling inside $CH.
+# Usage: _bind_mount_sysfs_subpath <label> <src> <dst>
+_bind_mount_sysfs_subpath() {
+  _bms_label="$1"
+  _bms_src="$2"
+  _bms_dst="$3"
+
+  if ! _check_mount_target_not_symlink "$CH" "$_bms_dst"; then
+    boot_log "[BOOT] WARN optional mount refused: ${_bms_label} sysfs target $_bms_dst ($TRUST_ERR)"
+    return 0
+  fi
+
+  if is_mounted "$_bms_dst"; then
+    return 0
+  fi
+
+  if [ ! -e "$_bms_src" ]; then
+    if [ -L "$_bms_src" ]; then
+      boot_log "[BOOT] WARN optional mount skipped: ${_bms_label} sysfs source $_bms_src is a dangling symlink"
+    fi
+    return 0
+  fi
+
+  _bms_real_src=$(CDPATH= cd -P -- "$_bms_src" 2>/dev/null && pwd)
+  if [ -z "$_bms_real_src" ] || [ ! -d "$_bms_real_src" ]; then
+    boot_log "[BOOT] WARN optional mount skipped: ${_bms_label} sysfs source $_bms_src is not a directory"
+    return 0
+  fi
+
+  _prep_mkdir_err=$(mkdir -p "$_bms_dst" 2>&1)
+  _prep_mkdir_rc=$?
+  if [ "$_prep_mkdir_rc" -ne 0 ]; then
+    _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
+    boot_log "[BOOT] WARN optional mount degraded: failed to create $_bms_dst (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+    return 0
+  fi
+
+  mount_with_retry "$_bms_dst" optional -o bind "$_bms_real_src" "$_bms_dst" || true
+  return 0
+}
+
 # --- prepare chroot kernel interfaces (idempotent) ---
 prep() {
   TRUST_ERR=""
@@ -1773,40 +1817,48 @@ prep() {
     fi
   fi
 
-  # 8. Full sysfs mount (optional; enables power_profile probing, cpufreq, backlight, and battery_guard)
-  # Falls back to battery-only bind mount only when mounting full sysfs at $CH/sys fails.
-  _sysfs_mounted=0
+  # 8. Restricted sysfs subpath bind-mounts (optional; exposes only required
+  # power_supply, cpufreq, devfreq, thermal, zram0, and lcd-backlight nodes
+  # while keeping unrelated kernel sysfs nodes hidden from chroot processes).
   if [ -L "$CH/sys" ]; then
     boot_log "[BOOT] WARN optional mount refused: sysfs target $CH/sys is a symlink"
-  elif is_mounted "$CH/sys"; then
-    _sysfs_mounted=1
   else
-    _prep_mkdir_err=$(mkdir -p "$CH/sys" 2>&1)
-    _prep_mkdir_rc=$?
-    if [ "$_prep_mkdir_rc" -ne 0 ]; then
-      _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
-      boot_log "[BOOT] WARN optional mount degraded: failed to create $CH/sys (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
-    elif mount_with_retry "$CH/sys" optional -t sysfs sysfs "$CH/sys"; then
-      _sysfs_mounted=1
-    fi
-  fi
-
-  # 8b. Battery sysfs bind fallback (optional; only when full sysfs mount failed and $CH/sys is not a symlink)
-  if [ "$_sysfs_mounted" -eq 0 ] && [ ! -L "$CH/sys" ]; then
-    _bat_src="${BATTERY_SYSFS_SRC:-/sys/class/power_supply/battery}"
+    _sys_root="${SYSFS_SRC_ROOT:-/sys}"
+    _bat_src="${BATTERY_SYSFS_SRC:-$_sys_root/class/power_supply/battery}"
     _bat_dst="${BATTERY_SYSFS_DST:-$CH/sys/class/power_supply/battery}"
-    if [ -L "$_bat_dst" ]; then
-      boot_log "[BOOT] WARN optional mount refused: battery sysfs target $_bat_dst is a symlink"
-    elif ! is_mounted "$_bat_dst"; then
-      _prep_mkdir_err=$(mkdir -p "$_bat_dst" 2>&1)
-      _prep_mkdir_rc=$?
-      if [ "$_prep_mkdir_rc" -ne 0 ]; then
-        _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
-        boot_log "[BOOT] WARN optional mount degraded: failed to create $_bat_dst (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
-      else
-        mount_with_retry "$_bat_dst" optional -o bind "$_bat_src" "$_bat_dst" || true
-      fi
-    fi
+    _usb_src="${USB_SYSFS_SRC:-$_sys_root/class/power_supply/usb}"
+    _usb_dst="${USB_SYSFS_DST:-$CH/sys/class/power_supply/usb}"
+
+    # 8a. Power supply: battery and usb
+    _bind_mount_sysfs_subpath "battery" "$_bat_src" "$_bat_dst"
+    _bind_mount_sysfs_subpath "usb" "$_usb_src" "$_usb_dst"
+
+    # 8b. CPU frequency scaling (per-CPU cpufreq directories)
+    for _cpu_cf in "$_sys_root"/devices/system/cpu/cpu*/cpufreq; do
+      [ -e "$_cpu_cf" ] || [ -L "$_cpu_cf" ] || continue
+      _cpu_name=$(basename "$(dirname "$_cpu_cf")")
+      _bind_mount_sysfs_subpath "cpufreq($_cpu_name)" "$_cpu_cf" "$CH/sys/devices/system/cpu/$_cpu_name/cpufreq"
+    done
+
+    # 8c. GPU / bus devfreq devices (resolve each /sys/class/devfreq/* entry)
+    for _df_entry in "$_sys_root"/class/devfreq/*; do
+      [ -e "$_df_entry" ] || [ -L "$_df_entry" ] || continue
+      _df_name=$(basename "$_df_entry")
+      _bind_mount_sysfs_subpath "devfreq($_df_name)" "$_df_entry" "$CH/sys/class/devfreq/$_df_name"
+    done
+
+    # 8d. Thermal zones (resolve each /sys/class/thermal/thermal_zone* entry)
+    for _tz_entry in "$_sys_root"/class/thermal/thermal_zone*; do
+      [ -e "$_tz_entry" ] || [ -L "$_tz_entry" ] || continue
+      _tz_name=$(basename "$_tz_entry")
+      _bind_mount_sysfs_subpath "thermal($_tz_name)" "$_tz_entry" "$CH/sys/class/thermal/$_tz_name"
+    done
+
+    # 8e. zRAM block stats
+    _bind_mount_sysfs_subpath "zram0" "$_sys_root/block/zram0" "$CH/sys/block/zram0"
+
+    # 8f. Display backlight control
+    _bind_mount_sysfs_subpath "lcd-backlight" "$_sys_root/class/leds/lcd-backlight" "$CH/sys/class/leds/lcd-backlight"
   fi
 
   # 9. Dedicated USB pull auth token directory bind mount (optional, read-only in chroot)

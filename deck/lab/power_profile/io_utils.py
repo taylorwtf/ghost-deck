@@ -156,12 +156,15 @@ def check_sysfs_available(
     sys_root: str = "/sys",
     proc_root: str = "/proc",
 ) -> Dict[str, Any]:
-    """Detect whether /sys is mounted and populated (handles Ubuntu chroot missing /sys).
+    """Detect whether /sys (or required sysfs subpaths) is mounted and populated.
 
     Checks directory existence, expected sysfs top-level subdirectories
     (``devices``, ``class``, ``block``), and ``<proc_root>/mounts`` when
     inspecting ``/sys`` (or when ``<proc_root>/mounts`` is explicitly provided
-    alongside a custom ``proc_root``).
+    alongside a custom ``proc_root``). Accepts both a full ``sysfs`` mount at
+    ``norm_sys`` and restricted ``sysfs`` subpath bind-mounts under
+    ``norm_sys + "/"``, recording all matched mount paths so callers can
+    distinguish full mounts from partial subpath mounts.
     """
     norm_sys = os.path.normpath(sys_root)
     result: Dict[str, Any] = {
@@ -171,6 +174,8 @@ def check_sysfs_available(
         "populated": False,
         "proc_mounts_checked": False,
         "proc_mounts_sysfs": None,
+        "full_mount": False,
+        "sysfs_mounts": [],
         "partial_mounts": [],
         "reason": None,
         "diagnostic": None,
@@ -195,8 +200,8 @@ def check_sysfs_available(
         return result
 
     # When inspecting real /sys (or when a custom proc_root/mounts is supplied),
-    # cross-check /proc/mounts to catch unmounted chroot directories or partial
-    # subpath fallback mounts (e.g. battery-only bind-mounts).
+    # cross-check /proc/mounts to verify at least one sysfs mount at norm_sys
+    # or under norm_sys + "/".
     mounts_path = os.path.join(proc_root, "mounts")
     should_check_mounts = norm_sys == "/sys" or (
         os.path.normpath(proc_root) != "/proc" and os.path.isfile(mounts_path)
@@ -205,31 +210,39 @@ def check_sysfs_available(
         mounts_text = safe_read_text(mounts_path)
         if mounts_text is not None:
             result["proc_mounts_checked"] = True
-            mounted = False
-            subpath_prefix = norm_sys.rstrip("/") + "/"
+            full_mount = False
+            subpath_prefix = "/" if norm_sys == "/" else norm_sys.rstrip("/") + "/"
+            sysfs_mounts = []
             partial_mounts = []
+            seen = set()
             for line in mounts_text.splitlines():
                 parts = line.split()
                 if len(parts) < 3 or parts[2] != "sysfs":
                     continue
-                if parts[1] == norm_sys:
-                    mounted = True
-                    break
-                if parts[1].startswith(subpath_prefix):
-                    partial_mounts.append(parts[1])
+                mount_point = parts[1]
+                if mount_point == norm_sys:
+                    full_mount = True
+                    if mount_point not in seen:
+                        seen.add(mount_point)
+                        sysfs_mounts.append(mount_point)
+                elif mount_point.startswith(subpath_prefix):
+                    if mount_point not in seen:
+                        seen.add(mount_point)
+                        sysfs_mounts.append(mount_point)
+                        partial_mounts.append(mount_point)
+            mounted = full_mount or bool(partial_mounts)
             result["proc_mounts_sysfs"] = mounted
+            result["full_mount"] = full_mount
+            result["sysfs_mounts"] = sysfs_mounts
+            result["partial_mounts"] = partial_mounts
             if not mounted:
-                if partial_mounts:
-                    result["partial_mounts"] = partial_mounts
-                    result["reason"] = "sysfs_partial_mount_only"
-                    result["diagnostic"] = (
-                        f"Full sysfs is not mounted at {norm_sys}; only partial "
-                        f"fallback sysfs subpath mount(s) detected: "
-                        f"{', '.join(partial_mounts)}"
-                    )
-                else:
-                    result["reason"] = "sysfs_not_in_proc_mounts"
+                result["reason"] = "sysfs_not_in_proc_mounts"
                 return result
+            if not full_mount:
+                result["diagnostic"] = (
+                    f"Subpath sysfs bind-mount(s) detected under {norm_sys}: "
+                    f"{', '.join(partial_mounts)}"
+                )
 
     result["available"] = True
     result["reason"] = "ok"
