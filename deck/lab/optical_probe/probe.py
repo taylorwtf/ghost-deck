@@ -87,6 +87,15 @@ def _read_text_file(path: str, max_bytes: int = 1024) -> Optional[str]:
         return None
 
 
+def _safe_listdir(path: str) -> List[str]:
+    if not os.path.isdir(path):
+        return []
+    try:
+        return sorted(os.listdir(path))
+    except OSError:
+        return []
+
+
 def _parse_v4l2_capability(buf: bytes) -> Optional[Dict[str, Any]]:
     if len(buf) < 104:
         return None
@@ -187,10 +196,8 @@ def inspect_dev_nodes(
 def inspect_sysfs_video4linux(sys_root: str) -> List[Dict[str, Any]]:
     """Inspect ``/sys/class/video4linux/*`` metadata."""
     base = os.path.join(sys_root, "class", "video4linux")
-    if not os.path.isdir(base):
-        return []
     entries: List[Dict[str, Any]] = []
-    for name in sorted(os.listdir(base)):
+    for name in _safe_listdir(base):
         node_dir = os.path.join(base, name)
         if not os.path.isdir(node_dir):
             continue
@@ -217,10 +224,8 @@ def inspect_sysfs_video4linux(sys_root: str) -> List[Dict[str, Any]]:
 def inspect_sysfs_leds(sys_root: str) -> List[Dict[str, Any]]:
     """Inspect ``/sys/class/leds/*`` for flash/torch and indicator LEDs."""
     base = os.path.join(sys_root, "class", "leds")
-    if not os.path.isdir(base):
-        return []
     entries: List[Dict[str, Any]] = []
-    for name in sorted(os.listdir(base)):
+    for name in _safe_listdir(base):
         led_dir = os.path.join(base, name)
         if not os.path.isdir(led_dir):
             continue
@@ -244,9 +249,7 @@ def inspect_sysfs_leds(sys_root: str) -> List[Dict[str, Any]]:
 def inspect_camera_daemons(proc_root: str) -> List[Dict[str, Any]]:
     """Read-only scan of ``/proc`` for Android/Qualcomm camera daemons."""
     found: List[Dict[str, Any]] = []
-    if not os.path.isdir(proc_root):
-        return found
-    for entry in sorted(os.listdir(proc_root)):
+    for entry in _safe_listdir(proc_root):
         if not entry.isdigit():
             continue
         pid = int(entry)
