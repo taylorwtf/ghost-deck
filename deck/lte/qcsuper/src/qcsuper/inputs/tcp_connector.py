@@ -2,6 +2,7 @@
 # -*- encoding: Utf-8 -*-
 from socket import socket, AF_INET, AF_UNIX, SOCK_STREAM
 from logging import debug, error, info, warning
+from ._hdlc_framer import HdlcStreamFramer
 from ._hdlc_mixin import HdlcMixin
 from ._base_input import BaseInput
 
@@ -39,7 +40,9 @@ class TcpConnector(HdlcMixin, BaseInput):
 
         self.received_first_packet = False
 
-        self.packet_buffer = b''
+        self.hdlc_framer = HdlcStreamFramer(
+            warn_fn=lambda *a, **kw: warning(*a, **kw)
+        )
 
         super().__init__()
 
@@ -48,43 +51,28 @@ class TcpConnector(HdlcMixin, BaseInput):
             bytes([packet_type]) + packet_payload
         )
 
-        self.socket.send(raw_payload)
+        self.socket.sendall(raw_payload)
 
     def read_loop(self):
+        framer = getattr(self, 'hdlc_framer', None)
+        if framer is None:
+            framer = HdlcStreamFramer(
+                warn_fn=lambda *a, **kw: warning(*a, **kw)
+            )
+            self.hdlc_framer = framer
+
         while True:
-            while self.TRAILER_CHAR not in self.packet_buffer:
-                # Read message from the socket
+            # Read message from the socket
+            socket_read = self.socket.recv(1024 * 1024 * 10)
+            if not socket_read:
+                return
 
-                socket_read = self.socket.recv(1024 * 1024 * 10)
-                if not socket_read:
-                    return
-
-                self.packet_buffer += socket_read
-
-            while self.TRAILER_CHAR in self.packet_buffer:
-                # Parse frame
-
-                raw_payload, self.packet_buffer = self.packet_buffer.split(
-                    self.TRAILER_CHAR, 1
-                )
-
-                # Decapsulate and dispatch
-
-                try:
-                    unframed_message = self.hdlc_decapsulate(
-                        payload=raw_payload + self.TRAILER_CHAR
-                    )
-
-                except self.InvalidFrameError:
-                    # The first packet that we receive over the Diag input may
-                    # be partial
-
-                    continue
-
-                finally:
-                    self.received_first_packet = True
-
+            for unframed_message in framer.feed(socket_read):
+                self.received_first_packet = True
                 self.dispatch_received_diag_packet(unframed_message)
+
+            if framer.valid_frames or framer.dropped_frames:
+                self.received_first_packet = True
 
     def __del__(self):
         sock = getattr(self, 'socket', None)

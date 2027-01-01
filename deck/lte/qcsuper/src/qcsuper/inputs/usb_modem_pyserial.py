@@ -33,6 +33,7 @@ try:
 except ImportError:
     geteuid = None
 
+from ._hdlc_framer import HdlcStreamFramer
 from ._hdlc_mixin import HdlcMixin
 from ._base_input import BaseInput
 from ..protocol.messages import *
@@ -121,6 +122,11 @@ class UsbModemPyserialConnector(HdlcMixin, BaseInput):
         self.device = device
 
         self.received_first_packet = False
+
+        self.hdlc_framer = HdlcStreamFramer(
+            max_frame_size=self.MAX_FRAME_SIZE,
+            warn_fn=lambda *a, **kw: warning(*a, **kw),
+        )
 
         super().__init__()
 
@@ -342,8 +348,13 @@ class UsbModemPyserialConnector(HdlcMixin, BaseInput):
 
     def read_loop(self):
 
-        raw_payload = bytearray()
-        discarding_oversized = False
+        framer = getattr(self, 'hdlc_framer', None)
+        if framer is None:
+            framer = HdlcStreamFramer(
+                max_frame_size=self.MAX_FRAME_SIZE,
+                warn_fn=lambda *a, **kw: warning(*a, **kw),
+            )
+            self.hdlc_framer = framer
 
         while True:
             # Read available bytes (at least 1) without blocking on large buffers
@@ -364,69 +375,9 @@ class UsbModemPyserialConnector(HdlcMixin, BaseInput):
 
                 exit()
 
-            offset = 0
-            chunk_len = len(chunk)
-
-            while offset < chunk_len:
-                trailer_pos = chunk.find(self.TRAILER_CHAR, offset)
-
-                if discarding_oversized:
-                    if trailer_pos == -1:
-                        break
-                    discarding_oversized = False
-                    offset = trailer_pos + 1
-                    continue
-
-                if trailer_pos == -1:
-                    remaining_len = chunk_len - offset
-                    if len(raw_payload) + remaining_len > self.MAX_FRAME_SIZE:
-                        warning(
-                            'Diag frame exceeded maximum size of %d bytes '
-                            'without trailer; discarding oversized data '
-                            'until next 0x7e.',
-                            self.MAX_FRAME_SIZE,
-                        )
-                        raw_payload.clear()
-                        discarding_oversized = True
-                        break
-
-                    raw_payload.extend(chunk[offset:])
-                    break
-
-                segment_len = trailer_pos + 1 - offset
-                if len(raw_payload) + segment_len > self.MAX_FRAME_SIZE:
-                    warning(
-                        'Diag frame exceeded maximum size of %d bytes '
-                        'without trailer; discarding oversized data '
-                        'until next 0x7e.',
-                        self.MAX_FRAME_SIZE,
-                    )
-                    raw_payload.clear()
-                    offset = trailer_pos + 1
-                    continue
-
-                raw_payload.extend(chunk[offset : trailer_pos + 1])
-                frame = bytes(raw_payload)
-                raw_payload.clear()
-                offset = trailer_pos + 1
-
-                # Decapsulate and dispatch
-
-                if frame == self.TRAILER_CHAR:
-                    warning('(Received an empty diag frame)')
-
-                    continue
-
-                try:
-                    unframed_message = self.hdlc_decapsulate(payload=frame)
-
-                except self.InvalidFrameError:
-                    # The first packet that we receive over the Diag input may
-                    # be partial
-
-                    continue
-
-                finally:
-                    self.received_first_packet = True
-
+            for unframed_message in framer.feed(chunk):
+                self.received_first_packet = True
                 self.dispatch_received_diag_packet(unframed_message)
+
+            if framer.valid_frames or framer.dropped_frames:
+                self.received_first_packet = True

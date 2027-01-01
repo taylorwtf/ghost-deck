@@ -39,6 +39,7 @@ except Exception:
     IS_UNIX = False
 
 from .usb_modem_pyusb_devfinder import PyusbDevInterface
+from ._hdlc_framer import HdlcStreamFramer
 from ._hdlc_mixin import HdlcMixin
 from ._base_input import BaseInput
 
@@ -398,7 +399,9 @@ class AdbConnector(HdlcMixin, BaseInput):
 
             self._relaunch_adb_bridge()
 
-            self.packet_buffer = b''
+            self.hdlc_framer = HdlcStreamFramer(
+                warn_fn=lambda *a, **kw: warning(*a, **kw)
+            )
 
             super().__init__()
 
@@ -525,6 +528,10 @@ class AdbConnector(HdlcMixin, BaseInput):
 
         self.received_first_packet = False
 
+        framer = getattr(self, 'hdlc_framer', None)
+        if framer is not None:
+            framer.reset()
+
     """
         This utility function tries to run a command to adb,
         raising an exception when it is unreachable.
@@ -608,7 +615,7 @@ class AdbConnector(HdlcMixin, BaseInput):
             bytes([packet_type]) + packet_payload
         )
 
-        self.socket.send(raw_payload)
+        self.socket.sendall(raw_payload)
 
     def get_gps_location(self):
 
@@ -655,66 +662,50 @@ class AdbConnector(HdlcMixin, BaseInput):
 
     def read_loop(self):
 
+        framer = getattr(self, 'hdlc_framer', None)
+        if framer is None:
+            framer = HdlcStreamFramer(
+                warn_fn=lambda *a, **kw: warning(*a, **kw)
+            )
+            self.hdlc_framer = framer
+
         while True:
-            while self.TRAILER_CHAR not in self.packet_buffer:
-                # Read message from the TCP socket
+            # Read message from the TCP socket
+
+            socket_read = self.socket.recv(1024 * 1024 * 10)
+
+            if not socket_read and platform in ('cygwin', 'win32'):
+                # Windows user hit Ctrl+C from the terminal, which
+                # subsequently propagated to adb_bridge and killed it.
+                # Try to restart the subprocess in order to perform
+                # the deinitialization sequence well.
+
+                self._relaunch_adb_bridge()
+
+                # If restarting adb succeeded, this confirms the idea
+                # than the user did Ctrl+C, so we propagate the actual
+                # Ctrl+C to the main thread.
+
+                if not self.program_is_terminating:
+                    with self.shutdown_event:
+                        self.shutdown_event.notify()
 
                 socket_read = self.socket.recv(1024 * 1024 * 10)
 
-                if not socket_read and platform in ('cygwin', 'win32'):
-                    # Windows user hit Ctrl+C from the terminal, which
-                    # subsequently propagated to adb_bridge and killed it.
-                    # Try to restart the subprocess in order to perform
-                    # the deinitialization sequence well.
-
-                    self._relaunch_adb_bridge()
-
-                    # If restarting adb succeeded, this confirms the idea
-                    # than the user did Ctrl+C, so we propagate the actual
-                    # Ctrl+C to the main thread.
-
-                    if not self.program_is_terminating:
-                        with self.shutdown_event:
-                            self.shutdown_event.notify()
-
-                    socket_read = self.socket.recv(1024 * 1024 * 10)
-
-                if not socket_read:
-                    error(
-                        '\nThe connection to the adb bridge was closed, or '
-                        + 'preempted by another QCSuper instance'
-                    )
-
-                    return
-
-                self.packet_buffer += socket_read
-
-            while self.TRAILER_CHAR in self.packet_buffer:
-                # TODO: Add better auto-reconnect?
-
-                # Parse frame
-
-                raw_payload, self.packet_buffer = self.packet_buffer.split(
-                    self.TRAILER_CHAR, 1
+            if not socket_read:
+                error(
+                    '\nThe connection to the adb bridge was closed, or '
+                    + 'preempted by another QCSuper instance'
                 )
 
-                # Decapsulate and dispatch
+                return
 
-                try:
-                    unframed_message = self.hdlc_decapsulate(
-                        payload=raw_payload + self.TRAILER_CHAR
-                    )
-
-                except self.InvalidFrameError:
-                    # The first packet that we receive over the Diag input may
-                    # be partial
-
-                    continue
-
-                finally:
-                    self.received_first_packet = True
-
+            for unframed_message in framer.feed(socket_read):
+                self.received_first_packet = True
                 self.dispatch_received_diag_packet(unframed_message)
+
+            if framer.valid_frames or framer.dropped_frames:
+                self.received_first_packet = True
 
     def dispose(self, disposing=True):
 
