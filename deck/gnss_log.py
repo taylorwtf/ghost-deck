@@ -19,7 +19,7 @@
 # Output: /data/local/gnss.jsonl (chroot view; host path
 #   /data/local/linux/data/local/gnss.jsonl; symlinked at /data/local/gnss.jsonl
 #   for adb pull without chroot). Cadence 10 s. Single instance: /root/deck lockfile.
-import errno, fcntl, json, math, os, re, sqlite3, subprocess, sys, time
+import errno, fcntl, json, math, os, re, signal, sqlite3, subprocess, sys, time
 
 CADENCE_S = 10
 DEFAULT_NOFIX_MAX_CADENCE_S = 600
@@ -82,6 +82,17 @@ def _parse_float(raw):
         return None
     return val if math.isfinite(val) else None
 
+
+def _valid_lat_lon(lat, lon):
+    return (
+        lat is not None
+        and lon is not None
+        and math.isfinite(lat)
+        and math.isfinite(lon)
+        and -90.0 <= lat <= 90.0
+        and -180.0 <= lon <= 180.0
+    )
+
 def parse_fixes(text):
     """Parse the 'Last Known Locations:' block (not Coarse Intervals).
     Supports Android Location[<provider> <lat>,<lon> ...] strings with
@@ -118,7 +129,7 @@ def parse_fixes(text):
                 continue
             lat = _parse_float(loc_m.group(2))
             lon = _parse_float(loc_m.group(3))
-            if lat is None or lon is None:
+            if not _valid_lat_lon(lat, lon):
                 continue
             provider = outer_m.group(1) if outer_m else loc_m.group(1)
             body = s[loc_m.end():]
@@ -139,7 +150,7 @@ def parse_fixes(text):
             continue
         lat = num(r"\blat(?:itude)?[:=]\s*(-?\d+(?:\.\d+)?)", s)
         lon = num(r"\blon(?:gitude)?[:=]\s*(-?\d+(?:\.\d+)?)", s)
-        if lat is None or lon is None:
+        if not _valid_lat_lon(lat, lon):
             continue
         pm = re.search(r"\bprovider[:=]\s*([A-Za-z0-9_.\-]+)", s)
         tm = re.search(r"\btime[:=]\s*([0-9][0-9:\- ]*(?:GMT[+\-]\d{4})?)", s)
@@ -158,11 +169,12 @@ def db_insert_fix(ts, f):
     c = None
     try:
         node_id = get_local_node_id()
+        sql_node_id = str(node_id).replace("'", "''")
         c = sqlite3.connect(RFDB, timeout=15)
         c.execute("PRAGMA busy_timeout=15000")
         c.execute(
             f"CREATE TABLE IF NOT EXISTS gnss(ts REAL,lat REAL,lon REAL,alt REAL,"
-            f"sats INTEGER,cn0 REAL,node_id TEXT NOT NULL DEFAULT '{node_id}')"
+            f"sats INTEGER,cn0 REAL,node_id TEXT NOT NULL DEFAULT '{sql_node_id}')"
         )
         if not table_has_column(c, "gnss", "node_id"):
             migrate_rfdb_node_provenance(c, default_node_id=node_id)
@@ -172,7 +184,8 @@ def db_insert_fix(ts, f):
         )
         c.commit()
         return True
-    except Exception:
+    except Exception as e:
+        print("[gnss_log] db_insert_fix error: %r" % (e,), file=sys.stderr, flush=True)
         return False
     finally:
         if c is not None:
@@ -220,6 +233,10 @@ def acquire_lock(lock_path=None):
     lf.flush()
     return lf
 
+class _ShutdownSignal(BaseException):
+    pass
+
+
 def main():
     try:
         lf = acquire_lock(LOCK)
@@ -230,78 +247,124 @@ def main():
         print("[gnss_log] another instance holds %s — exiting" % LOCK, flush=True)
         sys.exit(0)
 
-    print("[gnss_log] start pid=%d cadence=%ds out=%s" % (os.getpid(), CADENCE_S, OUT), flush=True)
-    fh = open_log_writer()
-    emit(fh, {"type": "init", "pid": os.getpid(), "cadence_s": CADENCE_S,
-              "source": "dumpsys_location",
-              "verdict": "GPS HAL chain ends in libloc_stub (no hardware backend); "
-                         "engine delivered 0 fixes in 23+ h; no qmux_gps/NMEA path. "
-                         "NO_FIX rows until a fix appears; fixes also go to rf.db gnss "
-                         "table (feeds /api/export/gnss + geojson). sats/cn0 NULL "
-                         "(not exposed by dumpsys on this build)."})
+    stop_requested = [False]
+    in_sleep = [False]
+    prev_handlers = {}
 
-    env_max = os.environ.get("GNSS_NOFIX_MAX_CADENCE_S")
-    if env_max is not None:
-        nofix_max_cadence_s = _parse_nofix_max_cadence(
-            env_max, default=NOFIX_MAX_CADENCE_S, floor=CADENCE_S
-        )
-    else:
-        nofix_max_cadence_s = _parse_nofix_max_cadence(
-            NOFIX_MAX_CADENCE_S, default=DEFAULT_NOFIX_MAX_CADENCE_S, floor=CADENCE_S
-        )
+    def _handle_stop_signal(signum, _frame):
+        stop_requested[0] = True
+        if in_sleep[0]:
+            raise _ShutdownSignal(signum)
 
-    last_fix_by_provider = {}
-    last_nofix_ts = None
-    poll_cadence_s = CADENCE_S
-    n_fix = n_nofix = cycles = 0
-    last_hb = time.time()
-    while True:
-        t0 = time.time()
-        sleep_cadence_s = poll_cadence_s
+    for sig in (signal.SIGTERM, signal.SIGINT):
         try:
-            fixes = parse_fixes(dumpsys_location())
-            if fixes:
-                poll_cadence_s = CADENCE_S
-                sleep_cadence_s = CADENCE_S
-                last_nofix_ts = None
-                # pick the freshest entry per provider; emit on change or >=60 s keepalive
-                best = {}
-                for f in fixes:
-                    p = f.get("provider") or "?"
-                    best[p] = f
-                for p, f in best.items():
-                    key = (p, f.get("lat"), f.get("lon"), f.get("alt_m"),
-                           f.get("speed_mps"), f.get("reported_time"))
-                    prev = last_fix_by_provider.get(p)
-                    if prev is None or key != prev[0] or t0 - prev[1] >= 60:
-                        rec = {"type": "fix", "fix": 1, "src": "dumpsys_location",
-                               "provider": p, "reported_time": f.get("reported_time"),
-                               "lat": f.get("lat"), "lon": f.get("lon"),
-                               "alt_m": f.get("alt_m"), "speed_mps": f.get("speed_mps"),
-                               "accuracy_m": f.get("accuracy_m"),
-                               "sats": None, "cn0": None}
-                        emit(fh, rec)
-                        if db_insert_fix(t0, f):
-                            n_fix += 1
-                        last_fix_by_provider[p] = (key, t0)
-            else:
-                if last_nofix_ts is None or t0 - last_nofix_ts >= NOFIX_KEEPALIVE_S:
-                    emit(fh, {"type": "nofix", "fix": 0, "src": "dumpsys_location"})
-                    n_nofix += 1
-                    last_nofix_ts = t0
-                sleep_cadence_s = poll_cadence_s
-                poll_cadence_s = min(nofix_max_cadence_s, poll_cadence_s * 2)
-        except Exception as e:
-            print("[gnss_log] cycle error: %r" % e, flush=True)
+            prev_handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, _handle_stop_signal)
+        except (ValueError, OSError):
+            pass
 
-        cycles += 1
-        if time.time() - last_hb >= HEARTBEAT_S:
-            print("[gnss_log] heartbeat pid=%d cycles=%d fixes=%d nofix=%d"
-                  % (os.getpid(), cycles, n_fix, n_nofix), flush=True)
-            last_hb = time.time()
+    fh = None
+    try:
+        print("[gnss_log] start pid=%d cadence=%ds out=%s" % (os.getpid(), CADENCE_S, OUT), flush=True)
+        fh = open_log_writer()
+        emit(fh, {"type": "init", "pid": os.getpid(), "cadence_s": CADENCE_S,
+                  "source": "dumpsys_location",
+                  "verdict": "GPS HAL chain ends in libloc_stub (no hardware backend); "
+                             "engine delivered 0 fixes in 23+ h; no qmux_gps/NMEA path. "
+                             "NO_FIX rows until a fix appears; fixes also go to rf.db gnss "
+                             "table (feeds /api/export/gnss + geojson). sats/cn0 NULL "
+                             "(not exposed by dumpsys on this build)."})
 
-        dt = time.time() - t0
-        time.sleep(max(1.0, sleep_cadence_s - dt))
+        env_max = os.environ.get("GNSS_NOFIX_MAX_CADENCE_S")
+        if env_max is not None:
+            nofix_max_cadence_s = _parse_nofix_max_cadence(
+                env_max, default=NOFIX_MAX_CADENCE_S, floor=CADENCE_S
+            )
+        else:
+            nofix_max_cadence_s = _parse_nofix_max_cadence(
+                NOFIX_MAX_CADENCE_S, default=DEFAULT_NOFIX_MAX_CADENCE_S, floor=CADENCE_S
+            )
+
+        last_fix_by_provider = {}
+        last_nofix_ts = None
+        poll_cadence_s = CADENCE_S
+        n_fix = n_nofix = cycles = 0
+        last_hb = time.monotonic()
+        while not stop_requested[0]:
+            t0 = time.time()
+            mono_t0 = time.monotonic()
+            sleep_cadence_s = poll_cadence_s
+            try:
+                fixes = parse_fixes(dumpsys_location())
+                if fixes:
+                    poll_cadence_s = CADENCE_S
+                    sleep_cadence_s = CADENCE_S
+                    last_nofix_ts = None
+                    # pick the freshest entry per provider; emit on change or >=60 s keepalive
+                    best = {}
+                    for f in fixes:
+                        p = f.get("provider") or "?"
+                        best[p] = f
+                    for p, f in best.items():
+                        key = (p, f.get("lat"), f.get("lon"), f.get("alt_m"),
+                               f.get("speed_mps"), f.get("reported_time"))
+                        prev = last_fix_by_provider.get(p)
+                        if prev is None or key != prev[0] or mono_t0 - prev[1] >= 60:
+                            rec = {"type": "fix", "fix": 1, "src": "dumpsys_location",
+                                   "provider": p, "reported_time": f.get("reported_time"),
+                                   "lat": f.get("lat"), "lon": f.get("lon"),
+                                   "alt_m": f.get("alt_m"), "speed_mps": f.get("speed_mps"),
+                                   "accuracy_m": f.get("accuracy_m"),
+                                   "sats": None, "cn0": None}
+                            emit(fh, rec)
+                            if db_insert_fix(t0, f):
+                                n_fix += 1
+                            last_fix_by_provider[p] = (key, mono_t0)
+                else:
+                    if last_nofix_ts is None or mono_t0 - last_nofix_ts >= NOFIX_KEEPALIVE_S:
+                        emit(fh, {"type": "nofix", "fix": 0, "src": "dumpsys_location"})
+                        n_nofix += 1
+                        last_nofix_ts = mono_t0
+                    sleep_cadence_s = poll_cadence_s
+                    poll_cadence_s = min(nofix_max_cadence_s, poll_cadence_s * 2)
+            except Exception as e:
+                print("[gnss_log] cycle error: %r" % e, flush=True)
+
+            cycles += 1
+            now_mono = time.monotonic()
+            if now_mono - last_hb >= HEARTBEAT_S:
+                print("[gnss_log] heartbeat pid=%d cycles=%d fixes=%d nofix=%d"
+                      % (os.getpid(), cycles, n_fix, n_nofix), flush=True)
+                last_hb = now_mono
+
+            if stop_requested[0]:
+                break
+
+            dt = time.monotonic() - mono_t0
+            try:
+                in_sleep[0] = True
+                if not stop_requested[0]:
+                    time.sleep(max(1.0, sleep_cadence_s - dt))
+            finally:
+                in_sleep[0] = False
+    except _ShutdownSignal:
+        pass
+    finally:
+        for sig, prev in prev_handlers.items():
+            try:
+                signal.signal(sig, prev)
+            except (ValueError, OSError):
+                pass
+        if fh is not None and hasattr(fh, "close"):
+            try:
+                fh.close()
+            except Exception:
+                pass
+        if lf is not None and hasattr(lf, "close"):
+            try:
+                lf.close()
+            except Exception:
+                pass
 
 if __name__ == "__main__":
     main()
