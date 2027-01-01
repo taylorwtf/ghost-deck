@@ -64,6 +64,7 @@ MAX_TOKEN_BYTES = 4096
 MAX_EVICTED = 2000
 PART_STALE_SECONDS = 3600
 MAX_ERROR_LEN = 256
+AUTH_UNCONFIGURED_WARN_INTERVAL = 3600.0
 
 HEADER_NONCE = "X-USB-Pull-Nonce"
 HEADER_AUTH = "X-USB-Pull-Auth"
@@ -306,6 +307,33 @@ def _read_trusted_token_file(path, require_root_owner=None):
         return tok or None
     finally:
         os.close(fd)
+
+
+def _diagnose_token_reason(token_file=None, require_root_owner=None):
+    """Return a safe, non-secret reason code explaining why load_token() returned None."""
+    env_tok = os.environ.get("USB_PULL_TOKEN", "").strip()
+    if env_tok:
+        return "missing_or_untrusted_token"
+    tf = token_file if token_file is not None else TOKEN_FILE
+    if not tf:
+        return "missing_token_path"
+    try:
+        tok = _read_trusted_token_file(tf, require_root_owner=require_root_owner)
+        if not tok:
+            return "empty_token_file"
+        return "missing_or_untrusted_token"
+    except FileNotFoundError:
+        return "missing_token_file"
+    except PermissionError:
+        return "untrusted_token_file"
+    except (ValueError, UnicodeDecodeError):
+        return "invalid_token_file"
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return "untrusted_token_file"
+        return "unreadable_token_file"
+    except Exception:
+        return "missing_or_untrusted_token"
 
 
 def load_token(token_file=None, require_root_owner=None):
@@ -769,6 +797,7 @@ def _record_evicted(names, evicted, evicted_set):
 
 
 _last_sync_status = None
+_last_auth_warn_mono = None
 
 
 def _preserved_prev_evicted(prev_dict):
@@ -780,11 +809,16 @@ def _preserved_prev_evicted(prev_dict):
     return prev_evicted_raw
 
 
-def _update_state_auth_unconfigured(state_path=None, out_dir=None, token=None):
+def _update_state_auth_unconfigured(
+    state_path=None, out_dir=None, token=None, reason=None
+):
     target_state = _state_path() if state_path is None else state_path
     if not target_state:
         return
     tok = token if token is not None else load_token()
+    safe_reason = (
+        reason if (isinstance(reason, str) and reason.strip()) else "missing_or_untrusted_token"
+    )
 
     def _mark_unconfigured(prev):
         prev_dict = prev if isinstance(prev, dict) else {}
@@ -795,18 +829,19 @@ def _update_state_auth_unconfigured(state_path=None, out_dir=None, token=None):
             "pulled": 0,
             "files": len(_ring_files(out_dir=out_dir)),
             "evicted": evicted,
+            "reason": safe_reason,
         }
         _preserve_eviction_signature(state, evicted, prev_dict)
-        valid, _verified, reason = verify_eviction_signature(prev, tok)
-        if not valid and reason != "missing_token":
+        valid, _verified, sig_reason = verify_eviction_signature(prev, tok)
+        if not valid and sig_reason != "missing_token":
             LOGGER.warning(
                 "Prior eviction state in %s failed verification during auth_unconfigured (%s); "
                 "preserving unauthenticated state without signing",
                 target_state,
-                reason,
+                sig_reason,
             )
             state["eviction_sig_tampered"] = True
-            state["eviction_sig_error"] = reason
+            state["eviction_sig_error"] = sig_reason
         return state
 
     try:
@@ -937,25 +972,37 @@ def _update_state_ok(
 
 
 def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
-    global _last_sync_status
+    global _last_sync_status, _last_auth_warn_mono
     target_out = OUT if out_dir is None else out_dir
     target_state = _state_path() if state_file is None else state_file
     target_cap = CAP if cap is None else cap
 
     tok = token if token is not None else load_token()
     if not tok:
-        _update_state_auth_unconfigured(
-            state_path=target_state, out_dir=target_out
+        auth_reason = (
+            "missing_token" if token is not None else _diagnose_token_reason()
         )
-        if _last_sync_status != "auth_unconfigured":
-            sys.stderr.write(
-                f"usb_pull: auth_unconfigured: missing or untrusted token "
-                f"(set USB_PULL_TOKEN or provision root-only 0600 {TOKEN_FILE})\n"
+        _update_state_auth_unconfigured(
+            state_path=target_state, out_dir=target_out, reason=auth_reason
+        )
+        now_mono = time.monotonic()
+        should_warn = (
+            _last_sync_status != "auth_unconfigured"
+            or _last_auth_warn_mono is None
+            or (now_mono - _last_auth_warn_mono) >= AUTH_UNCONFIGURED_WARN_INTERVAL
+        )
+        if should_warn:
+            LOGGER.warning(
+                "usb_pull: auth_unconfigured (%s): missing or untrusted token "
+                "(set USB_PULL_TOKEN or provision root-only 0600 %s)",
+                auth_reason,
+                TOKEN_FILE,
             )
-            sys.stderr.flush()
+            _last_auth_warn_mono = now_mono
         _last_sync_status = "auth_unconfigured"
         return "auth_unconfigured"
 
+    _last_auth_warn_mono = None
     os.makedirs(target_out, exist_ok=True)
     sweep_orphan_parts(target_out)
     files = listing(token=tok, base=base)
@@ -1070,7 +1117,35 @@ def acquire_lock(lock_path=None):
     return lf
 
 
+class _DynamicStderrHandler(logging.StreamHandler):
+    """StreamHandler that always writes to the current sys.stderr."""
+
+    def __init__(self):
+        super().__init__(stream=None)
+
+    @property
+    def stream(self):
+        return sys.stderr
+
+    @stream.setter
+    def stream(self, _value):
+        pass
+
+
+def _configure_logging():
+    root = logging.getLogger()
+    if not root.handlers and not LOGGER.handlers:
+        handler = _DynamicStderrHandler()
+        handler.setFormatter(
+            logging.Formatter("%(asctime)s %(levelname)s [%(name)s] %(message)s")
+        )
+        root.addHandler(handler)
+        if root.level == logging.NOTSET or root.level > logging.INFO:
+            root.setLevel(logging.INFO)
+
+
 def main():
+    _configure_logging()
     try:
         lf = acquire_lock(LOCK)
     except OSError as exc:

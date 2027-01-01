@@ -4,7 +4,7 @@
 # trust checks (zero steady-state shell forks).
 # Verifies REAL interpreter processes via /proc/*/cmdline so boot sh -c
 # wrappers can never mask a dead daemon (v1 sh bug, live-verified 2026-11-28).
-import json, math, os, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, time
+import json, math, os, secrets, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, time
 import urllib.request
 
 DECK = os.environ.get("DECK_DIR", "/root/deck")
@@ -72,6 +72,9 @@ ANDROID_CMD_MAX_STDERR = 240
 KIOSK_PKG = "com.local.deckkiosk"
 KIOSK_ACTIVITY = "com.local.deckkiosk/.MainActivity"
 LEGACY_BLE_POLL = "/data/local/ble_poll.sh"
+USB_PULL_TOKEN_FILE = os.environ.get(
+    "USB_PULL_TOKEN_FILE", "/data/adb/edge-core/usb-pull-auth/usb_pull_token"
+)
 
 BATTERY_CAPACITY_PATH = os.environ.get(
     "DECK_BATTERY_CAPACITY_PATH", "/sys/class/power_supply/battery/capacity"
@@ -199,6 +202,121 @@ def verify_trusted_log(log_path, expected_uid=0):
         return False, "log %s has unsafe mode %04o (group/world-writable)" % (
             log_path, mode)
     return True, ""
+
+
+def _verify_existing_usb_pull_token(token_path, expected_uid=0):
+    """Verify an existing usb_pull_token file is a trusted regular 0600/0400 file."""
+    parent = os.path.dirname(token_path)
+    ok, err = verify_trusted_dir(parent, expected_uid=expected_uid)
+    if not ok:
+        return False, "usb_pull_token parent %s" % err
+    try:
+        st = os.lstat(token_path)
+    except FileNotFoundError:
+        return False, "usb_pull_token %s does not exist" % token_path
+    except OSError as exc:
+        return False, "failed to stat usb_pull_token %s: %s" % (token_path, exc)
+    if stat.S_ISLNK(st.st_mode):
+        return False, "usb_pull_token %s is a symlink" % token_path
+    if not stat.S_ISREG(st.st_mode):
+        return False, "usb_pull_token %s is not a regular file" % token_path
+    if expected_uid is not None and st.st_uid != expected_uid:
+        return False, "usb_pull_token %s owned by uid %d (expected %d)" % (
+            token_path, st.st_uid, expected_uid
+        )
+    mode = stat.S_IMODE(st.st_mode)
+    if (mode & 0o077) != 0:
+        return False, (
+            "usb_pull_token %s has unsafe mode %04o (group/world-accessible)"
+            % (token_path, mode)
+        )
+    return True, ""
+
+
+def ensure_usb_pull_token(token_path=None, expected_uid=0):
+    """Idempotently provision a root-only 0600 usb_pull_token without overwriting existing files.
+
+    Refuses to overwrite any existing symlink, non-regular file, non-root file, or
+    overly permissive file, returning ``(False, err)`` so callers can log a warning
+    and let ``usb_pull.py`` fail closed into ``auth_unconfigured``.
+    """
+    path = USB_PULL_TOKEN_FILE if token_path is None else token_path
+    if not path:
+        return False, "empty usb_pull_token path"
+
+    # Never overwrite an existing entry (regular file, symlink, dir, FIFO, etc.)
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        return False, "failed to stat usb_pull_token %s: %s" % (path, exc)
+    else:
+        return _verify_existing_usb_pull_token(path, expected_uid=expected_uid)
+
+    parent = os.path.dirname(path)
+    if not parent:
+        return False, "usb_pull_token %s has no parent directory" % path
+    if os.path.islink(parent):
+        return False, "usb_pull_token parent directory %s is a symlink" % parent
+
+    if not os.path.exists(parent):
+        grandparent = os.path.dirname(parent)
+        if grandparent and os.path.lexists(grandparent):
+            ok, err = verify_trusted_dir(grandparent, expected_uid=expected_uid)
+            if not ok:
+                return False, "usb_pull_token parent %s" % err
+        try:
+            os.makedirs(parent, mode=0o700, exist_ok=True)
+            os.chmod(parent, 0o700)
+            if expected_uid == 0 and os.geteuid() == 0:
+                os.chown(parent, 0, 0)
+        except OSError as exc:
+            return False, "failed to create usb_pull_token directory %s: %s" % (
+                parent, exc
+            )
+
+    ok, err = verify_trusted_dir(parent, expected_uid=expected_uid)
+    if not ok:
+        return False, "usb_pull_token parent %s" % err
+
+    secret_bytes = (secrets.token_hex(32) + "\n").encode("ascii")
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(path, flags, 0o600)
+    except FileExistsError:
+        return _verify_existing_usb_pull_token(path, expected_uid=expected_uid)
+    except OSError as exc:
+        return False, "failed to provision usb_pull_token %s: %s" % (path, exc)
+
+    try:
+        os.fchmod(fd, 0o600)
+        if expected_uid == 0 and os.geteuid() == 0:
+            os.fchown(fd, 0, 0)
+        view = memoryview(secret_bytes)
+        written = 0
+        while written < len(secret_bytes):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("short write provisioning usb_pull_token")
+            written += n
+        os.fsync(fd)
+    except OSError as exc:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        return False, "failed to write usb_pull_token %s: %s" % (path, exc)
+    finally:
+        os.close(fd)
+
+    return True, "provisioned"
 
 
 def check_ble_poll_target(ble_script, legacy_ble=LEGACY_BLE_POLL, expected_uid=0):
@@ -1243,6 +1361,7 @@ def run_cycle(
     enable_sensor_daemon=None,
     input_devices_path=None,
     input_dev_dir=None,
+    usb_pull_token_path=None,
 ):
     """Execute one supervision cycle using a single /proc snapshot and in-process trust checks."""
     global last_sntp
@@ -1298,6 +1417,19 @@ def run_cycle(
         if not ok:
             _record_refusal(path, path, err, state, log_line)
             continue
+        if os.path.basename(path) == "usb_pull.py":
+            tok_target = USB_PULL_TOKEN_FILE if usb_pull_token_path is None else usb_pull_token_path
+            tok_ok, tok_msg = ensure_usb_pull_token(
+                token_path=tok_target, expected_uid=uid
+            )
+            if tok_ok:
+                _clear_refusal("usb_pull_token", state)
+                if tok_msg == "provisioned":
+                    log_line("[SUP] provisioned usb_pull_token (0600)")
+            else:
+                _record_refusal(
+                    "usb_pull_token", tok_target, tok_msg, state, log_line
+                )
         try:
             p = _spawn_daemon([PYTHON_BIN, "-u", path], target_log, kmsg_path, uid)
         except OSError as exc:

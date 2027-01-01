@@ -26,6 +26,7 @@ if DECK_DIR not in sys.path:
     sys.path.insert(0, DECK_DIR)
 
 import deck_server  # noqa: E402
+import deck_supervisor  # noqa: E402
 import usb_pull  # noqa: E402
 
 
@@ -227,6 +228,7 @@ class TestUsbPull(unittest.TestCase):
         self._orig_max_evicted = usb_pull.MAX_EVICTED
         self._orig_max_files_per_sync = usb_pull.MAX_FILES_PER_SYNC
         self._orig_last_sync_status = usb_pull._last_sync_status
+        self._orig_last_auth_warn_mono = usb_pull._last_auth_warn_mono
         self._orig_env_token = os.environ.get("USB_PULL_TOKEN")
 
         os.environ["USB_PULL_TOKEN"] = self.test_token
@@ -238,6 +240,7 @@ class TestUsbPull(unittest.TestCase):
         usb_pull.CAP = 250 * 1024 * 1024
         usb_pull.MAX_EVICTED = 2000
         usb_pull._last_sync_status = None
+        usb_pull._last_auth_warn_mono = None
 
     def tearDown(self):
         self.httpd.shutdown()
@@ -251,6 +254,7 @@ class TestUsbPull(unittest.TestCase):
         usb_pull.MAX_EVICTED = self._orig_max_evicted
         usb_pull.MAX_FILES_PER_SYNC = self._orig_max_files_per_sync
         usb_pull._last_sync_status = self._orig_last_sync_status
+        usb_pull._last_auth_warn_mono = self._orig_last_auth_warn_mono
         if self._orig_env_token is None:
             os.environ.pop("USB_PULL_TOKEN", None)
         else:
@@ -1386,6 +1390,289 @@ class TestUsbPull(unittest.TestCase):
             st["eviction_sig"],
             usb_pull.compute_eviction_signature(self.test_token, ["first_old.pcap"]),
         )
+
+    def test_auth_unconfigured_records_safe_reason_and_is_readable_via_deck_server_readf(self):
+        os.environ.pop("USB_PULL_TOKEN", None)
+        adb_root = os.path.join(self.tmpdir, "adb_readf")
+        edge_core = os.path.join(adb_root, "edge-core")
+        os.makedirs(edge_core, mode=0o700, exist_ok=True)
+        os.chmod(edge_core, 0o700)
+        state_path = os.path.join(edge_core, "usb_pull_state.json")
+
+        # 1. Missing token file -> reason == "missing_token_file"
+        usb_pull.TOKEN_FILE = os.path.join(edge_core, "usb_pull_token")
+        with self.assertLogs("usb_pull", level="WARNING") as cm:
+            res = usb_pull.sync(state_file=state_path)
+        self.assertEqual(res, "auth_unconfigured")
+        self.assertEqual(len(cm.output), 1)
+        self.assertIn("missing_token_file", cm.output[0])
+
+        readf_res = deck_server._read_allowed_state_file(
+            "edge-core/usb_pull_state.json", base_dir=adb_root
+        )
+        self.assertTrue(readf_res["ok"], readf_res)
+        st = json.loads(readf_res["head"])
+        self.assertEqual(st["status"], "auth_unconfigured")
+        self.assertEqual(st["pulled"], 0)
+        self.assertEqual(st["reason"], "missing_token_file")
+        self.assertIn("ts", st)
+
+        # 2. Overly permissive token file (0644) -> reason == "untrusted_token_file", secret not leaked
+        secret_tok = "super-secret-do-not-leak-0123456789abcdef"
+        with open(usb_pull.TOKEN_FILE, "w", encoding="utf-8") as fh:
+            fh.write(secret_tok + "\n")
+        os.chmod(usb_pull.TOKEN_FILE, 0o644)
+        usb_pull._last_sync_status = None
+        with self.assertLogs("usb_pull", level="WARNING") as cm_perm:
+            self.assertEqual(usb_pull.sync(state_file=state_path), "auth_unconfigured")
+        self.assertNotIn(secret_tok, "\n".join(cm_perm.output))
+        with open(state_path, "r", encoding="utf-8") as fh:
+            raw_state = fh.read()
+        self.assertNotIn(secret_tok, raw_state)
+        self.assertEqual(json.loads(raw_state)["reason"], "untrusted_token_file")
+
+        # 3. Empty token file (0600) -> reason == "empty_token_file"
+        with open(usb_pull.TOKEN_FILE, "w", encoding="utf-8") as fh:
+            fh.write("   \n")
+        os.chmod(usb_pull.TOKEN_FILE, 0o600)
+        usb_pull._last_sync_status = None
+        with self.assertLogs("usb_pull", level="WARNING"):
+            self.assertEqual(usb_pull.sync(state_file=state_path), "auth_unconfigured")
+        with open(state_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(json.loads(fh.read())["reason"], "empty_token_file")
+
+        # 4. Symlink token file -> reason == "untrusted_token_file"
+        os.unlink(usb_pull.TOKEN_FILE)
+        decoy = os.path.join(edge_core, "decoy_token")
+        with open(decoy, "w", encoding="utf-8") as fh:
+            fh.write(secret_tok + "\n")
+        os.chmod(decoy, 0o600)
+        os.symlink(decoy, usb_pull.TOKEN_FILE)
+        usb_pull._last_sync_status = None
+        with self.assertLogs("usb_pull", level="WARNING"):
+            self.assertEqual(usb_pull.sync(state_file=state_path), "auth_unconfigured")
+        with open(state_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(json.loads(fh.read())["reason"], "untrusted_token_file")
+
+    def test_auth_unconfigured_logger_warning_rate_limits_and_reemits_after_window(self):
+        os.environ.pop("USB_PULL_TOKEN", None)
+        fake_now = [1000.0]
+
+        with mock.patch("usb_pull.time.monotonic", side_effect=lambda: fake_now[0]):
+            with self.assertLogs("usb_pull", level="WARNING") as cm1:
+                self.assertEqual(usb_pull.sync(), "auth_unconfigured")
+            self.assertEqual(len(cm1.output), 1)
+            self.assertIn("auth_unconfigured", cm1.output[0])
+
+            # 45 seconds later (well within rate-limit window): no duplicate LOGGER warning
+            fake_now[0] += 45.0
+            with self.assertNoLogs("usb_pull", level="WARNING"):
+                self.assertEqual(usb_pull.sync(), "auth_unconfigured")
+
+            # After AUTH_UNCONFIGURED_WARN_INTERVAL elapses: emits one reminder warning
+            fake_now[0] += usb_pull.AUTH_UNCONFIGURED_WARN_INTERVAL
+            with self.assertLogs("usb_pull", level="WARNING") as cm2:
+                self.assertEqual(usb_pull.sync(), "auth_unconfigured")
+            self.assertEqual(len(cm2.output), 1)
+            self.assertIn("auth_unconfigured", cm2.output[0])
+
+    def test_main_configures_timestamped_logging_for_auth_unconfigured(self):
+        os.environ.pop("USB_PULL_TOKEN", None)
+        env = os.environ.copy()
+        env.pop("USB_PULL_TOKEN", None)
+        env["USB_PULL_OUT"] = self.out_dir
+        env["USB_PULL_STATE_FILE"] = self.state_file
+        env["USB_PULL_TOKEN_FILE"] = os.path.join(self.tmpdir, "absent_token")
+        env["USB_PULL_LOCK_FILE"] = os.path.join(self.tmpdir, "main_log.lock")
+        script = (
+            f"import sys; sys.path.insert(0, {DECK_DIR!r}); "
+            "import usb_pull; "
+            "usb_pull.time.sleep = lambda _s: (_ for _ in ()).throw(SystemExit(0)); "
+            "usb_pull.main()"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        lines = [ln for ln in proc.stderr.splitlines() if "auth_unconfigured" in ln]
+        self.assertEqual(len(lines), 1, proc.stderr)
+        self.assertRegex(lines[0], r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3} WARNING \[usb_pull\] ")
+
+
+class TestSupervisorUsbPullTokenProvisioning(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="ghost_sup_usb_tok_")
+        self.uid = os.getuid()
+        self.wrong_uid = self.uid + 1
+        self.auth_dir = os.path.join(self.tmpdir, "edge-core", "usb-pull-auth")
+        os.makedirs(self.auth_dir, mode=0o700, exist_ok=True)
+        os.chmod(os.path.dirname(self.auth_dir), 0o700)
+        os.chmod(self.auth_dir, 0o700)
+        self.token_path = os.path.join(self.auth_dir, "usb_pull_token")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_ensure_usb_pull_token_provisions_once_and_preserves_existing(self):
+        ok, msg = deck_supervisor.ensure_usb_pull_token(
+            token_path=self.token_path, expected_uid=self.uid
+        )
+        self.assertTrue(ok, msg)
+        self.assertEqual(msg, "provisioned")
+
+        st = os.lstat(self.token_path)
+        self.assertEqual(st.st_mode & 0o777, 0o600)
+        with open(self.token_path, "r", encoding="utf-8") as fh:
+            first_tok = fh.read().strip()
+        self.assertEqual(len(first_tok), 64)
+        self.assertRegex(first_tok, r"^[0-9a-f]{64}$")
+        self.assertEqual(
+            usb_pull.load_token(token_file=self.token_path, require_root_owner=False),
+            first_tok,
+        )
+
+        # Idempotent re-run must preserve existing token without rotation
+        ok2, msg2 = deck_supervisor.ensure_usb_pull_token(
+            token_path=self.token_path, expected_uid=self.uid
+        )
+        self.assertTrue(ok2, msg2)
+        self.assertEqual(msg2, "")
+        with open(self.token_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read().strip(), first_tok)
+
+    def test_ensure_usb_pull_token_refuses_to_overwrite_untrusted_entries(self):
+        # 1. Symlink at token path
+        decoy = os.path.join(self.tmpdir, "decoy")
+        with open(decoy, "w", encoding="utf-8") as fh:
+            fh.write("keep-me\n")
+        os.symlink(decoy, self.token_path)
+        ok, err = deck_supervisor.ensure_usb_pull_token(
+            token_path=self.token_path, expected_uid=self.uid
+        )
+        self.assertFalse(ok)
+        self.assertIn("symlink", err)
+        with open(decoy, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read().strip(), "keep-me")
+        os.unlink(self.token_path)
+
+        # 2. Non-regular file (directory) at token path
+        os.mkdir(self.token_path, 0o700)
+        ok, err = deck_supervisor.ensure_usb_pull_token(
+            token_path=self.token_path, expected_uid=self.uid
+        )
+        self.assertFalse(ok)
+        self.assertIn("not a regular file", err)
+        os.rmdir(self.token_path)
+
+        # 3. Overly permissive regular file (0644)
+        with open(self.token_path, "w", encoding="utf-8") as fh:
+            fh.write("weak-perms-token\n")
+        os.chmod(self.token_path, 0o644)
+        ok, err = deck_supervisor.ensure_usb_pull_token(
+            token_path=self.token_path, expected_uid=self.uid
+        )
+        self.assertFalse(ok)
+        self.assertIn("unsafe mode", err)
+        with open(self.token_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read().strip(), "weak-perms-token")
+
+        # 4. Non-root (wrong uid) regular file
+        os.chmod(self.token_path, 0o600)
+        ok, err = deck_supervisor.ensure_usb_pull_token(
+            token_path=self.token_path, expected_uid=self.wrong_uid
+        )
+        self.assertFalse(ok)
+        self.assertIn("owned by uid", err)
+        os.unlink(self.token_path)
+
+        # 5. Group/world-writable parent directory
+        os.chmod(self.auth_dir, 0o777)
+        ok, err = deck_supervisor.ensure_usb_pull_token(
+            token_path=self.token_path, expected_uid=self.uid
+        )
+        self.assertFalse(ok)
+        self.assertIn("group/world-writable", err)
+        self.assertFalse(os.path.lexists(self.token_path))
+        os.chmod(self.auth_dir, 0o700)
+
+    def test_supervisor_run_cycle_provisions_before_usb_pull_relaunch_and_warns_on_untrusted(self):
+        deck_dir = os.path.join(self.tmpdir, "deck")
+        log_dir = os.path.join(deck_dir, "logs")
+        proc_root = os.path.join(self.tmpdir, "proc")
+        os.makedirs(log_dir, mode=0o700)
+        os.chmod(deck_dir, 0o700)
+        os.chmod(log_dir, 0o700)
+        os.makedirs(proc_root, mode=0o700)
+        kiosk_dir = os.path.join(proc_root, "500")
+        os.makedirs(kiosk_dir, mode=0o700)
+        with open(os.path.join(kiosk_dir, "cmdline"), "wb") as fh:
+            fh.write(deck_supervisor.KIOSK_PKG.encode("utf-8") + b"\x00")
+
+        usb_script = os.path.join(deck_dir, "usb_pull.py")
+        with open(usb_script, "w", encoding="utf-8") as fh:
+            fh.write("#!/usr/bin/env python3\n")
+        os.chmod(usb_script, 0o700)
+
+        log_path = os.path.join(log_dir, "deck.log")
+        kmsg_path = os.path.join(self.tmpdir, "kmsg")
+        refusal_state = {}
+        fake_proc = mock.MagicMock(pid=4242)
+
+        with mock.patch.object(deck_supervisor.subprocess, "Popen", return_value=fake_proc) as m_popen:
+            deck_supervisor.run_cycle(
+                deck_dir=deck_dir,
+                daemons=[usb_script],
+                log_path=log_path,
+                kmsg_path=kmsg_path,
+                proc_root=proc_root,
+                expected_uid=self.uid,
+                legacy_ble=os.path.join(self.tmpdir, "no_ble.sh"),
+                refusal_state=refusal_state,
+                run_periodic=False,
+                kiosk_wait=0,
+                enable_wifi_motion_lab=False,
+                enable_sensor_daemon=False,
+                usb_pull_token_path=self.token_path,
+            )
+
+        self.assertEqual(m_popen.call_count, 1)
+        self.assertTrue(os.path.isfile(self.token_path))
+        with open(self.token_path, "r", encoding="utf-8") as fh:
+            provisioned_tok = fh.read().strip()
+        with open(log_path, "r", encoding="utf-8") as fh:
+            log_text = fh.read()
+        self.assertIn("provisioned usb_pull_token (0600)", log_text)
+        self.assertNotIn(provisioned_tok, log_text)
+
+        # Now weaken token permissions to 0644 -> supervisor refuses overwrite, logs warning, still relaunches usb_pull.py
+        os.chmod(self.token_path, 0o644)
+        with mock.patch.object(deck_supervisor.subprocess, "Popen", return_value=fake_proc) as m_popen2:
+            deck_supervisor.run_cycle(
+                deck_dir=deck_dir,
+                daemons=[usb_script],
+                log_path=log_path,
+                kmsg_path=kmsg_path,
+                proc_root=proc_root,
+                expected_uid=self.uid,
+                legacy_ble=os.path.join(self.tmpdir, "no_ble.sh"),
+                refusal_state=refusal_state,
+                run_periodic=False,
+                kiosk_wait=0,
+                enable_wifi_motion_lab=False,
+                enable_sensor_daemon=False,
+                usb_pull_token_path=self.token_path,
+            )
+        self.assertEqual(m_popen2.call_count, 1)
+        with open(log_path, "r", encoding="utf-8") as fh:
+            log_text2 = fh.read()
+        self.assertIn("unsafe mode 0644", log_text2)
+        with open(self.token_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read().strip(), provisioned_tok)
 
 
 if __name__ == "__main__":
