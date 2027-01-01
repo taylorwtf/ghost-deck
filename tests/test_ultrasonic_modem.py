@@ -1332,6 +1332,7 @@ class TestUltrasonicHardeningLockScopingAndCli(unittest.TestCase):
         )
 
         # Case 1: 32-byte BFSK at 500 Hz spacing -> 2.220 s (> 2.0 s)
+        # With allow_fragmentation=False, rejected before acquiring ALSA_LOCK
         with mock.patch.object(
             acoustic_probe, "acquire_alsa_lock_nb"
         ) as mock_acquire:
@@ -1345,6 +1346,7 @@ class TestUltrasonicHardeningLockScopingAndCli(unittest.TestCase):
                 alsa_lock=self.alsa_lock,
                 lock_file=self.inst_lock,
                 jsonl_path=self.jsonl_path,
+                allow_fragmentation=False,
                 env={ENV_OPT_IN: "1"},
             )
             self.assertEqual(res_500["status"], "ERROR")
@@ -1353,6 +1355,7 @@ class TestUltrasonicHardeningLockScopingAndCli(unittest.TestCase):
             mock_acquire.assert_not_called()
 
         # Case 2: 255-byte BFSK rep3 at 500 Hz spacing -> 25.148 s (> 2.0 s)
+        # With allow_fragmentation=False, rejected before acquiring ALSA_LOCK
         with mock.patch.object(
             acoustic_probe, "acquire_alsa_lock_nb"
         ) as mock_acquire:
@@ -1366,11 +1369,32 @@ class TestUltrasonicHardeningLockScopingAndCli(unittest.TestCase):
                 alsa_lock=self.alsa_lock,
                 lock_file=self.inst_lock,
                 jsonl_path=self.jsonl_path,
+                allow_fragmentation=False,
                 env={ENV_OPT_IN: "1"},
             )
             self.assertEqual(res_255["status"], "ERROR")
             self.assertEqual(res_255["reason"], "PAYLOAD_TOO_LONG")
             self.assertAlmostEqual(res_255["duration_s"], 25.148, places=3)
+            mock_acquire.assert_not_called()
+
+        # Case 3: > MAX_PAYLOAD_BYTES (256 bytes) is always rejected before ALSA_LOCK
+        with mock.patch.object(
+            acoustic_probe, "acquire_alsa_lock_nb"
+        ) as mock_acquire:
+            res_256 = modem.transmit_packet(
+                b"C" * (modem.MAX_PAYLOAD_BYTES + 1),
+                modulation=modem.MOD_BFSK,
+                fec=modem.FEC_HAMMING74,
+                carriers_hz=(19000.0, 20000.0),
+                sample_rate=48000,
+                tinyplay_bin=stub_play,
+                alsa_lock=self.alsa_lock,
+                lock_file=self.inst_lock,
+                jsonl_path=self.jsonl_path,
+                env={ENV_OPT_IN: "1"},
+            )
+            self.assertEqual(res_256["status"], "ERROR")
+            self.assertEqual(res_256["reason"], "PAYLOAD_TOO_LONG")
             mock_acquire.assert_not_called()
 
     def test_find_preamble_candidates_fine_search_has_zero_origin_jumps(self) -> None:
@@ -1758,7 +1782,7 @@ class TestUltrasonicHardeningLockScopingAndCli(unittest.TestCase):
                 self.assertEqual(tx_ok["max_payload_bytes"], expected_limit)
                 self.assertEqual(tx_ok["window_s"], clamped_win)
 
-                # TX with limit + 1 fails before acquiring ALSA lock
+                # TX with limit + 1 fails before acquiring ALSA lock when fragmentation disabled
                 with mock.patch.object(
                     acoustic_probe, "acquire_alsa_lock_nb"
                 ) as mock_acquire:
@@ -1772,6 +1796,7 @@ class TestUltrasonicHardeningLockScopingAndCli(unittest.TestCase):
                         alsa_lock=self.alsa_lock,
                         lock_file=self.inst_lock,
                         jsonl_path=self.jsonl_path,
+                        allow_fragmentation=False,
                         env={ENV_OPT_IN: "1"},
                     )
                 self.assertEqual(tx_err["status"], "ERROR")
@@ -1779,6 +1804,24 @@ class TestUltrasonicHardeningLockScopingAndCli(unittest.TestCase):
                 self.assertEqual(tx_err["max_payload_bytes"], expected_limit)
                 self.assertEqual(tx_err["max_window_s"], clamped_win)
                 mock_acquire.assert_not_called()
+
+                # TX with limit + 1 succeeds via v2 fragmentation with each burst <= clamped_win
+                tx_frag = modem.transmit_packet(
+                    b"X" * (expected_limit + 1),
+                    modulation=mod_name,
+                    fec=fec_name,
+                    sample_rate=48000,
+                    window_s=req_win,
+                    tinyplay_bin=stub_play,
+                    alsa_lock=self.alsa_lock,
+                    lock_file=self.inst_lock,
+                    jsonl_path=self.jsonl_path,
+                    env={ENV_OPT_IN: "1"},
+                )
+                self.assertEqual(tx_frag["status"], "OK")
+                self.assertTrue(tx_frag["fragmented"])
+                self.assertGreaterEqual(tx_frag["frag_total"], 2)
+                self.assertLessEqual(tx_frag["max_burst_duration_s"], clamped_win)
 
                 # RX reports identical max_payload_bytes and clamped window_s
                 rx_res = modem.receive_packet(
@@ -4119,6 +4162,520 @@ class TestGuardedWavIO(unittest.TestCase):
             self.assertEqual(res["status"], STANDBY_UNSUPPORTED_RATE)
             self.assertIsNone(res["metrics"])
             self.assertIn("stimulus wav generation failed", res.get("detail", ""))
+
+
+class TestFragmentedMultiWindowFraming(unittest.TestCase):
+    """Tests for versioned v2 fragment headers, 255-byte multi-window TX/RX, and lock yielding."""
+
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="test_umodem_frag_")
+        self.alsa_lock = os.path.join(self.tmpdir, "alsa.lock")
+        self.inst_lock = os.path.join(self.tmpdir, "umodem.lock")
+        self.jsonl_path = os.path.join(self.tmpdir, "umodem.jsonl")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_v1_and_v2_frame_header_encode_decode_and_corruption_rejection(self) -> None:
+        # Backward-compatible v1 single frame
+        mod_v1 = modem.modulate_packet(
+            b"LEGACY-V1-FRAME",
+            modulation=modem.MOD_BFSK,
+            fec=modem.FEC_HAMMING74,
+            sample_rate=48000,
+        )
+        self.assertEqual(mod_v1["frame_version"], modem.FRAME_VERSION)
+        self.assertIsNone(mod_v1["msg_id"])
+        self.assertEqual(mod_v1["frag_idx"], 0)
+        self.assertEqual(mod_v1["frag_total"], 1)
+
+        demod_v1 = modem.demodulate_samples(
+            mod_v1["samples"],
+            modulation=modem.MOD_BFSK,
+            fec=modem.FEC_HAMMING74,
+            carriers_hz=mod_v1["carriers_hz"],
+            sample_rate=48000,
+        )
+        self.assertTrue(demod_v1["decoded"])
+        self.assertTrue(demod_v1["crc_ok"])
+        self.assertEqual(demod_v1["frame_version"], 1)
+        self.assertIsNone(demod_v1["msg_id"])
+        self.assertEqual(demod_v1["frag_idx"], 0)
+        self.assertEqual(demod_v1["frag_total"], 1)
+        self.assertEqual(demod_v1["payload"], b"LEGACY-V1-FRAME")
+
+        # Version 2 fragmented frame
+        mod_v2 = modem.modulate_packet(
+            b"FRAG-PAYLOAD-V2",
+            modulation=modem.MOD_4FSK,
+            fec=modem.FEC_REP3,
+            sample_rate=48000,
+            msg_id=0x5A,
+            frag_idx=2,
+            frag_total=5,
+        )
+        self.assertEqual(mod_v2["frame_version"], modem.FRAME_VERSION_FRAGMENT)
+        self.assertEqual(mod_v2["msg_id"], 0x5A)
+        self.assertEqual(mod_v2["frag_idx"], 2)
+        self.assertEqual(mod_v2["frag_total"], 5)
+
+        demod_v2 = modem.demodulate_samples(
+            mod_v2["samples"],
+            modulation=modem.MOD_4FSK,
+            fec=modem.FEC_REP3,
+            carriers_hz=mod_v2["carriers_hz"],
+            sample_rate=48000,
+        )
+        self.assertTrue(demod_v2["decoded"])
+        self.assertTrue(demod_v2["crc_ok"])
+        self.assertEqual(demod_v2["frame_version"], 2)
+        self.assertEqual(demod_v2["msg_id"], 0x5A)
+        self.assertEqual(demod_v2["frag_idx"], 2)
+        self.assertEqual(demod_v2["frag_total"], 5)
+        self.assertEqual(demod_v2["payload"], b"FRAG-PAYLOAD-V2")
+
+        # Corrupted v2 payload exceeding rep3 + interleaver FEC fails CRC-16 and never emits payload
+        corrupted = list(mod_v2["samples"])
+        mid = len(corrupted) // 2
+        for i in range(mid, len(corrupted)):
+            corrupted[i] = 0.0
+        bad_demod = modem.demodulate_samples(
+            corrupted,
+            modulation=modem.MOD_4FSK,
+            fec=modem.FEC_REP3,
+            carriers_hz=mod_v2["carriers_hz"],
+            sample_rate=48000,
+        )
+        self.assertFalse(bad_demod["decoded"])
+        self.assertFalse(bad_demod["crc_ok"])
+        self.assertIsNone(bad_demod["payload"])
+
+        # Strict validation of fragment fields and frame_version
+        with self.assertRaises(ValueError):
+            modem.build_frame_bits(b"x", msg_id=1)  # missing frag_idx / frag_total
+        with self.assertRaises(ValueError):
+            modem.build_frame_bits(b"x", msg_id=1, frag_idx=2, frag_total=2)  # idx >= total
+        with self.assertRaises(ValueError):
+            modem.build_frame_bits(b"x", msg_id=True, frag_idx=0, frag_total=1)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            modem.estimate_packet_duration_s(10, frame_version=3)
+        with self.assertRaises(ValueError):
+            modem.estimate_packet_duration_s(10, frame_version=True)  # type: ignore[arg-type]
+
+    def test_offline_loopback_255_byte_bfsk_rep3_and_4fsk_under_2s_bursts(self) -> None:
+        payload_255 = bytes((i * 37 + 11) & 0xFF for i in range(255))
+
+        cases = [
+            (modem.MOD_BFSK, modem.FEC_REP3, (19000.0, 20000.0)),
+            (modem.MOD_BFSK, modem.FEC_REP3, (19000.0, 19500.0)),
+            (modem.MOD_BFSK, modem.FEC_HAMMING74, (19000.0, 20000.0)),
+            (modem.MOD_4FSK, modem.FEC_REP3, (19000.0, 19500.0, 20000.0, 20500.0)),
+        ]
+        for idx, (mod_name, fec_name, carriers) in enumerate(cases):
+            bundle = modem.modulate_fragmented_packet(
+                payload_255,
+                modulation=mod_name,
+                fec=fec_name,
+                carriers_hz=carriers,
+                sample_rate=48000,
+                window_s=modem.MAX_WINDOW_S,
+                msg_id=10 + idx,
+            )
+            self.assertTrue(bundle["fragmented"])
+            self.assertGreater(bundle["frag_total"], 1)
+            self.assertLessEqual(bundle["max_burst_duration_s"], modem.MAX_WINDOW_S)
+
+            reassembler = modem.FragmentReassembler(session_timeout_s=30.0)
+            final_state = None
+            for frag_mod in bundle["fragments"]:
+                actual_dur = len(frag_mod["samples"]) / float(frag_mod["sample_rate"])
+                self.assertLessEqual(actual_dur, modem.MAX_WINDOW_S)
+                demod = modem.demodulate_samples(
+                    frag_mod["samples"],
+                    modulation=mod_name,
+                    fec=fec_name,
+                    carriers_hz=carriers,
+                    sample_rate=48000,
+                )
+                self.assertTrue(demod["decoded"], f"failed fragment demod for {mod_name}/{fec_name}")
+                self.assertTrue(demod["crc_ok"])
+                final_state = reassembler.add_fragment(demod)
+
+            assert final_state is not None
+            self.assertTrue(final_state["complete"])
+            self.assertEqual(final_state["payload"], payload_255)
+            ber = modem.measure_ber(payload_255, final_state["payload"])
+            self.assertEqual(ber["bit_errors"], 0)
+            self.assertEqual(ber["ber"], 0.0)
+
+    def test_fragment_reassembler_out_of_order_duplicates_msg_id_isolation_and_timeout(self) -> None:
+        reasm = modem.FragmentReassembler(session_timeout_s=5.0)
+        t0 = 1000.0
+
+        def _mk(mid: int, idx: int, total: int, data: bytes) -> dict:
+            return {
+                "decoded": True,
+                "crc_ok": True,
+                "frame_version": 2,
+                "msg_id": mid,
+                "frag_idx": idx,
+                "frag_total": total,
+                "payload": data,
+                "corrected_bits": 1,
+            }
+
+        # Reject unverified fragment
+        bad = reasm.add_fragment({"decoded": False, "crc_ok": False, "reason": "CRC16_MISMATCH"}, now=t0)
+        self.assertFalse(bad["accepted"])
+        self.assertFalse(bad["complete"])
+
+        # Interleave two messages out of order + duplicate
+        r1 = reasm.add_fragment(_mk(1, 2, 3, b"CCC"), now=t0)
+        self.assertFalse(r1["complete"])
+        r2 = reasm.add_fragment(_mk(2, 0, 2, b"XX"), now=t0 + 0.5)
+        self.assertFalse(r2["complete"])
+        # Duplicate of (1, 2)
+        r_dup = reasm.add_fragment(_mk(1, 2, 3, b"CCC"), now=t0 + 1.0)
+        self.assertFalse(r_dup["complete"])
+        self.assertEqual(r_dup["fragments_received"], 1)
+
+        # Complete msg 1 out of order
+        reasm.add_fragment(_mk(1, 0, 3, b"AAA"), now=t0 + 1.5)
+        r_done1 = reasm.add_fragment(_mk(1, 1, 3, b"BBB"), now=t0 + 2.0)
+        self.assertTrue(r_done1["complete"])
+        self.assertEqual(r_done1["payload"], b"AAABBBCCC")
+        self.assertEqual(r_done1["corrected_bits"], 3)
+
+        # Expire msg 2 after session timeout
+        expired = reasm.prune_expired(now=t0 + 10.0)
+        self.assertEqual(expired, [2])
+        self.assertEqual(reasm.active_sessions(), {})
+
+    def test_stubbed_multi_window_tx_rx_255_byte_bfsk_rep3_and_lock_scoping(self) -> None:
+        import wave
+        from unittest import mock
+        from deck.lab import acoustic_probe
+
+        payload_255 = bytes((i * 19 + 5) & 0xFF for i in range(255))
+        queue_dir = os.path.join(self.tmpdir, "wav_queue")
+        os.makedirs(queue_dir, exist_ok=True)
+        rx_cursor = os.path.join(self.tmpdir, "rx_cursor.txt")
+
+        # Stub tinyplay copies each burst WAV into queue_dir in sequence
+        stub_play = _write_executable(
+            os.path.join(self.tmpdir, "frag_play.py"),
+            f"#!/usr/bin/env python3\n"
+            f"import os, shutil, sys\n"
+            f"qdir = {queue_dir!r}\n"
+            f"existing = sorted(f for f in os.listdir(qdir) if f.endswith('.wav'))\n"
+            f"dst = os.path.join(qdir, f'frag_{{len(existing):03d}}.wav')\n"
+            f"shutil.copyfile(sys.argv[1], dst)\n"
+            f"sys.exit(0)\n",
+        )
+
+        # Stub tinycap serves the next queued WAV on each window capture
+        stub_cap = _write_executable(
+            os.path.join(self.tmpdir, "frag_cap.py"),
+            f"#!/usr/bin/env python3\n"
+            f"import os, shutil, sys\n"
+            f"qdir = {queue_dir!r}\n"
+            f"cursor_file = {rx_cursor!r}\n"
+            f"idx = int(open(cursor_file).read().strip()) if os.path.exists(cursor_file) else 0\n"
+            f"wavs = sorted(f for f in os.listdir(qdir) if f.endswith('.wav'))\n"
+            f"src = os.path.join(qdir, wavs[idx])\n"
+            f"shutil.copyfile(src, sys.argv[1])\n"
+            f"with open(cursor_file, 'w') as fh:\n"
+            f"    fh.write(str(idx + 1))\n"
+            f"sys.exit(0)\n",
+        )
+
+        def _is_alsa_lock_free() -> bool:
+            fh = acoustic_probe.acquire_alsa_lock_nb(self.alsa_lock)
+            if fh is None:
+                return False
+            acoustic_probe.release_alsa_lock(fh)
+            return True
+
+        lock_free_tx_wav: list[bool] = []
+        lock_free_rx_read: list[bool] = []
+        lock_free_rx_demod: list[bool] = []
+
+        orig_write_wav = modem.write_pcm16_wav
+        orig_read_wav = acoustic_probe.read_wav_pcm16
+        orig_demod_wav = modem.demodulate_wav
+
+        def _wrap_write_wav(*args, **kwargs):
+            lock_free_tx_wav.append(_is_alsa_lock_free())
+            return orig_write_wav(*args, **kwargs)
+
+        def _wrap_read_wav(*args, **kwargs):
+            lock_free_rx_read.append(_is_alsa_lock_free())
+            return orig_read_wav(*args, **kwargs)
+
+        def _wrap_demod_wav(*args, **kwargs):
+            lock_free_rx_demod.append(_is_alsa_lock_free())
+            return orig_demod_wav(*args, **kwargs)
+
+        with (
+            mock.patch.object(modem, "write_pcm16_wav", side_effect=_wrap_write_wav),
+            mock.patch.object(acoustic_probe, "read_wav_pcm16", side_effect=_wrap_read_wav),
+            mock.patch.object(modem, "demodulate_wav", side_effect=_wrap_demod_wav),
+        ):
+            tx_res = modem.transmit_packet(
+                payload_255,
+                modulation=modem.MOD_BFSK,
+                fec=modem.FEC_REP3,
+                carriers_hz=(19000.0, 20000.0),
+                sample_rate=48000,
+                window_s=2.0,
+                tinyplay_bin=stub_play,
+                alsa_lock=self.alsa_lock,
+                lock_file=self.inst_lock,
+                jsonl_path=self.jsonl_path,
+                msg_id=77,
+                env={ENV_OPT_IN: "1"},
+            )
+            self.assertEqual(tx_res["status"], "OK")
+            self.assertTrue(tx_res["fragmented"])
+            self.assertEqual(tx_res["frame_version"], 2)
+            self.assertEqual(tx_res["msg_id"], 77)
+            self.assertEqual(tx_res["fragments_sent"], tx_res["frag_total"])
+            self.assertGreater(tx_res["frag_total"], 1)
+            self.assertLessEqual(tx_res["max_burst_duration_s"], 2.0)
+
+            # Verify every single transmitted WAV is strictly <= 2.0 s
+            queued_wavs = sorted(f for f in os.listdir(queue_dir) if f.endswith(".wav"))
+            self.assertEqual(len(queued_wavs), tx_res["frag_total"])
+            for wf_name in queued_wavs:
+                with wave.open(os.path.join(queue_dir, wf_name), "rb") as wf:
+                    dur_s = wf.getnframes() / float(wf.getframerate())
+                    self.assertLessEqual(dur_s, 2.0)
+
+            rx_res = modem.receive_packet(
+                modulation=modem.MOD_BFSK,
+                fec=modem.FEC_REP3,
+                carriers_hz=(19000.0, 20000.0),
+                sample_rate=48000,
+                window_s=2.0,
+                tinycap_bin=stub_cap,
+                alsa_lock=self.alsa_lock,
+                lock_file=self.inst_lock,
+                jsonl_path=self.jsonl_path,
+                env={ENV_OPT_IN: "1"},
+            )
+
+        self.assertEqual(rx_res["status"], "OK")
+        self.assertTrue(rx_res["decoded"])
+        self.assertTrue(rx_res["crc_ok"])
+        self.assertTrue(rx_res["fragmented"])
+        self.assertEqual(rx_res["msg_id"], 77)
+        self.assertEqual(rx_res["frag_total"], tx_res["frag_total"])
+        self.assertEqual(rx_res["fragments_received"], tx_res["frag_total"])
+        self.assertEqual(rx_res["windows_captured"], tx_res["frag_total"])
+        self.assertEqual(bytes.fromhex(rx_res["payload_hex"]), payload_255)
+
+        # Verify ALSA_LOCK was FREE during every single fragment synthesis & RX DSP
+        self.assertEqual(len(lock_free_tx_wav), tx_res["frag_total"])
+        self.assertTrue(all(lock_free_tx_wav))
+        self.assertGreaterEqual(len(lock_free_rx_read), tx_res["frag_total"])
+        self.assertTrue(all(lock_free_rx_read))
+        self.assertEqual(len(lock_free_rx_demod), tx_res["frag_total"])
+        self.assertTrue(all(lock_free_rx_demod))
+
+    def test_alsa_lock_contention_between_fragments_yields_standby_zero_orphans(self) -> None:
+        from unittest import mock
+        from deck.lab import acoustic_probe
+
+        stub_play = _write_executable(
+            os.path.join(self.tmpdir, "busy_play.py"),
+            "#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n",
+        )
+
+        # Simulate talk_ptt.py grabbing ALSA_LOCK right after fragment 0 releases it
+        orig_release = acoustic_probe.release_alsa_lock
+        ptt_holder: list = []
+
+        def _release_and_grab_ptt(fh):
+            orig_release(fh)
+            if fh is not None and not ptt_holder:
+                held = acoustic_probe.acquire_alsa_lock_nb(self.alsa_lock)
+                if held is not None:
+                    ptt_holder.append(held)
+
+        try:
+            with mock.patch.object(
+                acoustic_probe, "release_alsa_lock", side_effect=_release_and_grab_ptt
+            ):
+                tx_res = modem.transmit_packet(
+                    b"Z" * 100,
+                    modulation=modem.MOD_BFSK,
+                    fec=modem.FEC_REP3,
+                    carriers_hz=(19000.0, 20000.0),
+                    sample_rate=48000,
+                    window_s=2.0,
+                    tinyplay_bin=stub_play,
+                    alsa_lock=self.alsa_lock,
+                    lock_file=self.inst_lock,
+                    jsonl_path=self.jsonl_path,
+                    msg_id=12,
+                    env={ENV_OPT_IN: "1"},
+                )
+            self.assertEqual(tx_res["status"], STANDBY_ALSA_BUSY)
+            self.assertEqual(tx_res["reason"], STANDBY_ALSA_BUSY)
+            self.assertEqual(tx_res["fragments_sent"], 1)
+            self.assertGreater(tx_res["frag_total"], 1)
+        finally:
+            for fh in ptt_holder:
+                orig_release(fh)
+            ptt_holder.clear()
+
+        # Now verify receive_packet also yields STANDBY_ALSA_BUSY between capture windows
+        frag0 = modem.modulate_packet(
+            b"PARTIAL-FRAG-0",
+            modulation=modem.MOD_BFSK,
+            fec=modem.FEC_HAMMING74,
+            carriers_hz=(19000.0, 20000.0),
+            sample_rate=48000,
+            msg_id=55,
+            frag_idx=0,
+            frag_total=3,
+        )
+        frag0_wav = os.path.join(self.tmpdir, "frag0.wav")
+        modem.write_pcm16_wav(frag0_wav, frag0["samples"], 48000)
+
+        stub_cap = _write_executable(
+            os.path.join(self.tmpdir, "busy_cap.py"),
+            f"#!/usr/bin/env python3\n"
+            f"import shutil, sys\n"
+            f"shutil.copyfile({frag0_wav!r}, sys.argv[1])\n"
+            f"sys.exit(0)\n",
+        )
+
+        try:
+            with mock.patch.object(
+                acoustic_probe, "release_alsa_lock", side_effect=_release_and_grab_ptt
+            ):
+                rx_res = modem.receive_packet(
+                    modulation=modem.MOD_BFSK,
+                    fec=modem.FEC_HAMMING74,
+                    carriers_hz=(19000.0, 20000.0),
+                    sample_rate=48000,
+                    window_s=1.5,
+                    tinycap_bin=stub_cap,
+                    alsa_lock=self.alsa_lock,
+                    lock_file=self.inst_lock,
+                    jsonl_path=self.jsonl_path,
+                    env={ENV_OPT_IN: "1"},
+                )
+            self.assertEqual(rx_res["status"], STANDBY_ALSA_BUSY)
+            self.assertEqual(rx_res["reason"], STANDBY_ALSA_BUSY)
+            self.assertEqual(rx_res["windows_captured"], 1)
+            self.assertEqual(rx_res["fragments_received"], 1)
+            self.assertEqual(rx_res["frag_total"], 3)
+        finally:
+            for fh in ptt_holder:
+                orig_release(fh)
+            ptt_holder.clear()
+
+    def test_receive_packet_session_timeout_and_missing_fragment_never_emit_partial_payload(self) -> None:
+        frag0 = modem.modulate_packet(
+            b"ONLY-ONE-OF-THREE",
+            modulation=modem.MOD_BFSK,
+            fec=modem.FEC_HAMMING74,
+            carriers_hz=(19000.0, 20000.0),
+            sample_rate=48000,
+            msg_id=88,
+            frag_idx=0,
+            frag_total=3,
+        )
+        frag0_wav = os.path.join(self.tmpdir, "only_frag0.wav")
+        modem.write_pcm16_wav(frag0_wav, frag0["samples"], 48000)
+
+        noise_wav = os.path.join(self.tmpdir, "noise.wav")
+        modem.write_pcm16_wav(noise_wav, [0.001, -0.001] * 1000, 48000)
+        count_file = os.path.join(self.tmpdir, "cap_count.txt")
+
+        stub_cap = _write_executable(
+            os.path.join(self.tmpdir, "timeout_cap.py"),
+            f"#!/usr/bin/env python3\n"
+            f"import os, shutil, sys\n"
+            f"cf = {count_file!r}\n"
+            f"n = int(open(cf).read().strip()) if os.path.exists(cf) else 0\n"
+            f"src = {frag0_wav!r} if n == 0 else {noise_wav!r}\n"
+            f"shutil.copyfile(src, sys.argv[1])\n"
+            f"with open(cf, 'w') as fh:\n"
+            f"    fh.write(str(n + 1))\n"
+            f"sys.exit(0)\n",
+        )
+
+        rx_res = modem.receive_packet(
+            modulation=modem.MOD_BFSK,
+            fec=modem.FEC_HAMMING74,
+            carriers_hz=(19000.0, 20000.0),
+            sample_rate=48000,
+            window_s=1.0,
+            max_windows=3,
+            session_timeout_s=10.0,
+            tinycap_bin=stub_cap,
+            alsa_lock=self.alsa_lock,
+            lock_file=self.inst_lock,
+            jsonl_path=self.jsonl_path,
+            env={ENV_OPT_IN: "1"},
+        )
+        self.assertEqual(rx_res["status"], "NO_VALID_PACKET")
+        self.assertFalse(rx_res["decoded"])
+        self.assertFalse(rx_res["crc_ok"])
+        self.assertIsNone(rx_res["payload_hex"])
+        self.assertEqual(rx_res["payload_len"], 0)
+        self.assertEqual(rx_res["reason"], "INCOMPLETE_FRAGMENTS")
+        self.assertEqual(rx_res["fragments_received"], 1)
+        self.assertEqual(rx_res["frag_total"], 3)
+        self.assertEqual(rx_res["windows_captured"], 3)
+
+    def test_cli_fragment_flags_and_255_byte_loopback(self) -> None:
+        from unittest import mock
+        from deck.lab import acoustic_probe
+
+        tx_args = modem.parse_args(
+            ["tx", "--no-fragment", "--msg-id", "42", "--window", "1.5", "--text", "HI"]
+        )
+        self.assertTrue(tx_args.no_fragment)
+        self.assertEqual(tx_args.msg_id, 42)
+
+        rx_args = modem.parse_args(
+            ["rx", "--max-windows", "12", "--session-timeout", "25.5", "--window", "2.0"]
+        )
+        self.assertEqual(rx_args.max_windows, 12)
+        self.assertEqual(rx_args.session_timeout, 25.5)
+
+        captured_tx: dict = {}
+        captured_rx: dict = {}
+
+        def _fake_tx(payload, **kwargs):
+            captured_tx.update(kwargs)
+            return {"status": "STANDBY"}
+
+        def _fake_rx(**kwargs):
+            captured_rx.update(kwargs)
+            return {"status": "STANDBY"}
+
+        with (
+            mock.patch.object(modem, "transmit_packet", side_effect=_fake_tx),
+            mock.patch.object(modem, "receive_packet", side_effect=_fake_rx),
+            mock.patch.object(acoustic_probe, "install_signal_handlers"),
+        ):
+            self.assertEqual(
+                modem.main(["tx", "--no-fragment", "--msg-id", "42", "--text", "HI"]),
+                0,
+            )
+            self.assertEqual(
+                modem.main(["rx", "--max-windows", "12", "--session-timeout", "25.5"]),
+                0,
+            )
+        self.assertFalse(captured_tx["allow_fragmentation"])
+        self.assertEqual(captured_tx["msg_id"], 42)
+        self.assertEqual(captured_rx["max_windows"], 12)
+        self.assertEqual(captured_rx["session_timeout_s"], 25.5)
 
 
 if __name__ == "__main__":

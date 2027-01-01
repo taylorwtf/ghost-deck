@@ -115,8 +115,12 @@ BARKER_13: Tuple[int, ...] = (1, 1, 1, 1, 1, -1, -1, 1, 1, -1, 1, -1, 1)
 
 FRAME_MAGIC = 0xA5
 FRAME_VERSION = 1
+FRAME_VERSION_FRAGMENT = 2
 HEADER_BYTES = 4
+FRAGMENT_HEADER_BYTES = 7
 MAX_PAYLOAD_BYTES = 255
+MAX_FRAGMENTS = 255
+DEFAULT_RX_SESSION_TIMEOUT_S = 60.0
 
 MOD_BFSK = "bfsk"
 MOD_4FSK = "4fsk"
@@ -291,13 +295,59 @@ def deinterleave_bits(bits: Sequence[int], cols: int) -> List[int]:
 # ---------------------------------------------------------------------------
 
 
+def _validate_u8(value: Any, *, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > 255:
+        raise ValueError(f"{name} must be an integer in [0, 255], got {value!r}")
+    return value
+
+
+def _validate_frame_version(frame_version: Any) -> int:
+    if isinstance(frame_version, bool) or frame_version not in (
+        FRAME_VERSION,
+        FRAME_VERSION_FRAGMENT,
+    ):
+        raise ValueError(
+            f"Unsupported frame_version: {frame_version!r} "
+            f"(expected {FRAME_VERSION} or {FRAME_VERSION_FRAGMENT})"
+        )
+    return int(frame_version)
+
+
+def _validate_fragment_fields(
+    *,
+    msg_id: Optional[int],
+    frag_idx: Optional[int],
+    frag_total: Optional[int],
+) -> Optional[Tuple[int, int, int]]:
+    provided = [v is not None for v in (msg_id, frag_idx, frag_total)]
+    if not any(provided):
+        return None
+    if not all(provided):
+        raise ValueError("msg_id, frag_idx, and frag_total must all be provided together")
+    mid = _validate_u8(msg_id, name="msg_id")
+    total = _validate_u8(frag_total, name="frag_total")
+    if total < 1 or total > MAX_FRAGMENTS:
+        raise ValueError(f"frag_total must be in [1, {MAX_FRAGMENTS}], got {frag_total!r}")
+    idx = _validate_u8(frag_idx, name="frag_idx")
+    if idx >= total:
+        raise ValueError(f"frag_idx ({idx}) must be < frag_total ({total})")
+    return mid, idx, total
+
+
 def build_frame_bits(
     payload: bytes,
     *,
     modulation: str = MOD_BFSK,
     fec: str = FEC_HAMMING74,
+    msg_id: Optional[int] = None,
+    frag_idx: Optional[int] = None,
+    frag_total: Optional[int] = None,
 ) -> Tuple[List[int], bytes]:
     """Build FEC-encoded, interleaved header + body bit stream (excluding preamble).
+
+    Supports both single-frame ``FRAME_VERSION = 1`` (4-byte header) and
+    fragmented ``FRAME_VERSION_FRAGMENT = 2`` (7-byte header carrying
+    ``msg_id``, ``frag_idx``, ``frag_total``).
 
     Returns (coded_bits, raw_header_plus_payload_plus_crc16).
     """
@@ -308,9 +358,23 @@ def build_frame_bits(
     if fec not in _FEC_TO_ID:
         raise ValueError(f"Unsupported FEC: {fec!r}")
 
-    flags = (FRAME_VERSION << 4) | (_FEC_TO_ID[fec] << 2) | _MOD_TO_ID[modulation]
-    hdr_prefix = bytes((FRAME_MAGIC, flags, len(payload)))
-    header = hdr_prefix + bytes((crc8(hdr_prefix),))
+    frag_fields = _validate_fragment_fields(
+        msg_id=msg_id, frag_idx=frag_idx, frag_total=frag_total
+    )
+    if frag_fields is None:
+        flags = (FRAME_VERSION << 4) | (_FEC_TO_ID[fec] << 2) | _MOD_TO_ID[modulation]
+        hdr_prefix = bytes((FRAME_MAGIC, flags, len(payload)))
+        header = hdr_prefix + bytes((crc8(hdr_prefix),))
+    else:
+        mid, f_idx, f_total = frag_fields
+        flags = (
+            (FRAME_VERSION_FRAGMENT << 4)
+            | (_FEC_TO_ID[fec] << 2)
+            | _MOD_TO_ID[modulation]
+        )
+        hdr_prefix = bytes((FRAME_MAGIC, flags, len(payload), mid, f_idx, f_total))
+        header = hdr_prefix + bytes((crc8(hdr_prefix),))
+
     crc_val = crc16_ccitt(header + payload)
     body = payload + struct.pack(">H", crc_val)
 
@@ -318,6 +382,217 @@ def build_frame_bits(
     header_coded = fec_encode(header, fec=fec)
     body_coded = interleave_bits(fec_encode(body, fec=fec), cw)
     return header_coded + body_coded, header + body
+
+
+def fragment_payload(
+    payload: bytes,
+    *,
+    max_fragment_bytes: int,
+    msg_id: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    """Split ``payload`` (<= 255 bytes) into numbered fragment descriptors."""
+    if len(payload) > MAX_PAYLOAD_BYTES:
+        raise ValueError(f"Payload too large ({len(payload)} > {MAX_PAYLOAD_BYTES} bytes)")
+    if isinstance(max_fragment_bytes, bool) or not isinstance(max_fragment_bytes, int):
+        raise ValueError(f"max_fragment_bytes must be a positive integer, got {max_fragment_bytes!r}")
+    if max_fragment_bytes < 1:
+        raise ValueError(f"max_fragment_bytes must be >= 1, got {max_fragment_bytes!r}")
+
+    resolved_msg_id = (
+        _validate_u8(msg_id, name="msg_id") if msg_id is not None else os.urandom(1)[0]
+    )
+    if len(payload) == 0:
+        chunks = [b""]
+    else:
+        chunks = [
+            payload[i : i + max_fragment_bytes]
+            for i in range(0, len(payload), max_fragment_bytes)
+        ]
+    if len(chunks) > MAX_FRAGMENTS:
+        raise ValueError(
+            f"Fragment count ({len(chunks)}) exceeds maximum ({MAX_FRAGMENTS})"
+        )
+    total = len(chunks)
+    return [
+        {
+            "msg_id": resolved_msg_id,
+            "frag_idx": idx,
+            "frag_total": total,
+            "payload": chunk,
+        }
+        for idx, chunk in enumerate(chunks)
+    ]
+
+
+class FragmentReassembler:
+    """Reassemble CRC-verified v1/v2 ultrasonic packet fragments by ``msg_id``."""
+
+    def __init__(self, *, session_timeout_s: float = DEFAULT_RX_SESSION_TIMEOUT_S) -> None:
+        timeout = _validate_finite_float(session_timeout_s, name="session_timeout_s")
+        if timeout <= 0.0:
+            raise ValueError(f"session_timeout_s must be > 0, got {session_timeout_s!r}")
+        self.session_timeout_s = timeout
+        self._sessions: Dict[int, Dict[str, Any]] = {}
+
+    def prune_expired(self, now: Optional[float] = None) -> List[int]:
+        ts = time.monotonic() if now is None else float(now)
+        expired = [
+            mid
+            for mid, sess in self._sessions.items()
+            if (ts - sess["started_at"]) >= self.session_timeout_s
+        ]
+        for mid in expired:
+            self._sessions.pop(mid, None)
+        return expired
+
+    def active_sessions(self) -> Dict[int, Dict[str, Any]]:
+        return {
+            mid: {
+                "msg_id": mid,
+                "frag_total": sess["frag_total"],
+                "fragments_received": len(sess["fragments"]),
+                "received_indices": sorted(sess["fragments"].keys()),
+                "started_at": sess["started_at"],
+                "last_seen_at": sess["last_seen_at"],
+            }
+            for mid, sess in self._sessions.items()
+        }
+
+    def add_fragment(
+        self,
+        demod_result: Mapping[str, Any],
+        *,
+        now: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Ingest one demodulated frame result.
+
+        Never emits a reassembled payload unless the frame (or every fragment in a
+        multi-fragment message) passed header CRC-8 and payload CRC-16-CCITT.
+        """
+        ts = time.monotonic() if now is None else float(now)
+        self.prune_expired(now=ts)
+
+        if not demod_result.get("decoded") or not demod_result.get("crc_ok"):
+            return {
+                "complete": False,
+                "accepted": False,
+                "reason": str(demod_result.get("reason") or "INVALID_FRAGMENT"),
+                "payload": None,
+            }
+
+        raw_payload = demod_result.get("payload")
+        if not isinstance(raw_payload, (bytes, bytearray)):
+            return {
+                "complete": False,
+                "accepted": False,
+                "reason": "MISSING_PAYLOAD_BYTES",
+                "payload": None,
+            }
+        frag_bytes = bytes(raw_payload)
+        frame_version = int(demod_result.get("frame_version", FRAME_VERSION))
+        corr_bits = int(demod_result.get("corrected_bits") or 0)
+
+        if frame_version == FRAME_VERSION:
+            return {
+                "complete": True,
+                "accepted": True,
+                "fragmented": False,
+                "frame_version": FRAME_VERSION,
+                "msg_id": None,
+                "frag_idx": 0,
+                "frag_total": 1,
+                "fragments_received": 1,
+                "payload": frag_bytes,
+                "corrected_bits": corr_bits,
+                "reason": "OK",
+            }
+
+        if frame_version != FRAME_VERSION_FRAGMENT:
+            return {
+                "complete": False,
+                "accepted": False,
+                "reason": "UNSUPPORTED_FRAME_VERSION",
+                "payload": None,
+            }
+
+        try:
+            fields = _validate_fragment_fields(
+                msg_id=demod_result.get("msg_id"),
+                frag_idx=demod_result.get("frag_idx"),
+                frag_total=demod_result.get("frag_total"),
+            )
+        except ValueError:
+            return {
+                "complete": False,
+                "accepted": False,
+                "reason": "INVALID_FRAGMENT_HEADER",
+                "payload": None,
+            }
+        assert fields is not None
+        mid, f_idx, f_total = fields
+
+        sess = self._sessions.get(mid)
+        if sess is None or sess["frag_total"] != f_total:
+            sess = {
+                "msg_id": mid,
+                "frag_total": f_total,
+                "fragments": {},
+                "started_at": ts,
+                "last_seen_at": ts,
+                "corrected_bits": 0,
+            }
+            self._sessions[mid] = sess
+
+        if f_idx not in sess["fragments"]:
+            sess["fragments"][f_idx] = frag_bytes
+            sess["corrected_bits"] += corr_bits
+        sess["last_seen_at"] = ts
+
+        received_count = len(sess["fragments"])
+        if received_count == f_total:
+            reassembled = b"".join(sess["fragments"][i] for i in range(f_total))
+            total_corr = sess["corrected_bits"]
+            self._sessions.pop(mid, None)
+            if len(reassembled) > MAX_PAYLOAD_BYTES:
+                return {
+                    "complete": False,
+                    "accepted": False,
+                    "fragmented": True,
+                    "frame_version": FRAME_VERSION_FRAGMENT,
+                    "msg_id": mid,
+                    "frag_idx": f_idx,
+                    "frag_total": f_total,
+                    "fragments_received": received_count,
+                    "payload": None,
+                    "reason": "REASSEMBLED_PAYLOAD_TOO_LARGE",
+                }
+            return {
+                "complete": True,
+                "accepted": True,
+                "fragmented": True,
+                "frame_version": FRAME_VERSION_FRAGMENT,
+                "msg_id": mid,
+                "frag_idx": f_idx,
+                "frag_total": f_total,
+                "fragments_received": received_count,
+                "payload": reassembled,
+                "corrected_bits": total_corr,
+                "reason": "OK",
+            }
+
+        return {
+            "complete": False,
+            "accepted": True,
+            "fragmented": True,
+            "frame_version": FRAME_VERSION_FRAGMENT,
+            "msg_id": mid,
+            "frag_idx": f_idx,
+            "frag_total": f_total,
+            "fragments_received": received_count,
+            "payload": None,
+            "corrected_bits": sess["corrected_bits"],
+            "reason": "FRAGMENT_PENDING",
+        }
 
 
 def measure_ber(expected: bytes, received: bytes) -> Dict[str, Any]:
@@ -903,6 +1178,7 @@ def estimate_packet_duration_s(
     samples_per_symbol: Optional[int] = None,
     lead_silence_s: float = 0.02,
     tail_silence_s: float = 0.02,
+    frame_version: int = FRAME_VERSION,
 ) -> float:
     """Estimate modulated burst duration in seconds without synthesizing PCM samples."""
     if isinstance(payload_len, bool) or not isinstance(payload_len, int) or payload_len < 0:
@@ -911,6 +1187,7 @@ def estimate_packet_duration_s(
         raise ValueError(f"Unsupported modulation: {modulation!r}")
     if fec not in _FEC_TO_ID:
         raise ValueError(f"Unsupported FEC: {fec!r}")
+    ver = _validate_frame_version(frame_version)
 
     raw_carriers = (
         carriers_hz
@@ -933,8 +1210,9 @@ def estimate_packet_duration_s(
     if not math.isfinite(tail_samples_f):
         raise ValueError(f"tail_silence_s overflows sample count: {tail_silence_s!r}")
     bits_per_byte = 14 if fec == FEC_HAMMING74 else 24
-    # Header (HEADER_BYTES) + payload + CRC-16 (2 bytes)
-    total_coded_bits = (HEADER_BYTES + int(payload_len) + 2) * bits_per_byte
+    hdr_bytes = HEADER_BYTES if ver == FRAME_VERSION else FRAGMENT_HEADER_BYTES
+    # Header (4 or 7 bytes) + payload + CRC-16 (2 bytes)
+    total_coded_bits = (hdr_bytes + int(payload_len) + 2) * bits_per_byte
     data_symbols = (total_coded_bits + bps - 1) // bps
     total_symbols = len(BARKER_13) + data_symbols
     lead_n = max(0, int(round(lead_samples_f)))
@@ -953,12 +1231,14 @@ def max_payload_bytes_for_window(
     samples_per_symbol: Optional[int] = None,
     lead_silence_s: float = 0.02,
     tail_silence_s: float = 0.02,
+    frame_version: int = FRAME_VERSION,
 ) -> int:
     """Return the exact maximum payload length (0..MAX_PAYLOAD_BYTES) fitting within ``window_s``."""
     if modulation not in _MOD_TO_ID:
         raise ValueError(f"Unsupported modulation: {modulation!r}")
     if fec not in _FEC_TO_ID:
         raise ValueError(f"Unsupported FEC: {fec!r}")
+    ver = _validate_frame_version(frame_version)
 
     raw_carriers = (
         carriers_hz
@@ -984,6 +1264,7 @@ def max_payload_bytes_for_window(
             samples_per_symbol=n_sym,
             lead_silence_s=lead_s,
             tail_silence_s=tail_s,
+            frame_version=ver,
         )
         > budget_s
     ):
@@ -1001,6 +1282,7 @@ def max_payload_bytes_for_window(
             samples_per_symbol=n_sym,
             lead_silence_s=lead_s,
             tail_silence_s=tail_s,
+            frame_version=ver,
         )
         if dur <= budget_s:
             lo = mid
@@ -1020,6 +1302,9 @@ def modulate_packet(
     amplitude: float = DEFAULT_AMPLITUDE,
     lead_silence_s: float = 0.02,
     tail_silence_s: float = 0.02,
+    msg_id: Optional[int] = None,
+    frag_idx: Optional[int] = None,
+    frag_total: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Modulate payload bytes into normalized float PCM samples [-1.0, 1.0]."""
     raw_carriers = (
@@ -1045,7 +1330,17 @@ def modulate_packet(
     if not math.isfinite(tail_samples_f):
         raise ValueError(f"tail_silence_s overflows sample count: {tail_silence_s!r}")
 
-    coded_bits, _raw_frame = build_frame_bits(payload, modulation=modulation, fec=fec)
+    frag_fields = _validate_fragment_fields(
+        msg_id=msg_id, frag_idx=frag_idx, frag_total=frag_total
+    )
+    coded_bits, _raw_frame = build_frame_bits(
+        payload,
+        modulation=modulation,
+        fec=fec,
+        msg_id=msg_id,
+        frag_idx=frag_idx,
+        frag_total=frag_total,
+    )
     data_symbols = _bits_to_symbols(coded_bits, bps)
 
     # Map Barker-13 preamble chips to lowest (-1) and highest (+1) carriers
@@ -1087,6 +1382,134 @@ def modulate_packet(
         "total_symbols": len(all_freqs),
         "duration_s": round(len(samples) / float(sample_rate), 4),
         "payload_len": len(payload),
+        "frame_version": FRAME_VERSION_FRAGMENT if frag_fields is not None else FRAME_VERSION,
+        "msg_id": frag_fields[0] if frag_fields is not None else None,
+        "frag_idx": frag_fields[1] if frag_fields is not None else 0,
+        "frag_total": frag_fields[2] if frag_fields is not None else 1,
+    }
+
+
+def modulate_fragmented_packet(
+    payload: bytes,
+    *,
+    modulation: str = MOD_BFSK,
+    fec: str = FEC_HAMMING74,
+    carriers_hz: Optional[Sequence[float]] = None,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+    window_s: float = MAX_WINDOW_S,
+    samples_per_symbol: Optional[int] = None,
+    amplitude: float = DEFAULT_AMPLITUDE,
+    lead_silence_s: float = 0.02,
+    tail_silence_s: float = 0.02,
+    msg_id: Optional[int] = None,
+    force_fragment: bool = False,
+) -> Dict[str, Any]:
+    """Modulate ``payload`` into one v1 burst or multiple v2 bursts each <= ``window_s``."""
+    if len(payload) > MAX_PAYLOAD_BYTES:
+        raise ValueError(f"Payload too large ({len(payload)} > {MAX_PAYLOAD_BYTES} bytes)")
+    budget_s = _validate_finite_float(window_s, name="window_s")
+    if budget_s <= 0.0:
+        raise ValueError(f"window_s must be > 0, got {window_s!r}")
+
+    max_single = max_payload_bytes_for_window(
+        modulation=modulation,
+        fec=fec,
+        carriers_hz=carriers_hz,
+        sample_rate=sample_rate,
+        window_s=budget_s,
+        samples_per_symbol=samples_per_symbol,
+        lead_silence_s=lead_silence_s,
+        tail_silence_s=tail_silence_s,
+        frame_version=FRAME_VERSION,
+    )
+    single_dur = estimate_packet_duration_s(
+        len(payload),
+        modulation=modulation,
+        fec=fec,
+        carriers_hz=carriers_hz,
+        sample_rate=sample_rate,
+        samples_per_symbol=samples_per_symbol,
+        lead_silence_s=lead_silence_s,
+        tail_silence_s=tail_silence_s,
+        frame_version=FRAME_VERSION,
+    )
+    if not force_fragment and len(payload) <= max_single and single_dur <= budget_s:
+        single = modulate_packet(
+            payload,
+            modulation=modulation,
+            fec=fec,
+            carriers_hz=carriers_hz,
+            sample_rate=sample_rate,
+            samples_per_symbol=samples_per_symbol,
+            amplitude=amplitude,
+            lead_silence_s=lead_silence_s,
+            tail_silence_s=tail_silence_s,
+        )
+        return {
+            "fragmented": False,
+            "frame_version": FRAME_VERSION,
+            "msg_id": None,
+            "frag_total": 1,
+            "max_fragment_bytes": max_single,
+            "max_burst_duration_s": single["duration_s"],
+            "total_duration_s": single["duration_s"],
+            "payload_len": len(payload),
+            "sample_rate": single["sample_rate"],
+            "carriers_hz": single["carriers_hz"],
+            "modulation": modulation,
+            "fec": fec,
+            "fragments": [single],
+        }
+
+    max_frag = max_payload_bytes_for_window(
+        modulation=modulation,
+        fec=fec,
+        carriers_hz=carriers_hz,
+        sample_rate=sample_rate,
+        window_s=budget_s,
+        samples_per_symbol=samples_per_symbol,
+        lead_silence_s=lead_silence_s,
+        tail_silence_s=tail_silence_s,
+        frame_version=FRAME_VERSION_FRAGMENT,
+    )
+    if max_frag < 1:
+        raise ValueError(
+            f"Cannot fit even a 1-byte v2 fragment within window_s={budget_s:.2f}s "
+            f"(modulation={modulation}, fec={fec}, sample_rate={sample_rate})"
+        )
+    descriptors = fragment_payload(payload, max_fragment_bytes=max_frag, msg_id=msg_id)
+    mods: List[Dict[str, Any]] = []
+    for desc in descriptors:
+        mods.append(
+            modulate_packet(
+                desc["payload"],
+                modulation=modulation,
+                fec=fec,
+                carriers_hz=carriers_hz,
+                sample_rate=sample_rate,
+                samples_per_symbol=samples_per_symbol,
+                amplitude=amplitude,
+                lead_silence_s=lead_silence_s,
+                tail_silence_s=tail_silence_s,
+                msg_id=desc["msg_id"],
+                frag_idx=desc["frag_idx"],
+                frag_total=desc["frag_total"],
+            )
+        )
+    return {
+        "fragmented": True,
+        "frame_version": FRAME_VERSION_FRAGMENT,
+        "msg_id": descriptors[0]["msg_id"],
+        "frag_total": len(mods),
+        "max_fragment_bytes": max_frag,
+        "max_burst_duration_s": max(m["duration_s"] for m in mods),
+        "total_duration_s": round(sum(m["duration_s"] for m in mods), 4),
+        "payload_len": len(payload),
+        "sample_rate": mods[0]["sample_rate"],
+        "carriers_hz": mods[0]["carriers_hz"],
+        "modulation": modulation,
+        "fec": fec,
+        "fragments": mods,
     }
 
 
@@ -1405,8 +1828,11 @@ def demodulate_samples(
         return out_syms
 
     cw_len = _codeword_len(fec)
-    hdr_coded_bits = HEADER_BYTES * (14 if fec == FEC_HAMMING74 else 24)
+    bits_per_byte = 14 if fec == FEC_HAMMING74 else 24
+    hdr_coded_bits = HEADER_BYTES * bits_per_byte
     hdr_symbols = (hdr_coded_bits + bps - 1) // bps
+    v2_hdr_coded_bits = FRAGMENT_HEADER_BYTES * bits_per_byte
+    v2_hdr_symbols = (v2_hdr_coded_bits + bps - 1) // bps
 
     for pos, pre_corr in candidates:
         cfo_hz = _estimate_cfo_hz(
@@ -1427,23 +1853,62 @@ def demodulate_samples(
             _record_failure("HEADER_MAGIC_MISMATCH", cfo_hz, pre_corr)
             continue
 
-        if crc8(hdr_bytes[:3]) != hdr_bytes[3]:
-            _record_failure("HEADER_CRC_FAILED", cfo_hz, pre_corr)
-            continue
-
         flags = hdr_bytes[1]
         version = (flags >> 4) & 0x0F
         hdr_fec = _ID_TO_FEC.get((flags >> 2) & 0x03)
         hdr_mod = _ID_TO_MOD.get(flags & 0x03)
-        payload_len = hdr_bytes[2]
-        if version != FRAME_VERSION or hdr_fec != fec or hdr_mod != modulation:
-            _record_failure("HEADER_FLAGS_MISMATCH", cfo_hz, pre_corr)
+
+        if version == FRAME_VERSION:
+            if crc8(hdr_bytes[:3]) != hdr_bytes[3]:
+                _record_failure("HEADER_CRC_FAILED", cfo_hz, pre_corr)
+                continue
+            if hdr_fec != fec or hdr_mod != modulation:
+                _record_failure("HEADER_FLAGS_MISMATCH", cfo_hz, pre_corr)
+                continue
+            payload_len = hdr_bytes[2]
+            rx_msg_id: Optional[int] = None
+            rx_frag_idx = 0
+            rx_frag_total = 1
+            active_hdr_symbols = hdr_symbols
+        elif version == FRAME_VERSION_FRAGMENT:
+            if data_start + v2_hdr_symbols * n_sym > len(samples):
+                _record_failure("TRUNCATED_HEADER", cfo_hz, pre_corr)
+                continue
+            extra_syms = _demod_symbols(
+                data_start + hdr_symbols * n_sym,
+                v2_hdr_symbols - hdr_symbols,
+                shifted,
+            )
+            v2_bits = _symbols_to_bits(hdr_syms + extra_syms, bps)[:v2_hdr_coded_bits]
+            hdr_bytes, hdr_corr = fec_decode(v2_bits, fec=fec)
+            if len(hdr_bytes) != FRAGMENT_HEADER_BYTES or hdr_bytes[0] != FRAME_MAGIC:
+                _record_failure("HEADER_MAGIC_MISMATCH", cfo_hz, pre_corr)
+                continue
+            if crc8(hdr_bytes[:6]) != hdr_bytes[6]:
+                _record_failure("HEADER_CRC_FAILED", cfo_hz, pre_corr)
+                continue
+            if hdr_fec != fec or hdr_mod != modulation:
+                _record_failure("HEADER_FLAGS_MISMATCH", cfo_hz, pre_corr)
+                continue
+            payload_len = hdr_bytes[2]
+            rx_msg_id = hdr_bytes[3]
+            rx_frag_idx = hdr_bytes[4]
+            rx_frag_total = hdr_bytes[5]
+            if rx_frag_total < 1 or rx_frag_idx >= rx_frag_total:
+                _record_failure("HEADER_FLAGS_MISMATCH", cfo_hz, pre_corr)
+                continue
+            active_hdr_symbols = v2_hdr_symbols
+        else:
+            if crc8(hdr_bytes[:3]) != hdr_bytes[3]:
+                _record_failure("HEADER_CRC_FAILED", cfo_hz, pre_corr)
+            else:
+                _record_failure("HEADER_FLAGS_MISMATCH", cfo_hz, pre_corr)
             continue
 
         body_bytes_len = payload_len + 2  # payload + CRC-16
-        body_coded_bits = body_bytes_len * (14 if fec == FEC_HAMMING74 else 24)
+        body_coded_bits = body_bytes_len * bits_per_byte
         body_symbols = (body_coded_bits + bps - 1) // bps
-        body_start = data_start + hdr_symbols * n_sym
+        body_start = data_start + active_hdr_symbols * n_sym
 
         if body_start + body_symbols * n_sym > len(samples):
             _record_failure("TRUNCATED_BODY", cfo_hz, pre_corr, hdr_corr)
@@ -1476,6 +1941,10 @@ def demodulate_samples(
             "modulation": modulation,
             "fec": fec,
             "carriers_hz": list(carriers),
+            "frame_version": version,
+            "msg_id": rx_msg_id,
+            "frag_idx": rx_frag_idx,
+            "frag_total": rx_frag_total,
         }
 
     return last_failure
@@ -1556,9 +2025,19 @@ def transmit_packet(
     max_jsonl_bytes: int = DEFAULT_STORAGE_CAP_BYTES,
     card: int = acoustic_probe.ALSA_CARD,
     play_dev: Optional[int] = None,
+    allow_fragmentation: bool = True,
+    msg_id: Optional[int] = None,
+    inter_fragment_gap_s: float = 0.0,
     env: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
-    """Modulate and transmit a framed ultrasonic packet in half-duplex via tinyplay."""
+    """Modulate and transmit a framed ultrasonic packet in half-duplex via tinyplay.
+
+    Payloads that fit within a single bounded window ``[1.0, 2.0] s`` are sent as a
+    backward-compatible ``FRAME_VERSION = 1`` frame. Larger payloads (up to 255 bytes)
+    are split into version 2 fragments (``msg_id``, ``frag_idx``, ``frag_total``),
+    synthesized before acquiring ``ALSA_LOCK``, and transmitted one burst per short
+    ``ALSA_LOCK`` acquisition so ``deck/talk_ptt.py`` can preempt between fragments.
+    """
     resolved_lock = lock_file or str(lab_runtime_path(MODULE_NAME, "ultrasonic_modem.lock", env=env))
     resolved_jsonl = jsonl_path or str(
         lab_runtime_path(MODULE_NAME, "ultrasonic_modem.jsonl", env=env)
@@ -1604,6 +2083,12 @@ def transmit_packet(
             )
 
         win = _bound_window(window_s)
+        gap_s = _validate_non_negative_finite(
+            inter_fragment_gap_s, name="inter_fragment_gap_s"
+        )
+        if msg_id is not None:
+            _validate_u8(msg_id, name="msg_id")
+
         resolved_rate, validated_carriers, profile_err = _resolve_stage2_profile(
             modulation=modulation,
             carriers_hz=carriers_hz,
@@ -1623,12 +2108,14 @@ def transmit_packet(
                     "sweep_report_path": err_info.get("sweep_report_path"),
                 },
             )
+
         max_payload = max_payload_bytes_for_window(
             modulation=modulation,
             fec=fec,
             carriers_hz=validated_carriers,
             sample_rate=resolved_rate,
             window_s=win,
+            frame_version=FRAME_VERSION,
         )
         est_duration_s = estimate_packet_duration_s(
             len(payload),
@@ -1636,8 +2123,10 @@ def transmit_packet(
             fec=fec,
             carriers_hz=validated_carriers,
             sample_rate=resolved_rate,
+            frame_version=FRAME_VERSION,
         )
-        if est_duration_s > win or len(payload) > max_payload:
+
+        def _payload_too_long_error(detail: str, max_bytes: int) -> Dict[str, Any]:
             return {
                 "ts": time.strftime("%FT%T%z"),
                 "module": MODULE_NAME,
@@ -1646,14 +2135,9 @@ def transmit_packet(
                 "status": "ERROR",
                 "standby": False,
                 "reason": "PAYLOAD_TOO_LONG",
-                "detail": (
-                    f"Modulated burst duration {est_duration_s:.4f}s exceeds "
-                    f"window budget ({win:.2f}s, max_payload_bytes={max_payload}) "
-                    f"(payload_len={len(payload)}, modulation={modulation}, fec={fec}, "
-                    f"carriers_hz={list(validated_carriers)})."
-                ),
+                "detail": detail,
                 "payload_len": len(payload),
-                "max_payload_bytes": max_payload,
+                "max_payload_bytes": max_bytes,
                 "modulation": modulation,
                 "fec": fec,
                 "carriers_hz": list(validated_carriers),
@@ -1663,72 +2147,199 @@ def transmit_packet(
                 "unverified_hardware_assumptions": dict(UNVERIFIED_HARDWARE_ASSUMPTIONS),
             }
 
-        mod = modulate_packet(
-            payload,
-            modulation=modulation,
-            fec=fec,
-            carriers_hz=validated_carriers,
-            sample_rate=resolved_rate,
-            amplitude=amplitude,
-        )
-
-        fd_tx, tx_wav = tempfile.mkstemp(prefix="lab_modem_tx_", suffix=".wav")
-        os.close(fd_tx)
-        write_pcm16_wav(tx_wav, mod["samples"], mod["sample_rate"])
-
-        if acoustic_probe.stop_requested():
-            return standby_report(
-                stage="stage2_modem_tx",
-                status=STANDBY_ALSA_BUSY,
-                reason=STANDBY_ALSA_BUSY,
-                detail="yielded on stop signal",
+        if len(payload) > MAX_PAYLOAD_BYTES:
+            return _payload_too_long_error(
+                f"Payload length {len(payload)} exceeds maximum {MAX_PAYLOAD_BYTES} bytes.",
+                MAX_PAYLOAD_BYTES,
             )
 
-        alsa_fh = acoustic_probe.acquire_alsa_lock_nb(alsa_lock)
-        if alsa_fh is None:
-            return standby_report(
-                stage="stage2_modem_tx",
-                status=STANDBY_ALSA_BUSY,
-                reason=STANDBY_ALSA_BUSY,
-                detail=f"ALSA lock held (e.g. talk_ptt.py active): {alsa_lock}",
+        fragmented = False
+        max_frag_payload = max_payload
+        if est_duration_s <= win and len(payload) <= max_payload:
+            descriptors: List[Dict[str, Any]] = [
+                {
+                    "msg_id": None,
+                    "frag_idx": 0,
+                    "frag_total": 1,
+                    "payload": payload,
+                }
+            ]
+        elif not allow_fragmentation:
+            return _payload_too_long_error(
+                f"Modulated burst duration {est_duration_s:.4f}s exceeds "
+                f"window budget ({win:.2f}s, max_payload_bytes={max_payload}) "
+                f"(payload_len={len(payload)}, modulation={modulation}, fec={fec}, "
+                f"carriers_hz={list(validated_carriers)}).",
+                max_payload,
             )
+        else:
+            max_frag_payload = max_payload_bytes_for_window(
+                modulation=modulation,
+                fec=fec,
+                carriers_hz=validated_carriers,
+                sample_rate=resolved_rate,
+                window_s=win,
+                frame_version=FRAME_VERSION_FRAGMENT,
+            )
+            if max_frag_payload < 1:
+                return _payload_too_long_error(
+                    f"Cannot fit a 1-byte v2 fragment within window budget ({win:.2f}s) "
+                    f"(modulation={modulation}, fec={fec}, carriers_hz={list(validated_carriers)}).",
+                    0,
+                )
+            descriptors = fragment_payload(
+                payload, max_fragment_bytes=max_frag_payload, msg_id=msg_id
+            )
+            fragmented = True
 
-        play_cmd = [tinyplay_bin, tx_wav, "-D", str(card)]
-        if play_dev is not None:
-            play_cmd.extend(["-d", str(play_dev)])
-        play_proc = subprocess.Popen(
-            play_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-        )
+        resolved_msg_id = descriptors[0]["msg_id"]
+        frag_total = len(descriptors)
+        fragment_reports: List[Dict[str, Any]] = []
 
-        deadline = time.monotonic() + max(2.0, mod["duration_s"] + 2.0)
-        while time.monotonic() < deadline:
+        for desc in descriptors:
             if acoustic_probe.stop_requested():
-                break
-            if play_proc.poll() is not None:
-                break
-            time.sleep(0.02)
+                return standby_report(
+                    stage="stage2_modem_tx",
+                    status=STANDBY_ALSA_BUSY,
+                    reason=STANDBY_ALSA_BUSY,
+                    detail="yielded on stop signal before fragment playback",
+                    extra={
+                        "fragmented": fragmented,
+                        "msg_id": resolved_msg_id,
+                        "fragments_sent": len(fragment_reports),
+                        "frag_total": frag_total,
+                    },
+                )
 
-        rc = acoustic_probe._stop_child(play_proc, prefer_sigint=False)
-        play_proc = None
-
-        acoustic_probe.release_alsa_lock(alsa_fh)
-        alsa_fh = None
-
-        if acoustic_probe.stop_requested():
-            return standby_report(
-                stage="stage2_modem_tx",
-                status=STANDBY_ALSA_BUSY,
-                reason=STANDBY_ALSA_BUSY,
-                detail="yielded on stop signal during playback",
+            mod = modulate_packet(
+                desc["payload"],
+                modulation=modulation,
+                fec=fec,
+                carriers_hz=validated_carriers,
+                sample_rate=resolved_rate,
+                amplitude=amplitude,
+                msg_id=desc["msg_id"] if fragmented else None,
+                frag_idx=desc["frag_idx"] if fragmented else None,
+                frag_total=desc["frag_total"] if fragmented else None,
             )
-        if rc != 0:
-            return standby_report(
-                stage="stage2_modem_tx",
-                status=STANDBY_UNSUPPORTED_RATE,
-                reason=STANDBY_UNSUPPORTED_RATE,
-                detail=f"tinyplay exited with code {rc}",
+
+            fd_tx, tx_wav = tempfile.mkstemp(prefix="lab_modem_tx_", suffix=".wav")
+            os.close(fd_tx)
+            write_pcm16_wav(tx_wav, mod["samples"], mod["sample_rate"])
+
+            if acoustic_probe.stop_requested():
+                return standby_report(
+                    stage="stage2_modem_tx",
+                    status=STANDBY_ALSA_BUSY,
+                    reason=STANDBY_ALSA_BUSY,
+                    detail="yielded on stop signal",
+                    extra={
+                        "fragmented": fragmented,
+                        "msg_id": resolved_msg_id,
+                        "fragments_sent": len(fragment_reports),
+                        "frag_total": frag_total,
+                    },
+                )
+
+            alsa_fh = acoustic_probe.acquire_alsa_lock_nb(alsa_lock)
+            if alsa_fh is None:
+                return standby_report(
+                    stage="stage2_modem_tx",
+                    status=STANDBY_ALSA_BUSY,
+                    reason=STANDBY_ALSA_BUSY,
+                    detail=f"ALSA lock held (e.g. talk_ptt.py active): {alsa_lock}",
+                    extra={
+                        "fragmented": fragmented,
+                        "msg_id": resolved_msg_id,
+                        "fragments_sent": len(fragment_reports),
+                        "frag_total": frag_total,
+                    },
+                )
+
+            play_cmd = [tinyplay_bin, tx_wav, "-D", str(card)]
+            if play_dev is not None:
+                play_cmd.extend(["-d", str(play_dev)])
+            play_proc = subprocess.Popen(
+                play_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
             )
 
+            deadline = time.monotonic() + max(2.0, mod["duration_s"] + 2.0)
+            while time.monotonic() < deadline:
+                if acoustic_probe.stop_requested():
+                    break
+                if play_proc.poll() is not None:
+                    break
+                time.sleep(0.02)
+
+            rc = acoustic_probe._stop_child(play_proc, prefer_sigint=False)
+            play_proc = None
+
+            acoustic_probe.release_alsa_lock(alsa_fh)
+            alsa_fh = None
+
+            if tx_wav and os.path.exists(tx_wav):
+                try:
+                    os.unlink(tx_wav)
+                except OSError:
+                    pass
+            tx_wav = None
+
+            if acoustic_probe.stop_requested():
+                return standby_report(
+                    stage="stage2_modem_tx",
+                    status=STANDBY_ALSA_BUSY,
+                    reason=STANDBY_ALSA_BUSY,
+                    detail="yielded on stop signal during playback",
+                    extra={
+                        "fragmented": fragmented,
+                        "msg_id": resolved_msg_id,
+                        "fragments_sent": len(fragment_reports),
+                        "frag_total": frag_total,
+                    },
+                )
+            if rc != 0:
+                return standby_report(
+                    stage="stage2_modem_tx",
+                    status=STANDBY_UNSUPPORTED_RATE,
+                    reason=STANDBY_UNSUPPORTED_RATE,
+                    detail=f"tinyplay exited with code {rc}",
+                    extra={
+                        "fragmented": fragmented,
+                        "msg_id": resolved_msg_id,
+                        "fragments_sent": len(fragment_reports),
+                        "frag_total": frag_total,
+                    },
+                )
+
+            fragment_reports.append(
+                {
+                    "frag_idx": desc["frag_idx"],
+                    "payload_len": len(desc["payload"]),
+                    "duration_s": mod["duration_s"],
+                    "returncode": rc,
+                }
+            )
+
+            if gap_s > 0.0 and desc["frag_idx"] + 1 < frag_total:
+                gap_deadline = time.monotonic() + gap_s
+                while time.monotonic() < gap_deadline:
+                    if acoustic_probe.stop_requested():
+                        return standby_report(
+                            stage="stage2_modem_tx",
+                            status=STANDBY_ALSA_BUSY,
+                            reason=STANDBY_ALSA_BUSY,
+                            detail="yielded on stop signal between fragments",
+                            extra={
+                                "fragmented": fragmented,
+                                "msg_id": resolved_msg_id,
+                                "fragments_sent": len(fragment_reports),
+                                "frag_total": frag_total,
+                            },
+                        )
+                    time.sleep(min(0.02, max(0.0, gap_deadline - time.monotonic())))
+
+        total_dur_s = round(sum(f["duration_s"] for f in fragment_reports), 4)
+        max_burst_s = max(f["duration_s"] for f in fragment_reports)
         result = {
             "ts": time.strftime("%FT%T%z"),
             "module": MODULE_NAME,
@@ -1738,14 +2349,22 @@ def transmit_packet(
             "standby": False,
             "payload_len": len(payload),
             "max_payload_bytes": max_payload,
+            "max_fragment_payload_bytes": max_frag_payload,
             "payload_hex": payload.hex(),
             "modulation": modulation,
             "fec": fec,
-            "carriers_hz": mod["carriers_hz"],
-            "sample_rate_hz": mod["sample_rate"],
-            "duration_s": mod["duration_s"],
+            "carriers_hz": list(validated_carriers),
+            "sample_rate_hz": int(resolved_rate),
+            "duration_s": total_dur_s,
+            "max_burst_duration_s": max_burst_s,
             "window_s": win,
-            "returncode": rc,
+            "returncode": 0,
+            "fragmented": fragmented,
+            "frame_version": FRAME_VERSION_FRAGMENT if fragmented else FRAME_VERSION,
+            "msg_id": resolved_msg_id,
+            "fragments_sent": len(fragment_reports),
+            "frag_total": frag_total,
+            "fragments": fragment_reports,
             "unverified_hardware_assumptions": dict(UNVERIFIED_HARDWARE_ASSUMPTIONS),
         }
         if resolved_jsonl:
@@ -1780,9 +2399,16 @@ def receive_packet(
     max_jsonl_bytes: int = DEFAULT_STORAGE_CAP_BYTES,
     card: int = acoustic_probe.ALSA_CARD,
     capture_dev: int = acoustic_probe.ALSA_CAPTURE_DEV,
+    max_windows: Optional[int] = None,
+    session_timeout_s: float = DEFAULT_RX_SESSION_TIMEOUT_S,
     env: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
-    """Capture a bounded 1.0-2.0 s PCM window via tinycap and demodulate a packet."""
+    """Capture bounded 1.0-2.0 s PCM window(s) via tinycap and demodulate/reassemble a packet.
+
+    Releases ``ALSA_LOCK`` immediately after each ``tinycap`` window exits and before
+    WAV parsing and demodulation execute. Supports both single-frame (v1) and
+    multi-window fragmented (v2) transfers with ``msg_id`` reassembly and session timeout.
+    """
     resolved_lock = lock_file or str(lab_runtime_path(MODULE_NAME, "ultrasonic_modem.lock", env=env))
     resolved_jsonl = jsonl_path or str(
         lab_runtime_path(MODULE_NAME, "ultrasonic_modem.jsonl", env=env)
@@ -1828,6 +2454,13 @@ def receive_packet(
             )
 
         win = _bound_window(window_s)
+        if max_windows is not None:
+            if isinstance(max_windows, bool) or not isinstance(max_windows, int) or max_windows < 1:
+                raise ValueError(f"max_windows must be an integer >= 1, got {max_windows!r}")
+        timeout_s = _validate_finite_float(session_timeout_s, name="session_timeout_s")
+        if timeout_s <= 0.0:
+            raise ValueError(f"session_timeout_s must be > 0, got {session_timeout_s!r}")
+
         resolved_rate, validated_carriers, profile_err = _resolve_stage2_profile(
             modulation=modulation,
             carriers_hz=carriers_hz,
@@ -1853,176 +2486,323 @@ def receive_packet(
             carriers_hz=validated_carriers,
             sample_rate=resolved_rate,
             window_s=win,
+            frame_version=FRAME_VERSION,
         )
 
-        fd_cap, cap_wav = tempfile.mkstemp(prefix="lab_modem_rx_", suffix=".wav")
-        os.close(fd_cap)
+        reassembler = FragmentReassembler(session_timeout_s=timeout_s)
+        effective_max_windows = max_windows if max_windows is not None else 1
+        rx_start = time.monotonic()
+        windows_captured = 0
+        seen_fragment_session = False
+        active_msg_id: Optional[int] = None
+        active_frag_total = 1
+        active_fragments_received = 0
+        timed_out = False
+        last_demod: Dict[str, Any] = {
+            "decoded": False,
+            "crc_ok": False,
+            "reason": "NO_PREAMBLE_SYNC",
+            "corrected_bits": 0,
+            "cfo_hz": None,
+            "preamble_corr": 0.0,
+        }
+        last_captured_rate = int(resolved_rate)
+        last_captured_channels = 1
 
-        if acoustic_probe.stop_requested():
-            return standby_report(
-                stage="stage2_modem_rx",
-                status=STANDBY_ALSA_BUSY,
-                reason=STANDBY_ALSA_BUSY,
-                detail="yielded on stop signal",
-            )
-
-        alsa_fh = acoustic_probe.acquire_alsa_lock_nb(alsa_lock)
-        if alsa_fh is None:
-            return standby_report(
-                stage="stage2_modem_rx",
-                status=STANDBY_ALSA_BUSY,
-                reason=STANDBY_ALSA_BUSY,
-                detail=f"ALSA lock held (e.g. talk_ptt.py active): {alsa_lock}",
-            )
-
-        cap_cmd = [
-            tinycap_bin,
-            cap_wav,
-            "-D",
-            str(card),
-            "-d",
-            str(capture_dev),
-            "-c",
-            "1",
-            "-b",
-            str(acoustic_probe.DEFAULT_BITS),
-            "-r",
-            str(resolved_rate),
-        ]
-        cap_proc = subprocess.Popen(
-            cap_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-        )
-
-        acoustic_probe._wait_capture_ready(cap_proc, cap_wav)
-
-        if not acoustic_probe.stop_requested() and cap_proc.poll() is None:
-            deadline = time.monotonic() + win
-            while time.monotonic() < deadline:
+        while windows_captured < effective_max_windows:
+            if windows_captured > 0:
                 if acoustic_probe.stop_requested():
+                    return standby_report(
+                        stage="stage2_modem_rx",
+                        status=STANDBY_ALSA_BUSY,
+                        reason=STANDBY_ALSA_BUSY,
+                        detail="yielded on stop signal between capture windows",
+                        extra={
+                            "windows_captured": windows_captured,
+                            "fragmented": seen_fragment_session,
+                            "msg_id": active_msg_id,
+                            "fragments_received": active_fragments_received,
+                            "frag_total": active_frag_total,
+                        },
+                    )
+                now = time.monotonic()
+                expired = reassembler.prune_expired(now=now)
+                if expired or (now - rx_start) >= timeout_s:
+                    timed_out = True
                     break
-                if cap_proc.poll() is not None:
-                    break
-                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
 
-        rc = acoustic_probe._stop_child(cap_proc, prefer_sigint=True, sigint_timeout=3.0)
-        cap_proc = None
+            fd_cap, cap_wav = tempfile.mkstemp(prefix="lab_modem_rx_", suffix=".wav")
+            os.close(fd_cap)
 
-        acoustic_probe.release_alsa_lock(alsa_fh)
-        alsa_fh = None
+            if acoustic_probe.stop_requested():
+                return standby_report(
+                    stage="stage2_modem_rx",
+                    status=STANDBY_ALSA_BUSY,
+                    reason=STANDBY_ALSA_BUSY,
+                    detail="yielded on stop signal",
+                    extra={
+                        "windows_captured": windows_captured,
+                        "fragmented": seen_fragment_session,
+                        "msg_id": active_msg_id,
+                        "fragments_received": active_fragments_received,
+                        "frag_total": active_frag_total,
+                    },
+                )
 
-        if acoustic_probe.stop_requested():
-            return standby_report(
-                stage="stage2_modem_rx",
-                status=STANDBY_ALSA_BUSY,
-                reason=STANDBY_ALSA_BUSY,
-                detail="yielded on stop signal during capture",
-            )
-        if rc != 0:
-            return standby_report(
-                stage="stage2_modem_rx",
-                status=STANDBY_UNSUPPORTED_RATE,
-                reason=STANDBY_UNSUPPORTED_RATE,
-                detail=f"tinycap exited with code {rc}",
-            )
+            alsa_fh = acoustic_probe.acquire_alsa_lock_nb(alsa_lock)
+            if alsa_fh is None:
+                return standby_report(
+                    stage="stage2_modem_rx",
+                    status=STANDBY_ALSA_BUSY,
+                    reason=STANDBY_ALSA_BUSY,
+                    detail=f"ALSA lock held (e.g. talk_ptt.py active): {alsa_lock}",
+                    extra={
+                        "windows_captured": windows_captured,
+                        "fragmented": seen_fragment_session,
+                        "msg_id": active_msg_id,
+                        "fragments_received": active_fragments_received,
+                        "frag_total": active_frag_total,
+                    },
+                )
 
-        pcm, wav_err = acoustic_probe.read_and_validate_wav_pcm16(
-            cap_wav, expected_rate=resolved_rate, expected_channels=1
-        )
-        if wav_err is not None:
-            return standby_report(
-                stage="stage2_modem_rx",
-                status=STANDBY_UNSUPPORTED_RATE,
-                reason=STANDBY_UNSUPPORTED_RATE,
-                detail=wav_err,
-                extra={
-                    "sample_rate_hz": int(resolved_rate),
-                    "captured_sample_rate_hz": (
-                        int(pcm["sample_rate"]) if pcm is not None else None
-                    ),
-                    "channels": 1,
-                    "captured_channels": (
-                        int(pcm["channels"]) if pcm is not None else None
-                    ),
-                },
-            )
-
-        try:
-            demod = demodulate_wav(
+            cap_cmd = [
+                tinycap_bin,
                 cap_wav,
-                modulation=modulation,
-                fec=fec,
-                carriers_hz=validated_carriers,
-            )
-        except Exception as exc:
-            return standby_report(
-                stage="stage2_modem_rx",
-                status=STANDBY_UNSUPPORTED_RATE,
-                reason=STANDBY_UNSUPPORTED_RATE,
-                detail=f"invalid captured wav: {exc}",
+                "-D",
+                str(card),
+                "-d",
+                str(capture_dev),
+                "-c",
+                "1",
+                "-b",
+                str(acoustic_probe.DEFAULT_BITS),
+                "-r",
+                str(resolved_rate),
+            ]
+            cap_proc = subprocess.Popen(
+                cap_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
             )
 
-        captured_rate = demod.get("sample_rate_hz")
-        if captured_rate is None or int(captured_rate) != int(resolved_rate):
-            return standby_report(
-                stage="stage2_modem_rx",
-                status=STANDBY_UNSUPPORTED_RATE,
-                reason=STANDBY_UNSUPPORTED_RATE,
-                detail=(
-                    f"captured WAV sample rate mismatch: requested {int(resolved_rate)} Hz, "
-                    f"got {captured_rate} Hz"
-                ),
-                extra={
-                    "sample_rate_hz": int(resolved_rate),
-                    "captured_sample_rate_hz": (
-                        int(captured_rate) if captured_rate is not None else None
+            acoustic_probe._wait_capture_ready(cap_proc, cap_wav)
+
+            if not acoustic_probe.stop_requested() and cap_proc.poll() is None:
+                deadline = time.monotonic() + win
+                while time.monotonic() < deadline:
+                    if acoustic_probe.stop_requested():
+                        break
+                    if cap_proc.poll() is not None:
+                        break
+                    time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+
+            rc = acoustic_probe._stop_child(cap_proc, prefer_sigint=True, sigint_timeout=3.0)
+            cap_proc = None
+
+            acoustic_probe.release_alsa_lock(alsa_fh)
+            alsa_fh = None
+            windows_captured += 1
+
+            if acoustic_probe.stop_requested():
+                return standby_report(
+                    stage="stage2_modem_rx",
+                    status=STANDBY_ALSA_BUSY,
+                    reason=STANDBY_ALSA_BUSY,
+                    detail="yielded on stop signal during capture",
+                    extra={
+                        "windows_captured": windows_captured,
+                        "fragmented": seen_fragment_session,
+                        "msg_id": active_msg_id,
+                        "fragments_received": active_fragments_received,
+                        "frag_total": active_frag_total,
+                    },
+                )
+            if rc != 0:
+                return standby_report(
+                    stage="stage2_modem_rx",
+                    status=STANDBY_UNSUPPORTED_RATE,
+                    reason=STANDBY_UNSUPPORTED_RATE,
+                    detail=f"tinycap exited with code {rc}",
+                    extra={"windows_captured": windows_captured},
+                )
+
+            pcm, wav_err = acoustic_probe.read_and_validate_wav_pcm16(
+                cap_wav, expected_rate=resolved_rate, expected_channels=1
+            )
+            if wav_err is not None:
+                return standby_report(
+                    stage="stage2_modem_rx",
+                    status=STANDBY_UNSUPPORTED_RATE,
+                    reason=STANDBY_UNSUPPORTED_RATE,
+                    detail=wav_err,
+                    extra={
+                        "sample_rate_hz": int(resolved_rate),
+                        "captured_sample_rate_hz": (
+                            int(pcm["sample_rate"]) if pcm is not None else None
+                        ),
+                        "channels": 1,
+                        "captured_channels": (
+                            int(pcm["channels"]) if pcm is not None else None
+                        ),
+                        "windows_captured": windows_captured,
+                    },
+                )
+
+            try:
+                demod = demodulate_wav(
+                    cap_wav,
+                    modulation=modulation,
+                    fec=fec,
+                    carriers_hz=validated_carriers,
+                )
+            except Exception as exc:
+                return standby_report(
+                    stage="stage2_modem_rx",
+                    status=STANDBY_UNSUPPORTED_RATE,
+                    reason=STANDBY_UNSUPPORTED_RATE,
+                    detail=f"invalid captured wav: {exc}",
+                    extra={"windows_captured": windows_captured},
+                )
+            finally:
+                for path in (cap_wav, (cap_wav + ".ready") if cap_wav else None):
+                    if path and os.path.exists(path):
+                        try:
+                            os.unlink(path)
+                        except OSError:
+                            pass
+                cap_wav = None
+
+            captured_rate = demod.get("sample_rate_hz")
+            if captured_rate is None or int(captured_rate) != int(resolved_rate):
+                return standby_report(
+                    stage="stage2_modem_rx",
+                    status=STANDBY_UNSUPPORTED_RATE,
+                    reason=STANDBY_UNSUPPORTED_RATE,
+                    detail=(
+                        f"captured WAV sample rate mismatch: requested {int(resolved_rate)} Hz, "
+                        f"got {captured_rate} Hz"
                     ),
-                },
-            )
+                    extra={
+                        "sample_rate_hz": int(resolved_rate),
+                        "captured_sample_rate_hz": (
+                            int(captured_rate) if captured_rate is not None else None
+                        ),
+                        "windows_captured": windows_captured,
+                    },
+                )
 
-        captured_channels = demod.get("captured_channels")
-        if captured_channels is None or int(captured_channels) != 1:
-            return standby_report(
-                stage="stage2_modem_rx",
-                status=STANDBY_UNSUPPORTED_RATE,
-                reason=STANDBY_UNSUPPORTED_RATE,
-                detail=(
-                    f"captured WAV channel mismatch: requested 1, got {captured_channels}"
-                ),
-                extra={
+            captured_channels = demod.get("captured_channels")
+            if captured_channels is None or int(captured_channels) != 1:
+                return standby_report(
+                    stage="stage2_modem_rx",
+                    status=STANDBY_UNSUPPORTED_RATE,
+                    reason=STANDBY_UNSUPPORTED_RATE,
+                    detail=(
+                        f"captured WAV channel mismatch: requested 1, got {captured_channels}"
+                    ),
+                    extra={
+                        "sample_rate_hz": int(resolved_rate),
+                        "captured_sample_rate_hz": int(captured_rate),
+                        "channels": 1,
+                        "captured_channels": (
+                            int(captured_channels) if captured_channels is not None else None
+                        ),
+                        "windows_captured": windows_captured,
+                    },
+                )
+
+            last_demod = demod
+            last_captured_rate = int(captured_rate)
+            last_captured_channels = int(captured_channels)
+
+            reasm = reassembler.add_fragment(demod)
+            if reasm.get("complete") and isinstance(reasm.get("payload"), bytes):
+                full_payload: bytes = reasm["payload"]
+                record: Dict[str, Any] = {
+                    "ts": time.strftime("%FT%T%z"),
+                    "module": MODULE_NAME,
+                    "stage": "stage2_modem_rx",
+                    "mode": "half_duplex_rx",
+                    "status": "OK",
+                    "standby": False,
+                    "decoded": True,
+                    "crc_ok": True,
+                    "reason": "OK",
+                    "payload_hex": full_payload.hex(),
+                    "payload_len": len(full_payload),
+                    "corrected_bits": reasm["corrected_bits"],
+                    "cfo_hz": demod["cfo_hz"],
+                    "preamble_corr": demod["preamble_corr"],
+                    "modulation": modulation,
+                    "fec": fec,
+                    "carriers_hz": list(validated_carriers),
                     "sample_rate_hz": int(resolved_rate),
-                    "captured_sample_rate_hz": int(captured_rate),
+                    "captured_sample_rate_hz": last_captured_rate,
                     "channels": 1,
-                    "captured_channels": (
-                        int(captured_channels) if captured_channels is not None else None
-                    ),
-                },
-            )
+                    "captured_channels": last_captured_channels,
+                    "window_s": win,
+                    "max_payload_bytes": max_payload,
+                    "fragmented": bool(reasm["fragmented"]),
+                    "frame_version": int(reasm["frame_version"]),
+                    "msg_id": reasm["msg_id"],
+                    "frag_total": int(reasm["frag_total"]),
+                    "fragments_received": int(reasm["fragments_received"]),
+                    "windows_captured": windows_captured,
+                    "unverified_hardware_assumptions": dict(UNVERIFIED_HARDWARE_ASSUMPTIONS),
+                }
+                if resolved_jsonl:
+                    RotatingJsonlWriter(
+                        resolved_jsonl, max_total_bytes=max_jsonl_bytes
+                    ).append(record)
+                return record
 
-        # JSON-safe payload representation (only emit payload when CRC-16 passes)
-        record: Dict[str, Any] = {
+            if reasm.get("accepted") and reasm.get("fragmented"):
+                seen_fragment_session = True
+                active_msg_id = reasm["msg_id"]
+                active_frag_total = int(reasm["frag_total"])
+                active_fragments_received = int(reasm["fragments_received"])
+                if max_windows is None:
+                    effective_max_windows = max(
+                        effective_max_windows,
+                        min(MAX_FRAGMENTS + 8, active_frag_total * 2 + 2),
+                    )
+
+        # JSON-safe failure record (never emit partial/unverified payloads)
+        if timed_out:
+            fail_reason = "FRAGMENT_SESSION_TIMEOUT"
+        elif seen_fragment_session:
+            fail_reason = "INCOMPLETE_FRAGMENTS"
+        else:
+            fail_reason = str(last_demod.get("reason") or "NO_PREAMBLE_SYNC")
+
+        record = {
             "ts": time.strftime("%FT%T%z"),
             "module": MODULE_NAME,
             "stage": "stage2_modem_rx",
             "mode": "half_duplex_rx",
-            "status": "OK" if demod["decoded"] else "NO_VALID_PACKET",
+            "status": "NO_VALID_PACKET",
             "standby": False,
-            "decoded": demod["decoded"],
-            "crc_ok": demod["crc_ok"],
-            "reason": demod["reason"],
-            "payload_hex": demod.get("payload_hex") if demod["decoded"] else None,
-            "payload_len": demod["payload_len"] if demod["decoded"] else 0,
-            "corrected_bits": demod["corrected_bits"],
-            "cfo_hz": demod["cfo_hz"],
-            "preamble_corr": demod["preamble_corr"],
+            "decoded": False,
+            "crc_ok": False,
+            "reason": fail_reason,
+            "payload_hex": None,
+            "payload_len": 0,
+            "corrected_bits": last_demod.get("corrected_bits", 0),
+            "cfo_hz": last_demod.get("cfo_hz"),
+            "preamble_corr": last_demod.get("preamble_corr", 0.0),
             "modulation": modulation,
             "fec": fec,
             "carriers_hz": list(validated_carriers),
             "sample_rate_hz": int(resolved_rate),
-            "captured_sample_rate_hz": int(captured_rate),
+            "captured_sample_rate_hz": last_captured_rate,
             "channels": 1,
-            "captured_channels": int(captured_channels),
+            "captured_channels": last_captured_channels,
             "window_s": win,
             "max_payload_bytes": max_payload,
+            "fragmented": seen_fragment_session,
+            "frame_version": FRAME_VERSION_FRAGMENT if seen_fragment_session else FRAME_VERSION,
+            "msg_id": active_msg_id,
+            "frag_total": active_frag_total,
+            "fragments_received": active_fragments_received,
+            "windows_captured": windows_captured,
             "unverified_hardware_assumptions": dict(UNVERIFIED_HARDWARE_ASSUMPTIONS),
         }
         if resolved_jsonl:
@@ -2110,16 +2890,45 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default=MAX_WINDOW_S,
         help=f"Bounded TX/RX window budget in seconds ({MIN_WINDOW_S:.1f}-{MAX_WINDOW_S:.1f}, default: {MAX_WINDOW_S:.1f})",
     )
+    p_tx.add_argument(
+        "--no-fragment",
+        action="store_true",
+        help="Reject payloads exceeding a single window instead of fragmenting into v2 bursts",
+    )
+    p_tx.add_argument(
+        "--msg-id",
+        type=int,
+        default=None,
+        help="Optional explicit 0-255 message ID for fragmented v2 frames",
+    )
     p_tx.add_argument("--tinyplay", default=TINYPLAY)
 
-    p_rx = sub.add_parser("rx", help="Capture a bounded window via tinycap and demodulate")
+    p_rx = sub.add_parser("rx", help="Capture bounded window(s) via tinycap and demodulate")
     _add_common(p_rx)
     p_rx.add_argument("--window", type=float, default=DEFAULT_WINDOW_S)
+    p_rx.add_argument(
+        "--max-windows",
+        type=int,
+        default=None,
+        help="Maximum bounded capture windows to collect for multi-fragment reassembly",
+    )
+    p_rx.add_argument(
+        "--session-timeout",
+        type=float,
+        default=DEFAULT_RX_SESSION_TIMEOUT_S,
+        help=f"Multi-window fragment reassembly timeout in seconds (default: {DEFAULT_RX_SESSION_TIMEOUT_S:.1f})",
+    )
     p_rx.add_argument("--tinycap", default=TINYCAP)
 
     p_lb = sub.add_parser("loopback", help="Offline in-memory modulate + demodulate self-check")
     _add_common(p_lb)
     p_lb.add_argument("--text", default="GHOST-DECK-ULTRASONIC-TEST")
+    p_lb.add_argument(
+        "--window",
+        type=float,
+        default=MAX_WINDOW_S,
+        help=f"Per-burst window budget in seconds for loopback fragmentation (default: {MAX_WINDOW_S:.1f})",
+    )
 
     return parser.parse_args(argv)
 
@@ -2152,6 +2961,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             max_jsonl_bytes=args.max_jsonl_bytes,
             card=args.card,
             play_dev=args.play_dev,
+            allow_fragmentation=not args.no_fragment,
+            msg_id=args.msg_id,
         )
     elif args.command == "rx":
         res = receive_packet(
@@ -2168,32 +2979,48 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             max_jsonl_bytes=args.max_jsonl_bytes,
             card=args.card,
             capture_dev=args.capture_dev,
+            max_windows=args.max_windows,
+            session_timeout_s=args.session_timeout,
         )
     else:
         payload = args.text.encode("utf-8")
         loopback_rate = args.rate if args.rate is not None else DEFAULT_SAMPLE_RATE
-        mod = modulate_packet(
+        bundle = modulate_fragmented_packet(
             payload,
             modulation=args.modulation,
             fec=args.fec,
             carriers_hz=carriers,
             sample_rate=loopback_rate,
+            window_s=_bound_window(args.window),
         )
-        demod = demodulate_samples(
-            mod["samples"],
-            modulation=args.modulation,
-            fec=args.fec,
-            carriers_hz=mod["carriers_hz"],
-            sample_rate=mod["sample_rate"],
-        )
-        rx_bytes = demod.pop("payload", None) or b""
+        reassembler = FragmentReassembler()
+        last_demod: Dict[str, Any] = {}
+        reasm: Dict[str, Any] = {}
+        for frag_mod in bundle["fragments"]:
+            demod = demodulate_samples(
+                frag_mod["samples"],
+                modulation=args.modulation,
+                fec=args.fec,
+                carriers_hz=frag_mod["carriers_hz"],
+                sample_rate=frag_mod["sample_rate"],
+            )
+            reasm = reassembler.add_fragment(demod)
+            demod_copy = dict(demod)
+            demod_copy.pop("payload", None)
+            last_demod = demod_copy
+        rx_bytes = reasm.get("payload") if reasm.get("complete") else b""
+        if not isinstance(rx_bytes, bytes):
+            rx_bytes = b""
         ber = measure_ber(payload, rx_bytes)
         res = {
             "stage": "offline_loopback",
-            "status": "OK" if demod["decoded"] and rx_bytes == payload else "FAIL",
-            "duration_s": mod["duration_s"],
+            "status": "OK" if reasm.get("complete") and rx_bytes == payload else "FAIL",
+            "fragmented": bundle["fragmented"],
+            "frag_total": bundle["frag_total"],
+            "max_burst_duration_s": bundle["max_burst_duration_s"],
+            "duration_s": bundle["total_duration_s"],
             "ber": ber,
-            "demod": demod,
+            "demod": last_demod,
         }
 
     sys.stdout.write(json.dumps(res, indent=2, sort_keys=True) + "\n")
