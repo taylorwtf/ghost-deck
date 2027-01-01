@@ -514,7 +514,7 @@ class TestHudScopePeakCapsBrowser(unittest.TestCase):
                         var scopeC = document.getElementById("hudScopeC");
                         var lastSweepX = null;
                         CanvasRenderingContext2D.prototype.moveTo = function(mx, my) {
-                            if (this.canvas === scopeC && my === 25) {
+                            if (this.canvas === scopeC && my >= 60 && String(this.strokeStyle).replace(/\\s+/g, "").toLowerCase() === "rgba(45,204,211,0.34)") {
                                 lastSweepX = mx - 0.5;
                             }
                             return origMoveTo.call(this, mx, my);
@@ -672,7 +672,7 @@ class TestHudScopePeakCapsBrowser(unittest.TestCase):
                             return origFillRect.apply(this, arguments);
                         };
                         CanvasRenderingContext2D.prototype.moveTo = function(mx, my) {
-                            if (this.canvas === scopeC && my === 25) {
+                            if (this.canvas === scopeC && my >= 60 && String(this.strokeStyle).replace(/\\s+/g, "").toLowerCase() === "rgba(45,204,211,0.34)") {
                                 sweepXs.push(mx - 0.5);
                             }
                             return origMoveTo.call(this, mx, my);
