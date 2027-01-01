@@ -60,6 +60,13 @@ public final class Camera2BridgeService extends Service {
         //noinspection ResultOfMethodCallIgnored
         outputDir.setExecutable(true, false);
 
+        if (producer != null
+                && producer.isRunning()
+                && producer.matchesConfig(cameraId, intervalMs)) {
+            Log.i(TAG, "Camera2 bridge already running with unchanged config; skipping restart");
+            return START_REDELIVER_INTENT;
+        }
+
         stopProducer();
         OpticalFrameWriter writer = new OpticalFrameWriter(outputDir);
         producer = new Camera2LumaProducer(this, writer, cameraId, intervalMs);
