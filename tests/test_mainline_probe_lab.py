@@ -399,6 +399,41 @@ class TestOfflineDtsAndManifestValidation(unittest.TestCase):
         self.assertEqual(probe_res["reason"], pkg.STANDBY_DTC_MISSING)
         self.assertFalse(probe_res["artifacts"]["valid"])
 
+        # probe.execute_probe("status") must still fail closed on fastboot errors when dtc is missing,
+        # and must surface STANDBY_DTC_MISSING (never STATUS_OK) when a fastboot device is attached.
+        rt_status = os.path.join(self.tmpdir, "rt_status_no_dtc")
+        with mock.patch.object(artifacts.shutil, "which", side_effect=_hide_dtc):
+            with mock.patch.object(
+                probe,
+                "detect_fastboot_devices",
+                return_value={
+                    "status": pkg.STATUS_FAIL,
+                    "reason": pkg.FAIL_FASTBOOT_ERROR,
+                    "devices": [],
+                },
+            ):
+                st_fail = probe.execute_probe(
+                    "status",
+                    env={pkg.ENV_OPT_IN: "1", ENV_RUNTIME_ROOT: rt_status},
+                )
+            with mock.patch.object(
+                probe,
+                "detect_fastboot_devices",
+                return_value={
+                    "status": pkg.STATUS_OK,
+                    "reason": "OK",
+                    "devices": [{"serial": "TBX704V", "mode": "fastboot"}],
+                },
+            ):
+                st_attached = probe.execute_probe(
+                    "status",
+                    env={pkg.ENV_OPT_IN: "1", ENV_RUNTIME_ROOT: rt_status},
+                )
+        self.assertEqual(st_fail["status"], pkg.STATUS_FAIL)
+        self.assertEqual(st_fail["reason"], pkg.FAIL_FASTBOOT_ERROR)
+        self.assertEqual(st_attached["status"], pkg.STATUS_STANDBY)
+        self.assertEqual(st_attached["reason"], pkg.STANDBY_DTC_MISSING)
+
     def test_repo_nt51021b_manifest_passes_validation(self) -> None:
         res = artifacts.validate_panel_manifest()
         self.assertTrue(res["valid"], msg=f"Manifest validation errors: {res['errors']}")
