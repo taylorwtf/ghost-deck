@@ -3,7 +3,7 @@
 # Wi-Fi rules (LIVE now): NEW_BSSID, EVIL_TWIN (same SSID, diff BSSID, same/adjacent chan),
 # OPEN_CIPHER on named SSID. LTE rules (armed; active when sim=READY): UNSEEN_PCI_TAC,
 # RAT_DOWNGRADE, RSRP_DROP>15dB. BLE tracker rule dormant (STANDBY_STACK_LOCKED).
-import copy, json, math, os, queue, sqlite3, sys, threading, time, urllib.request
+import copy, json, math, os, queue, re, sqlite3, sys, threading, time, urllib.request
 
 _DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 if _DECK_DIR and _DECK_DIR not in sys.path:
@@ -53,6 +53,43 @@ def _is_named_ssid(ssid):
     if len(norm) >= 2 and norm[0] == '"' and norm[-1] == '"':
         norm = norm[1:-1].strip()
     return bool(norm) and norm.lower() not in IGNORED_SSIDS
+
+
+_BRACKET_TOKEN_RE = re.compile(r"\[([^\]]+)\]")
+_STRONG_CIPHER_TOKENS = frozenset({"WPA2", "WPA3", "RSN", "OWE", "SAE"})
+_STRONG_CIPHER_PREFIXES = ("WPA2-", "WPA3-", "RSN-")
+
+
+def classify_weak_cipher(cipher):
+    """Normalize wpa_supplicant/Android capability flags and legacy cipher strings.
+
+    Returns "OPEN", "WEP", or "WPA-PSK" for weak ciphers, or None for strong,
+    empty, or unknown ("?") ciphers.
+    """
+    if not isinstance(cipher, str):
+        return None
+    upper = cipher.strip().upper()
+    if not upper or upper == "?":
+        return None
+    tokens = [t.strip() for t in _BRACKET_TOKEN_RE.findall(upper) if t.strip()]
+    if tokens:
+        if any(t == "WEP" or t.startswith(("WEP-", "WEP_")) for t in tokens):
+            return "WEP"
+        if any(
+            t.startswith(_STRONG_CIPHER_PREFIXES) or t in _STRONG_CIPHER_TOKENS
+            for t in tokens
+        ):
+            return None
+        if any(t == "WPA" or t.startswith("WPA-") for t in tokens):
+            return "WPA-PSK"
+        return "OPEN"
+    if upper in ("OPEN", "NONE"):
+        return "OPEN"
+    if upper == "WEP":
+        return "WEP"
+    if upper in ("WPA", "WPA-PSK"):
+        return "WPA-PSK"
+    return None
 
 
 def _valid_earfcn(val):
@@ -574,13 +611,30 @@ def run_cycle(base, alerts, dirty=False):
                 if ssid_map.get(bssid) != mhz:
                     ssid_map[bssid] = mhz
                     next_dirty = True
-            if cipher in ("OPEN", "WPA-PSK", "?") and _is_named_ssid(ssid):
+            weak_cipher = classify_weak_cipher(cipher)
+            if weak_cipher and _is_named_ssid(ssid):
                 _day = int(ts // 86400)
                 _ce = next_base.get("cipher_evt")
-                if not isinstance(_ce, dict) or _ce.get(bssid + "|" + cipher) != _day:
-                    next_base.setdefault("cipher_evt", {})[bssid + "|" + cipher] = _day
+                ce_key = bssid + "|" + weak_cipher
+                if not isinstance(_ce, dict) or _ce.get(ce_key) != _day:
+                    if not isinstance(_ce, dict):
+                        _ce = {}
+                        next_base["cipher_evt"] = _ce
+                    _ce[ce_key] = _day
                     next_dirty = True
-                    _insert_event(db, ts, "watchdog", "CIPHER_" + cipher, f"{ssid} {bssid}", has_node_id=events_has_node_id)
+                    _insert_event(
+                        db, ts, "watchdog", "CIPHER_" + weak_cipher,
+                        f"{ssid} {bssid}", has_node_id=events_has_node_id,
+                    )
+                    alert_key = f"OPEN_CIPHER:{bssid}:{weak_cipher}"
+                    if fresh("OPEN_CIPHER", alert_key, alert_t=next_alert_t):
+                        next_alerts.append({
+                            "ts": now(),
+                            "sev": "INFO",
+                            "rule": "OPEN_CIPHER",
+                            "key": alert_key,
+                            "data": f"{ssid} {bssid} {weak_cipher} ({cipher})",
+                        })
         if cells:
             for c in cells:
                 pci = c.get("pci")
