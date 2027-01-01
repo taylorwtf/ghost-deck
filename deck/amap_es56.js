@@ -577,10 +577,14 @@ const STYLE = `
 .amap .bottom-tabs{display:none}
 .amap.placing svg.map{cursor:crosshair}
 @media (max-width:1100px){
- .amap{padding-bottom:44px}
+ .amap{padding-bottom:44px;overflow-y:auto;overflow-x:hidden}
+ .amap main{flex:1 0 0px;min-height:260px}
+ .amap #stage{min-height:260px}
  .amap aside{display:none}
  .amap.edit aside{display:flex;width:17.5rem;flex:0 0 17.5rem;max-width:42%}
  .amap.edit #hint{padding:9px 14px;line-height:1.45}
+ .amap.view-tray{overflow:hidden}
+ .amap.view-tray main{flex:1 1 0px;min-height:0;overflow:hidden}
  .amap.view-tray #stage{display:none}
  .amap.view-tray aside,.amap.edit.view-tray aside{display:flex;width:100%;max-width:100%;flex:1 1 auto;max-height:none;border-left:0;border-top:0;min-height:0}
  .amap .bottom-tabs{position:fixed;left:0;right:0;bottom:0;height:44px;display:flex;align-items:stretch;background:${P.panel};border-top:1px solid ${P.line};z-index:12}
