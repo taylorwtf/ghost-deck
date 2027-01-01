@@ -403,6 +403,98 @@ WIFISCAN_PATHS = (
 WIFISCAN_LAST = {}
 WIFISCAN_MAX_FUTURE_S = 120
 
+def _ingest_wifi_rows(
+    db,
+    oui,
+    st,
+    rows,
+    obs_ts,
+    src=None,
+    update_cipher=True,
+    commit_if_empty=False,
+):
+    """Validate, normalize, and persist Wi-Fi scan observations into rf.db."""
+    node_id = get_local_node_id()
+    n = 0
+    for item in rows:
+        try:
+            bssid_raw, ssid_raw, mhz_raw, rssi_raw, chan_raw, cipher_raw = item
+            if not isinstance(bssid_raw, str):
+                continue
+            bssid = bssid_raw.strip().lower()
+            if not bssid or ":" not in bssid:
+                continue
+            if isinstance(mhz_raw, bool) or isinstance(rssi_raw, bool):
+                continue
+            mhz = int(mhz_raw)
+            rssi = int(rssi_raw)
+            if chan_raw is None:
+                chan = freq_to_chan(mhz)
+            else:
+                if isinstance(chan_raw, bool):
+                    continue
+                chan = int(chan_raw)
+                if chan <= 0:
+                    chan = freq_to_chan(mhz)
+            if ssid_raw is None:
+                ssid = "<hidden>"
+            elif isinstance(ssid_raw, str):
+                ssid = ssid_raw.strip() or "<hidden>"
+            else:
+                continue
+            if cipher_raw is None:
+                cipher = "?"
+            elif isinstance(cipher_raw, str):
+                cipher = cipher_raw.strip() or "?"
+            else:
+                continue
+        except Exception:
+            continue
+        if not is_valid_wifi_row(bssid, mhz, rssi, ssid=ssid):
+            continue
+        b6 = bssid.replace(":", "")[:6].upper()
+        vend = oui.get(b6, "")
+        row = db.execute(
+            "SELECT first FROM wifi WHERE node_id=? AND bssid=?",
+            (node_id, bssid),
+        ).fetchone()
+        if row:
+            if update_cipher:
+                db.execute(
+                    "UPDATE wifi SET ssid=?,chan=?,mhz=?,rssi=?,cipher=?,vendor=?,last=? "
+                    "WHERE node_id=? AND bssid=?",
+                    (ssid, chan, mhz, rssi, cipher, vend, obs_ts, node_id, bssid),
+                )
+            else:
+                db.execute(
+                    "UPDATE wifi SET ssid=?,chan=?,mhz=?,rssi=?,vendor=?,last=? "
+                    "WHERE node_id=? AND bssid=?",
+                    (ssid, chan, mhz, rssi, vend, obs_ts, node_id, bssid),
+                )
+            hist_add(db, "w:" + bssid, rssi, obs_ts, node_id=node_id)
+        else:
+            db.execute(
+                "INSERT INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last,node_id) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (bssid, ssid, chan, mhz, rssi, cipher, vend, obs_ts, obs_ts, node_id),
+            )
+            db.execute(
+                "INSERT INTO events(ts,src,kind,data,node_id) VALUES(?,?,?,?,?)",
+                (obs_ts, "wifi", "new_bss", bssid + " " + ssid, node_id),
+            )
+            hist_add(db, "w:" + bssid, rssi, obs_ts, node_id=node_id)
+        n += 1
+    if n or commit_if_empty:
+        db.commit()
+        band5 = bool(db.execute("SELECT 1 FROM wifi WHERE mhz>2500 LIMIT 1").fetchone())
+        st["wifi"] = "LIVE"
+        st["wifi_networks"] = n
+        st["wifi_5ghz_seen"] = band5
+        if src is not None:
+            st["wifi_src"] = src
+    return n
+
+
 def wifiscan_poll(db, oui, st):
     # Native helper writes scan rows to its private dir; boot hook binds it at
     # /data/adb/edge-core/wifiscan/. Rows: [ssid, bssid, level, channel, frequency, capabilities]
@@ -422,6 +514,8 @@ def wifiscan_poll(db, oui, st):
         ts = float(ts_raw)
         if not math.isfinite(ts):
             continue
+        if ts > 1e12:
+            ts /= 1000.0
         rows = doc.get("rows")
         if not isinstance(rows, list) or not rows:
             continue
@@ -431,79 +525,33 @@ def wifiscan_poll(db, oui, st):
         sample_ts = min(ts, now)
         cached = WIFISCAN_LAST.get(path)
         if cached is not None:
-            cached_raw_ts, cached_sample_ts, cached_now, cached_n, cached_sig = cached
+            cached_raw_ts, cached_sample_ts, cached_now, cached_n, cached_sig, cached_band5 = cached
             same_snapshot = (file_sig == cached_sig and ts == cached_raw_ts)
             clock_stepped_back = (now < cached_now) or (cached_sample_ts > now)
             if same_snapshot or (not clock_stepped_back and sample_ts <= cached_sample_ts):
                 st["wifi"] = "LIVE"
                 st["wifi_networks"] = cached_n
+                st["wifi_5ghz_seen"] = cached_band5
                 st["wifi_src"] = "wifiscan"
                 return True
-        n = 0
+        obs_rows = []
         for r in rows:
-            try:
-                if not isinstance(r, (list, tuple)) or len(r) < 5:
-                    continue
-                ssid_raw, bssid_raw, lvl_raw, chan_raw, mhz_raw = r[0], r[1], r[2], r[3], r[4]
-                caps_raw = r[5] if len(r) > 5 else "?"
-                if not isinstance(bssid_raw, str):
-                    continue
-                bssid = bssid_raw.strip().lower()
-                if not bssid or ":" not in bssid:
-                    continue
-                if any(isinstance(v, bool) for v in (lvl_raw, chan_raw, mhz_raw)):
-                    continue
-                lvl = int(lvl_raw)
-                chan = int(chan_raw)
-                mhz = int(mhz_raw)
-                if ssid_raw is None:
-                    ssid = "<hidden>"
-                elif isinstance(ssid_raw, str):
-                    ssid = ssid_raw.strip() or "<hidden>"
-                else:
-                    continue
-                if caps_raw is None:
-                    caps = "?"
-                elif isinstance(caps_raw, str):
-                    caps = caps_raw.strip() or "?"
-                else:
-                    continue
-            except Exception:
+            if not isinstance(r, (list, tuple)) or len(r) < 5:
                 continue
-            if not is_valid_wifi_row(bssid, mhz, lvl, ssid=ssid):
-                continue
-            b6 = bssid.replace(":", "")[:6].upper()
-            vend = oui.get(b6, "")
-            node_id = get_local_node_id()
-            row = db.execute(
-                "SELECT first FROM wifi WHERE node_id=? AND bssid=?",
-                (node_id, bssid),
-            ).fetchone()
-            if row:
-                db.execute(
-                    "UPDATE wifi SET ssid=?,chan=?,mhz=?,rssi=?,cipher=?,vendor=?,last=? "
-                    "WHERE node_id=? AND bssid=?",
-                    (ssid, chan, mhz, lvl, caps, vend, sample_ts, node_id, bssid),
-                )
-                hist_add(db, "w:" + bssid, lvl, sample_ts, node_id=node_id)
-            else:
-                db.execute(
-                    "INSERT INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last,node_id) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?)",
-                    (bssid, ssid, chan, mhz, lvl, caps, vend, sample_ts, sample_ts, node_id),
-                )
-                db.execute(
-                    "INSERT INTO events(ts,src,kind,data,node_id) VALUES(?,?,?,?,?)",
-                    (sample_ts, "wifi", "new_bss", bssid + " " + ssid, node_id),
-                )
-                hist_add(db, "w:" + bssid, lvl, sample_ts, node_id=node_id)
-            n += 1
+            ssid_raw, bssid_raw, lvl_raw, chan_raw, mhz_raw = r[0], r[1], r[2], r[3], r[4]
+            caps_raw = r[5] if len(r) > 5 else "?"
+            obs_rows.append((bssid_raw, ssid_raw, mhz_raw, lvl_raw, chan_raw, caps_raw))
+        n = _ingest_wifi_rows(
+            db,
+            oui,
+            st,
+            obs_rows,
+            sample_ts,
+            src="wifiscan",
+            update_cipher=True,
+        )
         if n:
-            db.commit()
-            WIFISCAN_LAST[path] = (ts, sample_ts, now, n, file_sig)
-            st["wifi"] = "LIVE"
-            st["wifi_networks"] = n
-            st["wifi_src"] = "wifiscan"
+            WIFISCAN_LAST[path] = (ts, sample_ts, now, n, file_sig, st["wifi_5ghz_seen"])
             return True
     return False
 
@@ -515,58 +563,30 @@ def wifi_poll(db, oui, st):
     if r.startswith("ERR") or "FAIL" in r or not r.strip():
         _LAST_DUMPSYS_DISCONNECTED = False
         raw_rows = dumpsys_bss()
-        rows = [
-            (bssid, mhz, lvl, ssid)
+        obs_rows = [
+            (bssid, ssid, mhz, lvl, None, "?")
             for bssid, mhz, lvl, ssid in raw_rows
-            if is_valid_wifi_row(bssid, mhz, lvl, ssid=ssid)
         ]
-        if not rows:
+        now = time.time()
+        n = _ingest_wifi_rows(
+            db,
+            oui,
+            st,
+            obs_rows,
+            now,
+            src="dumpsys",
+            update_cipher=False,
+        )
+        if not n:
             if _LAST_DUMPSYS_DISCONNECTED or raw_rows:
                 st["wifi"] = "STANDBY_DISCONNECTED"
             else:
                 st["wifi"] = "STANDBY_CTRL_" + r[:20]
-            return
-        now = time.time()
-        n = 0
-        for bssid, mhz, lvl, ssid in rows:
-            bssid = bssid.strip().lower()
-            chan = freq_to_chan(mhz)
-            b6 = bssid.replace(":", "")[:6].upper()
-            vend = oui.get(b6, "")
-            node_id = get_local_node_id()
-            row = db.execute(
-                "SELECT first FROM wifi WHERE node_id=? AND bssid=?",
-                (node_id, bssid),
-            ).fetchone()
-            if row:
-                db.execute(
-                    "UPDATE wifi SET ssid=?,chan=?,mhz=?,rssi=?,vendor=?,last=? "
-                    "WHERE node_id=? AND bssid=?",
-                    (ssid, chan, mhz, lvl, vend, now, node_id, bssid),
-                )
-                hist_add(db, "w:" + bssid, lvl, now, node_id=node_id)
-            else:
-                db.execute(
-                    "INSERT INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last,node_id) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?)",
-                    (bssid, ssid, chan, mhz, lvl, "?", vend, now, now, node_id),
-                )
-                db.execute(
-                    "INSERT INTO events(ts,src,kind,data,node_id) VALUES(?,?,?,?,?)",
-                    (now, "wifi", "new_bss", bssid + " " + ssid, node_id),
-                )
-                hist_add(db, "w:" + bssid, lvl, now, node_id=node_id)
-            n += 1
-        db.commit()
-        st["wifi"] = "LIVE"
-        st["wifi_networks"] = n
-        st["wifi_src"] = "dumpsys"
         return
     lines = r.splitlines()
     if lines and lines[0].lower().startswith("bssid"):
         lines = lines[1:]
-    now = time.time()
-    n = 0
+    obs_rows = []
     for ln in lines:
         if not ln.strip():
             continue
@@ -574,8 +594,6 @@ def wifi_poll(db, oui, st):
         if len(p) < 4:
             continue
         bssid = p[0].strip().lower()
-        if not bssid or ":" not in bssid:
-            continue
         freq, signal_level, flags = p[1].strip(), p[2].strip(), p[3].strip()
         ssid_raw = p[4].strip() if len(p) >= 5 else ""
         try:
@@ -583,42 +601,18 @@ def wifi_poll(db, oui, st):
             rssi = int(signal_level)
         except ValueError:
             continue
-        enc = flags or "?"
-        ssid = ssid_raw or "<hidden>"
-        if not is_valid_wifi_row(bssid, mhz, rssi, ssid=ssid):
-            continue
-        chan = freq_to_chan(mhz)
-        b6 = bssid.replace(":", "")[:6].upper()
-        vend = oui.get(b6, "")
-        node_id = get_local_node_id()
-        row = db.execute(
-            "SELECT first FROM wifi WHERE node_id=? AND bssid=?",
-            (node_id, bssid),
-        ).fetchone()
-        if row:
-            db.execute(
-                "UPDATE wifi SET ssid=?,chan=?,mhz=?,rssi=?,cipher=?,vendor=?,last=? "
-                "WHERE node_id=? AND bssid=?",
-                (ssid, chan, mhz, rssi, enc, vend, now, node_id, bssid),
-            )
-            hist_add(db, "w:" + bssid, rssi, now, node_id=node_id)
-        else:
-            db.execute(
-                "INSERT INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last,node_id) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?)",
-                (bssid, ssid, chan, mhz, rssi, enc, vend, now, now, node_id),
-            )
-            db.execute(
-                "INSERT INTO events(ts,src,kind,data,node_id) VALUES(?,?,?,?,?)",
-                (now, "wifi", "new_bss", bssid + " " + ssid, node_id),
-            )
-            hist_add(db, "w:" + bssid, rssi, now, node_id=node_id)
-        n += 1
-    db.commit()
-    band5 = any(x for x in db.execute("SELECT 1 FROM wifi WHERE mhz>2500 LIMIT 1"))
-    st["wifi"] = "LIVE"
-    st["wifi_networks"] = n
-    st["wifi_5ghz_seen"] = band5
+        obs_rows.append((bssid, ssid_raw, mhz, rssi, None, flags or "?"))
+    now = time.time()
+    _ingest_wifi_rows(
+        db,
+        oui,
+        st,
+        obs_rows,
+        now,
+        src=None,
+        update_cipher=True,
+        commit_if_empty=True,
+    )
 
 SEEN_SDR = set()
 
