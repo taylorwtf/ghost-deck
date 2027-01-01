@@ -3882,7 +3882,7 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                 try:
                     if with_401:
                         page.route(
-                            "**/api/version*",
+                            "**/api/auth/session*",
                             lambda route: route.fulfill(
                                 status=401,
                                 content_type="application/json",
