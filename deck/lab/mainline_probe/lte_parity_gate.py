@@ -7,7 +7,7 @@ monitoring requirements documented in ``deck/STAGE2_REPORT.md`` and
   - Cell identity: ``pci``, ``earfcn``, ``tac`` (or ``cell_id`` / ``enodeb``)
   - Band: ``band``
   - Signal strength: ``rsrp``, ``rsrq``, ``rssi``
-- Current ``/dev/diag`` broadcast & PHY requirements (``deck/lab/README.md:L56-L57``):
+- Current ``/dev/diag`` broadcast & PHY requirements (``deck/lab/README.md:L74-L75``):
   - ``0xB0C0``: LTE RRC OTA / MIB / SIB1 frames (enables SIM-less cell discovery)
   - ``0xB112``: LTE PHY RSSI frames (valid dBm range ``-140..-20``)
 
@@ -66,7 +66,7 @@ QMI_BAND_NUMBER_BOUNDS: Tuple[int, int] = (1, 256)
 _LTE_BAND_STRING_RE = re.compile(r"^(?:B|LTE_BC|BAND\s+)([0-9]{1,3})$", re.IGNORECASE)
 
 # /dev/diag frame types currently required by Ghost Deck LTE pipelines
-# (deck/lab/README.md:L56-L57 and deck/STAGE2_REPORT.md:L39-L51).
+# (deck/lab/README.md:L74-L75 and deck/STAGE2_REPORT.md:L39-L51).
 REQUIRED_DIAG_LOG_CODES: Dict[str, str] = {
     "0xB0C0": "LTE RRC OTA / MIB / SIB1 broadcast decode (SIM-less cell discovery)",
     "0xB112": "LTE PHY RSSI frames (valid dBm range -140..-20)",

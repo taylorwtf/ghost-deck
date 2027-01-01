@@ -18,7 +18,7 @@ This package (`deck/lab/mainline_probe/`) establishes a strictly isolated, non-d
 
 ## Package Contents
 
-- `msm8953-lenovo-tb-x704v.dts`: Text-only mainline DTS draft derived from `msm8953-lenovo-kuntao.dts`, wiring verified `a506_zap` PIL firmware (`boot/10-a506-zap-pil.sh:L1-L27`) and `goodix-ts` (`deck/talk_ptt.py:L4-L28`), with explicit `UNVERIFIED:` markers on board GPIOs, regulators, `NT51021B` panel, and `wcn36xx`.
+- `msm8953-lenovo-tb-x704v.dts`: Text-only mainline DTS draft derived from `msm8953-lenovo-kuntao.dts`, wiring verified `a506_zap` PIL firmware (`boot/10-a506-zap-pil.sh:L1-L29`) and `goodix-ts` (`deck/talk_ptt.py:L4-L40`), with explicit `UNVERIFIED:` markers on board GPIOs, regulators, `NT51021B` panel, and `wcn36xx`.
 - `nt51021b_panel_manifest.json`: Text-only `NT51021B` manifest compatible with `linux-mdss-dsi-panel-driver-generator`, with empty ZERO-MOCK init command placeholders and live downstream DTB extraction steps.
 - `artifacts.py`: Offline Python 3 stdlib syntax and schema validators for the DTS draft and panel manifest.
 - `ram_boot.py`: Non-destructive `fastboot boot` harness with forbidden-command rejection and offline SHA-256 verification.
@@ -66,10 +66,10 @@ DECK_LAB_MAINLINE_PROBE=1 python3 -m deck.lab.mainline_probe matrix
 
 | Fact | Subsystem | Evidence |
 |---|---|---|
-| Adreno 506 `a506_zap` PIL segments (`a506_zap.mdt`, `.b00`, `.b01`, `.b02`) live in `/firmware/image` | GPU PIL | `boot/10-a506-zap-pil.sh:L1-L27`, `docs/reconstruction.md:L226-L275` |
-| Touchscreen binds `goodix-ts` on `/dev/input/event1` (`ABS_MT_TRACKING_ID` `0x39`) | Touch | `deck/talk_ptt.py:L4-L28` |
+| Adreno 506 `a506_zap` PIL segments (`a506_zap.mdt`, `.b00`, `.b01`, `.b02`) live in `/firmware/image` | GPU PIL | `boot/10-a506-zap-pil.sh:L1-L29`, `docs/reconstruction.md:L226-L275` |
+| Touchscreen binds `goodix-ts` on `/dev/input/event1` (`ABS_MT_TRACKING_ID` `0x39`) | Touch | `deck/talk_ptt.py:L4-L40` |
 | Stock `fastboot` works; current repo tooling targets only Magisk `3.18.140` `boot.img` | Bootloader | `boot/patch-boot-adb-keys.sh:L166-L220`, `docs/reconstruction.md:L21-L58` |
-| Ghost Deck LTE broadcast decode requires `/dev/diag` (`0xB0C0` RRC OTA, `0xB112` PHY RSSI) | LTE | `deck/lab/README.md:L5-L68`, `deck/STAGE2_REPORT.md:L39-L70` |
+| Ghost Deck LTE broadcast decode requires `/dev/diag` (`0xB0C0` RRC OTA, `0xB112` PHY RSSI) | LTE | `deck/lab/README.md:L5-L75`, `deck/STAGE2_REPORT.md:L39-L70`, `docs/reconstruction.md:L148-L160` |
 
 ### Unverified On-Device Capabilities
 
