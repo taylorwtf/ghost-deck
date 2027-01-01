@@ -10,8 +10,45 @@ import threading
 import time
 
 
+_FSYNC_DIR_IGNORED_ERRNOS = frozenset(
+    e
+    for e in (
+        errno.EINVAL,
+        errno.EBADF,
+        errno.ENOSYS,
+        getattr(errno, "EOPNOTSUPP", None),
+        getattr(errno, "ENOTSUP", None),
+        errno.EPERM,
+        errno.EACCES,
+    )
+    if e is not None
+)
+
+
+def fsync_dir(path):
+    """Best-effort fsync of a directory descriptor to persist rename/unlink entries."""
+    if not path:
+        return
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError as exc:
+        if exc.errno in _FSYNC_DIR_IGNORED_ERRNOS:
+            return
+        raise
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno not in _FSYNC_DIR_IGNORED_ERRNOS:
+            raise
+    finally:
+        os.close(fd)
+
+
+_fsync_dir = fsync_dir
+
+
 def atomic_write_json(path, data, **dump_kwargs):
-    """Atomically write JSON data to path using a PID-qualified temp file, fsync, and os.replace."""
+    """Atomically write JSON data to path using a PID-qualified temp file, fsync, os.replace, and dir fsync."""
     abs_path = os.path.abspath(path)
     parent = os.path.dirname(abs_path)
     if parent:
@@ -33,6 +70,33 @@ def atomic_write_json(path, data, **dump_kwargs):
         except OSError:
             pass
         raise
+    _fsync_dir(parent)
+
+
+def atomic_write_text(path, text, encoding="utf-8"):
+    """Atomically write text to path using a PID-qualified temp file, fsync, os.replace, and dir fsync."""
+    abs_path = os.path.abspath(path)
+    parent = os.path.dirname(abs_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    base = os.path.basename(abs_path)
+    tmp_path = os.path.join(
+        parent,
+        ".%s.%d.%d.tmp" % (base, os.getpid(), threading.get_ident()),
+    )
+    try:
+        with open(tmp_path, "w", encoding=encoding) as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, abs_path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    _fsync_dir(parent)
 
 
 def atomic_update_json(path, updater, default=None, lock_path=None, **dump_kwargs):

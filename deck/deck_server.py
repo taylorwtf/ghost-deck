@@ -3708,7 +3708,12 @@ def do_action(p, auth_token=None):
             return {"ok": False, "err": str(e)}
     if a == "baseline":
         try:
-            with open(f"{SENT}/wd_reset", "w") as f: f.write(str(time.time()))
+            import sys
+            for _p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck"):
+                if _p and _p not in sys.path:
+                    sys.path.insert(0, _p)
+            from state_io import atomic_write_text
+            atomic_write_text(f"{SENT}/wd_reset", str(time.time()))
             evt("WATCHDOG", "baseline reset requested"); return {"ok": True}
         except Exception as e:
             return {"ok": False, "err": str(e)}

@@ -14,9 +14,9 @@ try:
 except ImportError:  # pragma: no cover - package import path
     from deck.rfdb_fleet import get_local_node_id, table_has_column
 try:
-    from state_io import RotatingJsonlWriter
+    from state_io import RotatingJsonlWriter, atomic_write_json, fsync_dir
 except ImportError:  # pragma: no cover - package import path
-    from deck.state_io import RotatingJsonlWriter
+    from deck.state_io import RotatingJsonlWriter, atomic_write_json, fsync_dir
 
 DB = "/root/deck/rf.db"
 STATE = "/data/adb/edge-core/deck_state.json"
@@ -666,18 +666,61 @@ def normalize_base(base):
     return base, dirty
 
 
+_PENDING_ALERTS = []
+
+
+def _quarantine_corrupt_base(target, reason):
+    ts_str = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    backup_path = f"{target}.corrupt.{ts_str}"
+    if os.path.exists(backup_path):
+        backup_path = f"{target}.corrupt.{ts_str}.{int(time.time() * 1000) % 1000:03d}"
+    quarantined = False
+    rename_err = None
+    try:
+        os.replace(target, backup_path)
+        fsync_dir(os.path.dirname(os.path.abspath(target)))
+        quarantined = True
+    except OSError as exc:
+        rename_err = exc
+    if quarantined:
+        msg = f"corrupt baseline ({reason}); quarantined to {backup_path}"
+    else:
+        msg = (
+            f"corrupt baseline ({reason}); quarantine rename to {backup_path} "
+            f"failed: {rename_err}"
+        )
+    print(f"{now()} rf_watchdog: {msg}", file=sys.stderr, flush=True)
+    _PENDING_ALERTS.append({
+        "ts": now(),
+        "sev": "HIGH",
+        "rule": "BASELINE_CORRUPT",
+        "key": "BASELINE_CORRUPT",
+        "data": msg,
+    })
+
+
 def load_base(path=None):
     target = BASE if path is None else path
-    base = {"bssids": {}, "ssid_bss": {}}
-    loaded = False
     try:
-        with open(target) as f:
+        with open(target, "r", encoding="utf-8") as f:
             base = json.load(f)
-        loaded = True
-    except Exception:
-        pass
+    except FileNotFoundError:
+        return {"bssids": {}, "ssid_bss": {}}, False
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        _quarantine_corrupt_base(target, f"{type(exc).__name__}: {exc}")
+        return {"bssids": {}, "ssid_bss": {}}, False
+    except OSError as exc:
+        print(
+            f"{now()} rf_watchdog: failed to read baseline {target} ({type(exc).__name__}): {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+        raise
+    if not isinstance(base, dict):
+        _quarantine_corrupt_base(target, f"expected JSON object, got {type(base).__name__}")
+        return {"bssids": {}, "ssid_bss": {}}, False
     base, dirty = normalize_base(base)
-    return base, (dirty if loaded else False)
+    return base, dirty
 
 
 def load_alerts(path=None):
@@ -752,6 +795,9 @@ def run_cycle(base, alerts, dirty=False):
         new_alerts_start = len(next_alerts)
         next_dirty = bool(dirty)
         next_alert_t = dict(ALERT_T)
+    pending_count = len(_PENDING_ALERTS)
+    if pending_count:
+        next_alerts.extend(copy.deepcopy(_PENDING_ALERTS[:pending_count]))
     try:
         with open(STATE) as f:
             st = json.load(f)
@@ -1026,25 +1072,33 @@ def run_cycle(base, alerts, dirty=False):
     next_hb = _hb + 1
     send_heartbeat = (next_hb % 6 == 1)
     next_alerts = next_alerts[-200:]
-    tmp = OUT + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump({"ts": now(), "watch": "LIVE", "rules_active":
-                   ["NEW_BSSID", "EVIL_TWIN", "OPEN_CIPHER",
-                    "LTE:CELLWATCH_ACTIVE" if cells else "LTE:ARMED_NO_SIM"],
-                   "alerts": next_alerts[-50:], "baseline_bssids": len(next_base["bssids"])}, f)
-    os.replace(tmp, OUT)
+    atomic_write_json(
+        OUT,
+        {
+            "ts": now(),
+            "watch": "LIVE",
+            "rules_active": [
+                "NEW_BSSID",
+                "EVIL_TWIN",
+                "OPEN_CIPHER",
+                "LTE:CELLWATCH_ACTIVE" if cells else "LTE:ARMED_NO_SIM",
+            ],
+            "alerts": next_alerts[-50:],
+            "baseline_bssids": len(next_base["bssids"]),
+        },
+    )
     if next_dirty:
-        tmp = BASE + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(next_base, f)
-        os.replace(tmp, BASE)
+        atomic_write_json(BASE, next_base)
     if reset_stat is not None:
         try:
             cur_stat = os.stat(WD_RESET)
             if _same_file_stat(reset_stat, cur_stat):
                 os.unlink(WD_RESET)
+                fsync_dir(os.path.dirname(os.path.abspath(WD_RESET)))
         except FileNotFoundError:
             pass
+    if pending_count:
+        del _PENDING_ALERTS[:pending_count]
     ALERT_T.clear()
     ALERT_T.update(next_alert_t)
     _hb = next_hb
