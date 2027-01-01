@@ -54,6 +54,7 @@ class TestRfCollectorRetention(unittest.TestCase):
             CREATE TABLE IF NOT EXISTS mib(ts REAL, json TEXT);
             CREATE TABLE IF NOT EXISTS paging(ts REAL, n INTEGER, recs INTEGER);
             CREATE TABLE IF NOT EXISTS ring_manifest(path TEXT PRIMARY KEY, size INTEGER, sha TEXT, ts REAL);
+            CREATE TABLE IF NOT EXISTS lte_obs(key TEXT NOT NULL, ts REAL NOT NULL, rsrp REAL);
             """
         )
         self.db.commit()
@@ -75,6 +76,9 @@ class TestRfCollectorRetention(unittest.TestCase):
         # 7-day retention tables: expired (8d old) vs recent (6d old)
         self.db.execute("INSERT INTO rssi_hist(key,ts,v) VALUES(?, ?, ?)", ("w:aa", now - 8 * DAY, -65.0))
         self.db.execute("INSERT INTO rssi_hist(key,ts,v) VALUES(?, ?, ?)", ("w:aa", now - 6 * DAY, -60.0))
+
+        self.db.execute("INSERT INTO lte_obs(key,ts,rsrp) VALUES(?, ?, ?)", ("L:101:5180", now - 8 * DAY, None))
+        self.db.execute("INSERT INTO lte_obs(key,ts,rsrp) VALUES(?, ?, ?)", ("L:101:5180", now - 6 * DAY, -92.0))
 
         self.db.execute("INSERT INTO cells(ts,sim,data) VALUES(?, ?, ?)", (now - 8 * DAY, "sim0", "[]"))
         self.db.execute("INSERT INTO cells(ts,sim,data) VALUES(?, ?, ?)", (now - 6 * DAY, "sim0", "[]"))
@@ -120,7 +124,7 @@ class TestRfCollectorRetention(unittest.TestCase):
         ok = rf_collector.prune_db(self.db, now)
         self.assertTrue(ok)
 
-        for table in ("rssi_hist", "cells", "phy", "sib1", "mib", "paging", "gnss"):
+        for table in ("rssi_hist", "lte_obs", "cells", "phy", "sib1", "mib", "paging", "gnss"):
             rows = self.db.execute(f"SELECT ts FROM {table}").fetchall()
             self.assertEqual(len(rows), 1, f"expected 1 remaining row in {table}")
             self.assertAlmostEqual(rows[0][0], now - 6 * DAY)
@@ -143,7 +147,7 @@ class TestRfCollectorRetention(unittest.TestCase):
 
         # All lazy LTE and timestamp indexes exist
         indexes = self._index_names()
-        for table in ("phy", "sib1", "mib", "paging", "ring_manifest", "gnss"):
+        for table in ("phy", "sib1", "mib", "paging", "ring_manifest", "lte_obs", "gnss"):
             self.assertIn(f"idx_{table}_ts", indexes)
         self.assertIn("idx_wifi_last", indexes)
 
@@ -239,7 +243,7 @@ class TestRfCollectorRetention(unittest.TestCase):
         ok = rf_collector.prune_db(self.db, now=now)
         self.assertTrue(ok)
 
-        self.assertEqual(len(rf_collector.TABLE_RETENTION_S), 10)
+        self.assertEqual(len(rf_collector.TABLE_RETENTION_S), 11)
         for tbl in rf_collector.TABLE_RETENTION_S:
             col = rf_collector.TABLE_TS_COL.get(tbl, "ts")
             ret_plan = " ".join(

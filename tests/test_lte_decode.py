@@ -2096,5 +2096,95 @@ class TestEnsurePycrate(unittest.TestCase):
             self.assertTrue(ld_test.ensure_pycrate())
 
 
+class TestLteCellsAndObsMaterialization(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="lte_cells_obs_")
+        self.rfdb = os.path.join(self.tmpdir, "rf.db")
+        self._orig_rfdb = lte_decode.RFDB
+        lte_decode.RFDB = self.rfdb
+
+    def tearDown(self):
+        lte_decode.RFDB = self._orig_rfdb
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_flush_rfdb_populates_lte_cells_and_lte_obs_simless_and_measured(self):
+        t1 = 1_750_000_100.0
+        t2 = 1_750_000_200.0
+        # Pass 1: SIM-less SIB1 + MIB decode (no rsrp -> NULL in lte_obs & lte_cells, never -45 or phy rssi)
+        cells_pass1 = [
+            {
+                "pci": 248,
+                "earfcn": 66786,
+                "cell_id": 44123456,
+                "tac": 15432,
+                "mcc": [3, 1, 0],
+                "mnc": [4, 1, 0],
+                "mib": {"dl_bw": "n100", "phich": "half"},
+            },
+            {
+                "pci": 101,
+                "earfcn": 5180,
+                "rsrp": -88,
+                "rssi": -64,
+            },
+        ]
+        ok = lte_decode._flush_rfdb(
+            phy_rows=[(t1, -72)],
+            cells_rows=[(t1, "ABSENT", json.dumps(cells_pass1))],
+        )
+        self.assertTrue(ok)
+
+        # Pass 2: follow-up observation for PCI 248 without SIB1 fields must preserve cell_id/tac/mcc/mnc/mib
+        cells_pass2 = [{"pci": 248, "earfcn": 66786}]
+        ok2 = lte_decode._flush_rfdb(
+            cells_rows=[(t2, "ABSENT", json.dumps(cells_pass2))],
+        )
+        self.assertTrue(ok2)
+
+        conn = sqlite3.connect(self.rfdb)
+        try:
+            indexes = {
+                r[0]
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+            }
+            self.assertIn("idx_lte_cells_pci_last", indexes)
+            self.assertIn("idx_lte_obs_ts", indexes)
+            self.assertIn("idx_lte_obs_key_ts", indexes)
+
+            row_248 = conn.execute(
+                "SELECT pci, earfcn, cell_id, tac, mcc, mnc, mib, rsrp, rssi, first, last "
+                "FROM lte_cells WHERE pci=248 AND earfcn=66786"
+            ).fetchone()
+            self.assertIsNotNone(row_248)
+            self.assertEqual(row_248[0], 248)
+            self.assertEqual(row_248[1], 66786)
+            self.assertEqual(row_248[2], 44123456)
+            self.assertEqual(row_248[3], 15432)
+            self.assertEqual(row_248[4], "310")
+            self.assertEqual(row_248[5], "410")
+            self.assertEqual(json.loads(row_248[6]), {"dl_bw": "n100", "phich": "half"})
+            self.assertIsNone(row_248[7])
+            self.assertIsNone(row_248[8])
+            self.assertEqual(row_248[9], t1)
+            self.assertEqual(row_248[10], t2)
+
+            row_101 = conn.execute(
+                "SELECT rsrp, rssi, first, last FROM lte_cells WHERE pci=101 AND earfcn=5180"
+            ).fetchone()
+            self.assertEqual(row_101, (-88.0, -64.0, t1, t1))
+
+            obs_248 = conn.execute(
+                "SELECT ts, rsrp FROM lte_obs WHERE key='L:248:66786' ORDER BY ts"
+            ).fetchall()
+            self.assertEqual(obs_248, [(t1, None), (t2, None)])
+
+            obs_101 = conn.execute(
+                "SELECT ts, rsrp FROM lte_obs WHERE key='L:101:5180' ORDER BY ts"
+            ).fetchall()
+            self.assertEqual(obs_101, [(t1, -88.0)])
+        finally:
+            conn.close()
+
+
 if __name__ == "__main__":
     unittest.main()

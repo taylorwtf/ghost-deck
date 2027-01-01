@@ -649,5 +649,90 @@ class TestContactApiLteFacts(unittest.TestCase):
             conn.close()
 
 
+    def test_indexed_lte_cells_and_obs_serve_facts_active_days_and_wideband_phy_hist(self):
+        now = float(int(time.time()))
+        conn = sqlite3.connect(self.db_path)
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS lte_cells(
+                pci INTEGER NOT NULL, earfcn INTEGER NOT NULL,
+                cell_id INTEGER, tac INTEGER, mcc TEXT, mnc TEXT, mib TEXT,
+                rsrp REAL, rssi REAL, first REAL, last REAL,
+                PRIMARY KEY(pci, earfcn)
+            );
+            CREATE INDEX IF NOT EXISTS idx_lte_cells_pci_last ON lte_cells(pci, last DESC);
+            CREATE TABLE IF NOT EXISTS lte_obs(key TEXT NOT NULL, ts REAL NOT NULL, rsrp REAL);
+            CREATE INDEX IF NOT EXISTS idx_lte_obs_ts ON lte_obs(ts);
+            CREATE INDEX IF NOT EXISTS idx_lte_obs_key_ts ON lte_obs(key, ts);
+            """
+        )
+        # Put decoy/stale data in legacy cells to verify indexed tables are preferred without scanning cells
+        conn.execute(
+            "INSERT INTO cells (ts, sim, data) VALUES (?, ?, ?)",
+            (now - 60.0, "ABSENT", json.dumps([{"pci": 248, "earfcn": 66786, "cell_id": 999999}])),
+        )
+        # SIM-less cell observed across 3 distinct days with NULL rsrp
+        t_d2 = now - 2 * 86400.0
+        t_d1 = now - 1 * 86400.0
+        t_d0 = now - 120.0
+        conn.execute(
+            "INSERT INTO lte_cells (pci, earfcn, cell_id, tac, mcc, mnc, mib, rsrp, rssi, first, last) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                248,
+                66786,
+                44123456,
+                15432,
+                "310",
+                "410",
+                json.dumps({"dl_bw": "n100", "phich": "half"}),
+                None,
+                None,
+                t_d2,
+                t_d0,
+            ),
+        )
+        conn.executemany(
+            "INSERT INTO lte_obs (key, ts, rsrp) VALUES (?, ?, ?)",
+            [
+                ("L:248:66786", t_d2, None),
+                ("L:248:66786", t_d1, None),
+                ("L:248:66786", t_d0, None),
+            ],
+        )
+        # Modem wideband PHY RSSI readings (must appear in phy_hist, NEVER in per-cell hist or rsrp)
+        conn.executemany(
+            "INSERT INTO phy (ts, rssi) VALUES (?, ?)",
+            [
+                (now - 300.0, -86),
+                (now - 180.0, -84),
+                (now - 60.0, -82),
+            ],
+        )
+        conn.commit()
+        conn.close()
+
+        res = self._get_json("/api/contact?key=L:248:66786")
+        self.assertEqual(res["key"], "c:248")
+        self.assertEqual(res["hist"], [])
+        self.assertEqual(res["active_days_7d"], 3)
+        self.assertEqual(res["phy_hist_scope"], "modem_wideband")
+        self.assertIn("WIDEBAND PHY RSSI", res["phy_hist_label"])
+        self.assertEqual([pt[1] for pt in res["phy_hist"]], [-86, -84, -82])
+
+        f = res["facts"]
+        self.assertIsNotNone(f)
+        self.assertEqual(f["pci"], 248)
+        self.assertEqual(f["earfcn"], 66786)
+        self.assertAlmostEqual(f["mhz"], 2145.0, places=1)
+        self.assertEqual(f["cell_id"], 44123456)
+        self.assertEqual(f["tac"], 15432)
+        self.assertEqual(f["mcc"], "310")
+        self.assertEqual(f["mnc"], "410")
+        self.assertEqual(f["mib"], {"dl_bw": "n100", "phich": "half"})
+        self.assertIsNone(f["rsrp"])
+        self.assertIsNone(f["rssi"])
+
+
 if __name__ == "__main__":
     unittest.main()

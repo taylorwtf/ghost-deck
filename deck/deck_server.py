@@ -1969,8 +1969,103 @@ _LTE_CONTACT_CELLS_BACKFILL_ROW_LIMIT = 200
 def _valid_finite_ts(ts):
     return isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts)
 
+def _parse_lte_mib_col(raw):
+    if raw is None:
+        return None
+    if isinstance(raw, dict):
+        return raw if raw else None
+    if isinstance(raw, (str, bytes, bytearray)):
+        s = raw.decode("utf-8", "replace").strip() if isinstance(raw, (bytes, bytearray)) else raw.strip()
+        if not s:
+            return None
+        if s.startswith("{"):
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, dict) and parsed:
+                    return parsed
+            except Exception:
+                pass
+        return s
+    return None
+
+def _has_indexed_table_rows(conn, table):
+    try:
+        return conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() is not None
+    except sqlite3.OperationalError:
+        return False
+
+def _lookup_lte_contact_facts_indexed(conn, pci, req_earfcn):
+    if req_earfcn is not None:
+        row = conn.execute(
+            "SELECT pci, earfcn, cell_id, tac, mcc, mnc, mib, rsrp, rssi, first, last "
+            "FROM lte_cells WHERE pci=? AND earfcn=? LIMIT 1",
+            (pci, req_earfcn),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT pci, earfcn, cell_id, tac, mcc, mnc, mib, rsrp, rssi, first, last "
+            "FROM lte_cells WHERE pci=? ORDER BY COALESCE(last, 0) DESC, earfcn DESC LIMIT 1",
+            (pci,),
+        ).fetchone()
+    if not row:
+        return None
+    r_pci, r_earfcn, cell_id, tac, mcc, mnc, raw_mib, raw_rsrp, raw_rssi, first_ts, last_ts = row
+    first_ts = first_ts if _valid_finite_ts(first_ts) else None
+    last_ts = last_ts if _valid_finite_ts(last_ts) else None
+    rsrp = _parse_lte_dbm(raw_rsrp)
+    rssi = _parse_lte_dbm(raw_rssi)
+
+    def _note_ts(ts):
+        nonlocal first_ts, last_ts
+        if _valid_finite_ts(ts):
+            if first_ts is None or ts < first_ts:
+                first_ts = ts
+            if last_ts is None or ts > last_ts:
+                last_ts = ts
+
+    try:
+        if r_earfcn is not None:
+            obs_bounds = conn.execute(
+                "SELECT MIN(ts), MAX(ts) FROM lte_obs WHERE key=?",
+                (f"L:{r_pci}:{r_earfcn}",),
+            ).fetchone()
+            if obs_bounds:
+                _note_ts(obs_bounds[0])
+                _note_ts(obs_bounds[1])
+    except sqlite3.OperationalError:
+        pass
+
+    if req_earfcn is None:
+        try:
+            hist_bounds = conn.execute(
+                "SELECT MIN(ts), MAX(ts) FROM rssi_hist WHERE key=?",
+                (f"c:{pci}",),
+            ).fetchone()
+            if hist_bounds:
+                _note_ts(hist_bounds[0])
+                _note_ts(hist_bounds[1])
+        except sqlite3.OperationalError:
+            pass
+
+    return {
+        "pci": r_pci,
+        "earfcn": r_earfcn,
+        "mhz": earfcn_mhz(r_earfcn),
+        "rsrp": rsrp,
+        "rssi": rssi if rssi is not None else rsrp,
+        "cell_id": cell_id,
+        "tac": tac,
+        "mcc": mcc,
+        "mnc": mnc,
+        "mib": _parse_lte_mib_col(raw_mib),
+        "first": first_ts,
+        "last": last_ts,
+    }
+
 def _lookup_lte_contact_facts(conn, pci, earfcn=None):
     req_earfcn = _parse_lte_earfcn(earfcn) if earfcn is not None else None
+    if _has_indexed_table_rows(conn, "lte_cells"):
+        return _lookup_lte_contact_facts_indexed(conn, pci, req_earfcn)
     target_earfcn = req_earfcn
     found = False
     first_ts = None
@@ -3856,9 +3951,21 @@ def _local_day_windows_7d(now=None):
     return [(midnights[i], midnights[i + 1], False) for i in range(7)]
 
 
-def _count_active_days_7d(conn, key, now=None):
-    """Count distinct local calendar days with rssi_hist rows over the last 7 days via indexed EXISTS probes."""
+def _count_active_days_7d(conn, key, now=None, lte_pci=None, lte_earfcn=None):
+    """Count distinct local calendar days with rssi_hist (or lte_obs) rows over the last 7 days via indexed EXISTS probes."""
     active = 0
+    has_lte_obs = False
+    lte_exact_key = None
+    lte_lo_key = None
+    lte_hi_key = None
+    if lte_pci is not None:
+        has_lte_obs = _has_indexed_table_rows(conn, "lte_obs")
+        if has_lte_obs:
+            if lte_earfcn is not None:
+                lte_exact_key = f"L:{lte_pci}:{lte_earfcn}"
+            else:
+                lte_lo_key = f"L:{lte_pci}:"
+                lte_hi_key = f"L:{lte_pci};"
     for lo, hi, strict_lo in _local_day_windows_7d(now=now):
         if strict_lo:
             hit = conn.execute(
@@ -3870,6 +3977,29 @@ def _count_active_days_7d(conn, key, now=None):
                 "SELECT EXISTS (SELECT 1 FROM rssi_hist WHERE key=? AND ts>=? AND ts<?)",
                 (key, lo, hi),
             ).fetchone()[0]
+        if not hit and has_lte_obs:
+            if lte_exact_key is not None:
+                if strict_lo:
+                    hit = conn.execute(
+                        "SELECT EXISTS (SELECT 1 FROM lte_obs WHERE key=? AND ts>? AND ts<?)",
+                        (lte_exact_key, lo, hi),
+                    ).fetchone()[0]
+                else:
+                    hit = conn.execute(
+                        "SELECT EXISTS (SELECT 1 FROM lte_obs WHERE key=? AND ts>=? AND ts<?)",
+                        (lte_exact_key, lo, hi),
+                    ).fetchone()[0]
+            else:
+                if strict_lo:
+                    hit = conn.execute(
+                        "SELECT EXISTS (SELECT 1 FROM lte_obs WHERE key>=? AND key<? AND ts>? AND ts<?)",
+                        (lte_lo_key, lte_hi_key, lo, hi),
+                    ).fetchone()[0]
+                else:
+                    hit = conn.execute(
+                        "SELECT EXISTS (SELECT 1 FROM lte_obs WHERE key>=? AND key<? AND ts>=? AND ts<?)",
+                        (lte_lo_key, lte_hi_key, lo, hi),
+                    ).fetchone()[0]
         if hit:
             active += 1
     return active
@@ -5794,48 +5924,114 @@ def field_bundle():
                     cur = d.get(mi_i)
                     if cur is None or val > cur:
                         d[mi_i] = val
-            for ts, data in c.execute("select ts,data from cells where ts>=? order by ts", (t0,)):
-                for cell in _parse_cells_payload(data):
-                    pci = cell.get("pci")
-                    e = cell.get("earfcn")
-                    if pci is None or e is None:
+            if _has_indexed_table_rows(c, "lte_obs"):
+                try:
+                    for pci_c, e_c in c.execute(
+                        "SELECT pci, earfcn FROM lte_cells WHERE last >= ?",
+                        (t0,),
+                    ):
+                        pci_val = _parse_lte_pci(pci_c)
+                        e_val = _parse_lte_earfcn(e_c)
+                        if pci_val is None or e_val is None:
+                            continue
+                        mhz = earfcn_mhz(e_val)
+                        if mhz is None:
+                            continue
+                        k = f"L:{pci_val}:{e_val}"
+                        ck = f"c:{pci_val}"
+                        ck_map[k] = ck
+                        mhz_map[k] = mhz
+                        pci_mhz.setdefault(str(pci_val), set()).add(mhz)
+                        pci_keys.setdefault(str(pci_val), set()).add(k)
+                        all_lte_mhz.add(mhz)
+                        all_lte_keys.add(k)
+                        labels.setdefault(k, "PCI " + str(pci_val))
+                except sqlite3.OperationalError:
+                    pass
+                for k, mi, rsrp in c.execute(
+                    "SELECT key, CAST((ts - ?) / 60 AS INTEGER) AS mi, MAX(rsrp) "
+                    "FROM lte_obs "
+                    "WHERE ts >= ? AND ts < ? "
+                    "GROUP BY key, mi",
+                    (t0, t0, now),
+                ):
+                    pci_val, e_val = _parse_lte_contact_key(k)
+                    if pci_val is None or e_val is None:
                         continue
-                    mhz = earfcn_mhz(e)
+                    mhz = earfcn_mhz(e_val)
                     if mhz is None:
                         continue
-                    k = "L:%s:%s" % (pci, e)
-                    pci_val = _parse_lte_pci(pci)
-                    ck = f"c:{pci_val}" if pci_val is not None else None
-                    if ck is not None:
-                        ck_map[k] = ck
-                    mhz_map[k] = mhz
-                    pci_mhz.setdefault(str(pci), set()).add(mhz)
-                    pci_keys.setdefault(str(pci), set()).add(k)
+                    k_norm = f"L:{pci_val}:{e_val}"
+                    ck = f"c:{pci_val}"
+                    ck_map[k_norm] = ck
+                    mhz_map[k_norm] = mhz
+                    pci_mhz.setdefault(str(pci_val), set()).add(mhz)
+                    pci_keys.setdefault(str(pci_val), set()).add(k_norm)
                     all_lte_mhz.add(mhz)
-                    all_lte_keys.add(k)
-                    labels.setdefault(k, "PCI " + str(pci))
-                    mi = int((ts - t0) // 60)
-                    if 0 <= mi < mins:
-                        sig = _parse_lte_dbm(cell.get("rsrp"))
+                    all_lte_keys.add(k_norm)
+                    labels.setdefault(k_norm, "PCI " + str(pci_val))
+                    if mi is None:
+                        continue
+                    try:
+                        mi_i = int(mi)
+                    except (TypeError, ValueError):
+                        continue
+                    if 0 <= mi_i < mins:
+                        sig = _parse_lte_dbm(rsrp)
                         if sig is None:
-                            sig = _parse_lte_dbm(cell.get("rssi"))
-                        if sig is None and ck is not None:
                             hist_d = rows.get(ck)
-                            if hist_d is not None and mi in hist_d:
-                                sig = _parse_lte_dbm(hist_d[mi])
-                        d = rows.setdefault(k, {})
+                            if hist_d is not None and mi_i in hist_d:
+                                sig = _parse_lte_dbm(hist_d[mi_i])
+                        d = rows.setdefault(k_norm, {})
                         if sig is not None:
-                            cur = d.get(mi)
+                            cur = d.get(mi_i)
                             if cur is None or sig > cur:
-                                d[mi] = sig
+                                d[mi_i] = sig
                         else:
-                            d.setdefault(mi, None)
-                    fp = mib_fp(cell.get("mib"))
-                    if fp:
-                        if k in prev_fp and prev_fp[k] != fp:
-                            evts.append({"t": ts, "mhz": mhz, "rule": "CELL_RECONFIG", "layer": "lte",
-                                         "k": k, "detail": "PCI %s EARFCN %s MIB change" % (pci, e)})
-                        prev_fp[k] = fp
+                            d.setdefault(mi_i, None)
+            else:
+                for ts, data in c.execute("select ts,data from cells where ts>=? order by ts", (t0,)):
+                    for cell in _parse_cells_payload(data):
+                        pci = cell.get("pci")
+                        e = cell.get("earfcn")
+                        if pci is None or e is None:
+                            continue
+                        mhz = earfcn_mhz(e)
+                        if mhz is None:
+                            continue
+                        k = "L:%s:%s" % (pci, e)
+                        pci_val = _parse_lte_pci(pci)
+                        ck = f"c:{pci_val}" if pci_val is not None else None
+                        if ck is not None:
+                            ck_map[k] = ck
+                        mhz_map[k] = mhz
+                        pci_mhz.setdefault(str(pci), set()).add(mhz)
+                        pci_keys.setdefault(str(pci), set()).add(k)
+                        all_lte_mhz.add(mhz)
+                        all_lte_keys.add(k)
+                        labels.setdefault(k, "PCI " + str(pci))
+                        mi = int((ts - t0) // 60)
+                        if 0 <= mi < mins:
+                            sig = _parse_lte_dbm(cell.get("rsrp"))
+                            if sig is None:
+                                sig = _parse_lte_dbm(cell.get("rssi"))
+                            if sig is None and ck is not None:
+                                hist_d = rows.get(ck)
+                                if hist_d is not None and mi in hist_d:
+                                    sig = _parse_lte_dbm(hist_d[mi])
+                            d = rows.setdefault(k, {})
+                            if sig is not None:
+                                cur = d.get(mi)
+                                if cur is None or sig > cur:
+                                    d[mi] = sig
+                            else:
+                                d.setdefault(mi, None)
+                        fp = mib_fp(cell.get("mib"))
+                        if fp:
+                            if k in prev_fp and prev_fp[k] != fp:
+                                evts.append({"t": ts, "mhz": mhz, "rule": "CELL_RECONFIG", "layer": "lte",
+                                             "k": k, "detail": "PCI %s EARFCN %s MIB change" % (pci, e)})
+                            prev_fp[k] = fp
             for ts, kind, data in c.execute(
                     "select ts,kind,data from events where ts>=? and ("
                     "kind in ('NEW_BSSID','NEW_CELL','CELL_RECONFIG','WATCHLIST_SEEN','EVIL_TWIN') "
@@ -5870,12 +6066,15 @@ def field_bundle():
     for k, d in rows.items():
         if len(d) < 3 or k not in mhz_map:
             continue
+        is_lte = k.startswith("L:")
         row = "".join(
-            " " if m not in d else (chr(33) if d[m] is None else chr(max(33, min(126, int(d[m]) + 143))))
+            " " if m not in d else (
+                chr(33) if d[m] is None else chr(max(34 if is_lte else 33, min(126, int(d[m]) + 143)))
+            )
             for m in range(mins)
         )
         entry = {"k": k, "mhz": mhz_map[k], "label": labels.get(k, k),
-                 "kind": "lte" if k.startswith("L:") else "wifi", "row": row}
+                 "kind": "lte" if is_lte else "wifi", "row": row}
         if k in ck_map:
             entry["ck"] = ck_map[k]
         keys_out.append(entry)
@@ -7707,9 +7906,47 @@ class H(BaseHTTPRequestHandler):
                         out["facts"] = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
                 elif lte_pci is not None:
                     out["facts"] = _lookup_lte_contact_facts(c, lte_pci, earfcn=lte_earfcn)
-                for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (key,)):
-                    out["hist"].append([round(ts), v])
+                if lte_pci is not None:
+                    try:
+                        if lte_earfcn is not None:
+                            obs_rows = c.execute(
+                                "SELECT ts, rsrp FROM lte_obs "
+                                "WHERE key=? AND rsrp IS NOT NULL ORDER BY ts DESC LIMIT 720",
+                                (f"L:{lte_pci}:{lte_earfcn}",),
+                            ).fetchall()
+                        else:
+                            obs_rows = c.execute(
+                                "SELECT ts, rsrp FROM lte_obs "
+                                "WHERE key>=? AND key<? AND rsrp IS NOT NULL ORDER BY ts DESC LIMIT 720",
+                                (f"L:{lte_pci}:", f"L:{lte_pci};"),
+                            ).fetchall()
+                        for ts, v in obs_rows:
+                            if _valid_finite_ts(ts) and _parse_lte_dbm(v) is not None:
+                                out["hist"].append([round(ts), v])
+                    except sqlite3.OperationalError:
+                        pass
+                if not out["hist"]:
+                    for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (key,)):
+                        out["hist"].append([round(ts), v])
                 out["hist"].reverse()
+                if lte_pci is not None:
+                    try:
+                        phy_rows = c.execute(
+                            "SELECT ts, rssi FROM phy "
+                            "WHERE ts IS NOT NULL AND rssi IS NOT NULL "
+                            "ORDER BY ts DESC LIMIT 720"
+                        ).fetchall()
+                        if phy_rows:
+                            phy_hist = []
+                            for ts, v in reversed(phy_rows):
+                                if _valid_finite_ts(ts) and _parse_lte_dbm(v) is not None:
+                                    phy_hist.append([round(ts), v])
+                            if phy_hist:
+                                out["phy_hist"] = phy_hist
+                                out["phy_hist_scope"] = "modem_wideband"
+                                out["phy_hist_label"] = "MODEM WIDEBAND PHY RSSI (NOT PER-CELL RSRP)"
+                    except sqlite3.OperationalError:
+                        pass
                 if lte_pci is not None:
                     n = c.execute(
                         "SELECT txt FROM notes "
@@ -7741,7 +7978,9 @@ class H(BaseHTTPRequestHandler):
                     w = c.execute("SELECT ts FROM watch WHERE key=?", (key,)).fetchone()
                 if n: out["note"] = n[0]
                 if w: out["watch"] = True
-                out["active_days_7d"] = _count_active_days_7d(c, key)
+                out["active_days_7d"] = _count_active_days_7d(
+                    c, key, lte_pci=lte_pci, lte_earfcn=lte_earfcn
+                )
             return out
         payload_bytes, etag = get_graph_snapshot(
             "contact",

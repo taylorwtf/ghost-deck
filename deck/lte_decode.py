@@ -646,6 +646,12 @@ _RFDB_SCHEMA = (
     f"CREATE TABLE IF NOT EXISTS mib(ts REAL,json TEXT,node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')",
     f"CREATE TABLE IF NOT EXISTS paging(ts REAL,n INTEGER,recs INTEGER,node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')",
     f"CREATE TABLE IF NOT EXISTS cells(ts REAL,sim TEXT,data TEXT,node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')",
+    f"CREATE TABLE IF NOT EXISTS lte_cells(pci INTEGER NOT NULL,earfcn INTEGER NOT NULL,cell_id INTEGER,tac INTEGER,mcc TEXT,mnc TEXT,mib TEXT,rsrp REAL,rssi REAL,first REAL,last REAL,node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}',PRIMARY KEY(pci,earfcn))",
+    "CREATE INDEX IF NOT EXISTS idx_lte_cells_pci_last ON lte_cells(pci, last DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_lte_cells_last ON lte_cells(last)",
+    f"CREATE TABLE IF NOT EXISTS lte_obs(key TEXT NOT NULL,ts REAL NOT NULL,rsrp REAL,node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')",
+    "CREATE INDEX IF NOT EXISTS idx_lte_obs_ts ON lte_obs(ts)",
+    "CREATE INDEX IF NOT EXISTS idx_lte_obs_key_ts ON lte_obs(key, ts)",
 )
 
 def _open_rfdb():
@@ -664,6 +670,193 @@ def _pad_node_rows(rows, expected_cols, default_node_id):
         row if len(row) >= expected_cols else tuple(row) + (default_node_id,)
         for row in rows
     ]
+
+def _valid_lte_pci(raw):
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if 0 <= raw <= 503 else None
+    if isinstance(raw, str) and raw.isascii() and raw.isdigit():
+        val = int(raw)
+        return val if 0 <= val <= 503 else None
+    return None
+
+def _valid_lte_earfcn(raw):
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw >= 0 else None
+    if isinstance(raw, str) and raw.isascii() and raw.isdigit():
+        return int(raw)
+    return None
+
+def _valid_lte_dbm(val):
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    if math.isfinite(val) and -140 <= val <= -20:
+        return float(val)
+    return None
+
+def _norm_plmn_part(val):
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (list, tuple)):
+        parts = []
+        for item in val:
+            if isinstance(item, bool) or not isinstance(item, int):
+                return None
+            parts.append(str(item))
+        return "".join(parts) if parts else None
+    s = str(val).strip()
+    return s if s else None
+
+def _norm_mib_text(val):
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, dict):
+        if not val:
+            return None
+        return json.dumps(val, sort_keys=True, separators=(",", ":"))
+    if isinstance(val, str):
+        s = val.strip()
+        return s if s else None
+    return None
+
+def _norm_int_field(val):
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str) and val.isascii() and val.isdigit():
+        return int(val)
+    return None
+
+def _extract_lte_summary_and_obs(cells_rows):
+    """Extract indexed lte_cells upsert rows and lte_obs rows from padded cells_rows.
+
+    Zero-mock invariant: rsrp is populated ONLY from real per-cell rsrp in [-140, -20],
+    never from wideband PHY RSSI or synthetic defaults; SIM-less rows store NULL rsrp.
+    """
+    summary = {}
+    summary_order = []
+    obs_dedup = {}
+    obs_order = []
+    for row in cells_rows:
+        ts, _sim, data, node_id = row[0], row[1], row[2], row[3]
+        if isinstance(ts, bool) or not isinstance(ts, (int, float)) or not math.isfinite(ts):
+            continue
+        obs_ts = float(ts)
+        try:
+            parsed = json.loads(data) if isinstance(data, (str, bytes, bytearray)) else data
+        except Exception:
+            continue
+        if isinstance(parsed, list):
+            items = parsed
+        elif isinstance(parsed, dict):
+            nested = parsed.get("cells")
+            items = nested if isinstance(nested, list) else [parsed]
+        else:
+            continue
+        for cell in items:
+            if not isinstance(cell, dict):
+                continue
+            pci = _valid_lte_pci(cell.get("pci"))
+            earfcn = _valid_lte_earfcn(cell.get("earfcn"))
+            if pci is None or earfcn is None:
+                continue
+            rsrp = _valid_lte_dbm(cell.get("rsrp"))
+            rssi = _valid_lte_dbm(cell.get("rssi"))
+            raw_cid = cell.get("cell_id") if cell.get("cell_id") is not None else cell.get("ci")
+            cell_id = _norm_int_field(raw_cid)
+            tac = _norm_int_field(cell.get("tac"))
+            mcc = _norm_plmn_part(cell.get("mcc"))
+            mnc = _norm_plmn_part(cell.get("mnc"))
+            mib = _norm_mib_text(cell.get("mib"))
+
+            ckey = (pci, earfcn)
+            prev = summary.get(ckey)
+            if prev is None:
+                summary[ckey] = {
+                    "pci": pci,
+                    "earfcn": earfcn,
+                    "cell_id": cell_id,
+                    "tac": tac,
+                    "mcc": mcc,
+                    "mnc": mnc,
+                    "mib": mib,
+                    "rsrp": rsrp,
+                    "rssi": rssi,
+                    "first": obs_ts,
+                    "last": obs_ts,
+                    "node_id": node_id,
+                }
+                summary_order.append(ckey)
+            else:
+                if obs_ts < prev["first"]:
+                    prev["first"] = obs_ts
+                if obs_ts >= prev["last"]:
+                    prev["last"] = obs_ts
+                    prev["node_id"] = node_id
+                    if cell_id is not None:
+                        prev["cell_id"] = cell_id
+                    if tac is not None:
+                        prev["tac"] = tac
+                    if mcc is not None:
+                        prev["mcc"] = mcc
+                    if mnc is not None:
+                        prev["mnc"] = mnc
+                    if mib is not None:
+                        prev["mib"] = mib
+                    if rsrp is not None:
+                        prev["rsrp"] = rsrp
+                    if rssi is not None:
+                        prev["rssi"] = rssi
+                else:
+                    if prev["cell_id"] is None and cell_id is not None:
+                        prev["cell_id"] = cell_id
+                    if prev["tac"] is None and tac is not None:
+                        prev["tac"] = tac
+                    if prev["mcc"] is None and mcc is not None:
+                        prev["mcc"] = mcc
+                    if prev["mnc"] is None and mnc is not None:
+                        prev["mnc"] = mnc
+                    if prev["mib"] is None and mib is not None:
+                        prev["mib"] = mib
+                    if prev["rsrp"] is None and rsrp is not None:
+                        prev["rsrp"] = rsrp
+                    if prev["rssi"] is None and rssi is not None:
+                        prev["rssi"] = rssi
+
+            obs_key = f"L:{pci}:{earfcn}"
+            okey = (obs_key, obs_ts, node_id)
+            if okey not in obs_dedup:
+                obs_dedup[okey] = rsrp
+                obs_order.append(okey)
+            elif rsrp is not None and (obs_dedup[okey] is None or rsrp > obs_dedup[okey]):
+                obs_dedup[okey] = rsrp
+
+    lte_cell_rows = [
+        (
+            summary[ck]["pci"],
+            summary[ck]["earfcn"],
+            summary[ck]["cell_id"],
+            summary[ck]["tac"],
+            summary[ck]["mcc"],
+            summary[ck]["mnc"],
+            summary[ck]["mib"],
+            summary[ck]["rsrp"],
+            summary[ck]["rssi"],
+            summary[ck]["first"],
+            summary[ck]["last"],
+            summary[ck]["node_id"],
+        )
+        for ck in summary_order
+    ]
+    lte_obs_rows = [
+        (k, ts, obs_dedup[(k, ts, nid)], nid)
+        for (k, ts, nid) in obs_order
+    ]
+    return lte_cell_rows, lte_obs_rows
 
 def _extract_lte_rssi_hist_rows(cells_rows):
     dedup = {}
@@ -684,24 +877,13 @@ def _extract_lte_rssi_hist_rows(cells_rows):
         for cell in items:
             if not isinstance(cell, dict):
                 continue
-            raw_pci = cell.get("pci")
-            if isinstance(raw_pci, bool):
-                continue
-            if isinstance(raw_pci, int):
-                pci = raw_pci if 0 <= raw_pci <= 503 else None
-            elif isinstance(raw_pci, str) and raw_pci.isascii() and raw_pci.isdigit():
-                val = int(raw_pci)
-                pci = val if 0 <= val <= 503 else None
-            else:
-                pci = None
+            pci = _valid_lte_pci(cell.get("pci"))
             if pci is None:
                 continue
             sig = None
             for field in ("rsrp", "rssi"):
-                val = cell.get(field)
-                if isinstance(val, bool) or not isinstance(val, (int, float)):
-                    continue
-                if math.isfinite(val) and -140 <= val <= -20:
+                val = _valid_lte_dbm(cell.get(field))
+                if val is not None:
                     sig = val
                     break
             if sig is None:
@@ -720,6 +902,7 @@ def _flush_rfdb(sib1_rows=(), manifest_rows=(), phy_rows=(),
     default_node_id = get_local_node_id()
     padded_cells_rows = _pad_node_rows(cells_rows, 4, default_node_id)
     rssi_hist_rows = _extract_lte_rssi_hist_rows(padded_cells_rows)
+    lte_cell_rows, lte_obs_rows = _extract_lte_summary_and_obs(padded_cells_rows)
     batches = (
         ("INSERT INTO sib1(ts,pci,earfcn,data,node_id) VALUES(?,?,?,?,?)", _pad_node_rows(sib1_rows, 5, default_node_id)),
         ("INSERT OR REPLACE INTO ring_manifest(path,size,sha,ts,node_id) VALUES(?,?,?,?,?)", _pad_node_rows(manifest_rows, 5, default_node_id)),
@@ -727,6 +910,23 @@ def _flush_rfdb(sib1_rows=(), manifest_rows=(), phy_rows=(),
         ("INSERT INTO mib(ts,json,node_id) VALUES(?,?,?)", _pad_node_rows(mib_rows, 3, default_node_id)),
         ("INSERT INTO paging(ts,n,recs,node_id) VALUES(?,?,?,?)", _pad_node_rows(paging_rows, 4, default_node_id)),
         ("INSERT INTO cells(ts,sim,data,node_id) VALUES(?,?,?,?)", padded_cells_rows),
+        (
+            "INSERT INTO lte_cells(pci,earfcn,cell_id,tac,mcc,mnc,mib,rsrp,rssi,first,last,node_id) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(pci,earfcn) DO UPDATE SET "
+            "cell_id=COALESCE(excluded.cell_id,lte_cells.cell_id),"
+            "tac=COALESCE(excluded.tac,lte_cells.tac),"
+            "mcc=COALESCE(excluded.mcc,lte_cells.mcc),"
+            "mnc=COALESCE(excluded.mnc,lte_cells.mnc),"
+            "mib=COALESCE(excluded.mib,lte_cells.mib),"
+            "rsrp=COALESCE(excluded.rsrp,lte_cells.rsrp),"
+            "rssi=COALESCE(excluded.rssi,lte_cells.rssi),"
+            "first=MIN(COALESCE(lte_cells.first,excluded.first),excluded.first),"
+            "last=MAX(COALESCE(lte_cells.last,excluded.last),excluded.last),"
+            "node_id=excluded.node_id",
+            lte_cell_rows,
+        ),
+        ("INSERT INTO lte_obs(key,ts,rsrp,node_id) VALUES(?,?,?,?)", lte_obs_rows),
     )
     if not any(rows for _, rows in batches) and not rssi_hist_rows:
         return False

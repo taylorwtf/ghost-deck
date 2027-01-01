@@ -5462,5 +5462,200 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
             page.close()
 
 
+class TestIndexedLteFieldAndPhyDrawer(unittest.TestCase):
+    """Tests for indexed lte_obs field_bundle, presence-only LTE rendering, wideband phy_hist drawer, and FNEXT reset."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="ghost_deck_lte_field_")
+        self.db_path = os.path.join(self.tmpdir, "rf.db")
+        self.orig_rfdb = deck_server.RFDB
+        deck_server.RFDB = self.db_path
+
+    def tearDown(self):
+        deck_server.RFDB = self.orig_rfdb
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_field_bundle_reads_indexed_lte_obs_without_scanning_cells_or_synthesizing_minus_45(self):
+        conn = _create_field_db(self.db_path)
+        conn.executescript(
+            """
+            CREATE TABLE lte_cells(
+                pci INTEGER NOT NULL, earfcn INTEGER NOT NULL,
+                cell_id INTEGER, tac INTEGER, mcc TEXT, mnc TEXT, mib TEXT,
+                rsrp REAL, rssi REAL, first REAL, last REAL,
+                PRIMARY KEY(pci, earfcn)
+            );
+            CREATE TABLE lte_obs(key TEXT NOT NULL, ts REAL NOT NULL, rsrp REAL);
+            CREATE INDEX idx_lte_obs_ts ON lte_obs(ts);
+            CREATE INDEX idx_lte_obs_key_ts ON lte_obs(key, ts);
+            """
+        )
+        now = time.time()
+        base_t = now - 600
+        # Decoy legacy cells row must be ignored when lte_obs is populated
+        conn.execute(
+            "INSERT INTO cells VALUES (?,?,?)",
+            (base_t, "ABSENT", json.dumps([{"pci": 499, "earfcn": 5180}])),
+        )
+        conn.execute(
+            "INSERT INTO lte_cells VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (248, 66786, 44123456, 15432, "310", "410", '{"dl_bw":"n100"}', None, None, base_t, base_t + 240),
+        )
+        conn.execute(
+            "INSERT INTO lte_cells VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (101, 5180, None, None, None, None, None, -88.0, None, base_t, base_t + 240),
+        )
+        for idx in range(4):
+            ts = base_t + idx * 60
+            conn.execute("INSERT INTO lte_obs VALUES (?,?,?)", ("L:248:66786", ts, None))
+            conn.execute("INSERT INTO lte_obs VALUES (?,?,?)", ("L:101:5180", ts, -90.0 + idx))
+        conn.commit()
+        conn.close()
+
+        bundle = deck_server.field_bundle()
+        by_key = {item["k"]: item for item in bundle["keys"]}
+        self.assertNotIn("L:499:5180", by_key)
+        self.assertIn("L:248:66786", by_key)
+        self.assertIn("L:101:5180", by_key)
+
+        simless_codes = [ord(ch) for ch in by_key["L:248:66786"]["row"] if ch != " "]
+        self.assertEqual(simless_codes, [33, 33, 33, 33])
+        self.assertNotIn(ord(chr(-45 + 143)), simless_codes)
+
+        measured_dbm = [ord(ch) - 143 for ch in by_key["L:101:5180"]["row"] if ch != " "]
+        self.assertEqual(measured_dbm, [-90, -89, -88, -87])
+
+    @unittest.skipUnless(HAS_PLAYWRIGHT, "playwright not installed")
+    def test_playwright_presence_only_lte_phy_drawer_and_watch_fnext_reset(self):
+        now = int(time.time())
+        mins = 1440
+        row_simless = " " * 1100 + "!" * 340
+        row_measured = " " * 1100 + "S" * 340
+        mock_field = {
+            "t0": now - mins * 60,
+            "t1": now,
+            "mins": mins,
+            "keys": [
+                {"k": "L:248:66786", "ck": "c:248", "kind": "lte", "mhz": 2145.0, "label": "PCI 248", "row": row_simless},
+                {"k": "L:101:5180", "ck": "c:101", "kind": "lte", "mhz": 746.0, "label": "PCI 101", "row": row_measured},
+            ],
+            "evts": [],
+            "watch": [],
+        }
+        mock_contact = {
+            "key": "c:248",
+            "facts": {
+                "pci": 248,
+                "earfcn": 66786,
+                "mhz": 2145.0,
+                "rsrp": None,
+                "rssi": None,
+                "cell_id": 44123456,
+                "tac": 15432,
+                "mcc": "310",
+                "mnc": "410",
+                "mib": {"dl_bw": "n100", "phich": "half"},
+                "first": now - 86400,
+                "last": now - 30,
+            },
+            "hist": [],
+            "phy_hist": [
+                [now - 600, -88],
+                [now - 400, -85],
+                [now - 200, -83],
+                [now - 30, -81],
+            ],
+            "phy_hist_scope": "modem_wideband",
+            "phy_hist_label": "MODEM WIDEBAND PHY RSSI (NOT PER-CELL RSRP)",
+            "note": "",
+            "watch": False,
+            "active_days_7d": 3,
+        }
+
+        handler = functools.partial(_QuietHandler, directory=DECK_DIR)
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            with sync_playwright() as pw:
+                browser = pw.chromium.launch(headless=True, args=["--no-sandbox"])
+                page = browser.new_page(viewport={"width": 1280, "height": 800})
+                try:
+                    def _route_api(route):
+                        url = route.request.url
+                        if "/api/field" in url:
+                            route.fulfill(status=200, content_type="application/json", body=json.dumps(mock_field))
+                        elif "/api/contact" in url:
+                            route.fulfill(status=200, content_type="application/json", body=json.dumps(mock_contact))
+                        elif "/api/action" in url:
+                            mock_contact["watch"] = True
+                            route.fulfill(status=200, content_type="application/json", body=json.dumps({"ok": True}))
+                        elif "/api/meta" in url:
+                            route.fulfill(status=200, content_type="application/json", body=json.dumps({"watch": ["c:248"] if mock_contact["watch"] else [], "occ": {}, "presence_1h": 2}))
+                        else:
+                            route.fulfill(status=200, content_type="application/json", body="{}")
+
+                    page.route("**/api/**", _route_api)
+                    page.goto(f"http://127.0.0.1:{port}/?boot=0", wait_until="domcontentloaded")
+                    page.evaluate("var b=document.getElementById('bootz'); if(b) b.remove(); setView('field');")
+                    page.wait_for_function("() => window.F && F.keys && F.keys.length === 2", timeout=10000)
+
+                    # 1. Presence-only LTE streak pixel differs from measured LTE streak pixel
+                    px = page.evaluate(
+                        """() => {
+                            var ctx = FIMG.getContext('2d');
+                            var y = Math.round(fY(1300));
+                            var xSim = Math.round(fX(2145.0));
+                            var xMea = Math.round(fX(746.0));
+                            return {
+                                sim: Array.from(ctx.getImageData(xSim, y, 1, 1).data),
+                                mea: Array.from(ctx.getImageData(xMea, y, 1, 1).data)
+                            };
+                        }"""
+                    )
+                    self.assertNotEqual(px["sim"][:3], px["mea"][:3])
+                    self.assertGreater(px["sim"][0], 60)
+
+                    # 2. Open LTE drawer -> verifies PCI, MIB, active days, and wideband PHY RSSI label
+                    page.evaluate("openDrawer('L:248:66786');")
+                    page.wait_for_function("() => document.getElementById('drawer').style.display === 'block'", timeout=5000)
+                    drawer_info = page.evaluate(
+                        """() => ({
+                            body: document.getElementById('dwB').textContent,
+                            canvasFallback: document.getElementById('dwC').textContent,
+                            fnextBefore: FNEXT,
+                            watchBefore: F.watch.slice()
+                        })"""
+                    )
+                    self.assertIn("248", drawer_info["body"])
+                    self.assertIn("44123456", drawer_info["body"])
+                    self.assertIn("310/410", drawer_info["body"])
+                    self.assertIn("dl_bw:n100", drawer_info["body"])
+                    self.assertIn("3 / 7", drawer_info["body"])
+                    self.assertIn("wideband PHY RSSI", drawer_info["canvasFallback"])
+                    self.assertGreater(drawer_info["fnextBefore"], 0)
+
+                    # 3. Toggle WATCH * -> immediately syncs F.watch, resets FNEXT=0, and populates F_WATCH_PTS
+                    page.click("#dwS")
+                    page.wait_for_function("() => document.getElementById('dwS').textContent === 'UNWATCH'", timeout=5000)
+                    after_watch = page.evaluate(
+                        """() => ({
+                            fwatch: F.watch.slice(),
+                            fnext: FNEXT,
+                            watchPts: F_WATCH_PTS.length
+                        })"""
+                    )
+                    self.assertIn("c:248", after_watch["fwatch"])
+                    self.assertEqual(after_watch["fnext"], 0)
+                    self.assertEqual(after_watch["watchPts"], 1)
+                finally:
+                    page.close()
+                    browser.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()

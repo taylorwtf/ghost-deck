@@ -65,6 +65,7 @@ def _parse_max_bytes_env(name, default):
 RF_DB_MAX_BYTES = _parse_max_bytes_env("DECK_RF_DB_MAX_BYTES", _DEFAULT_RF_DB_MAX_BYTES)
 TABLE_RETENTION_S = {
     "rssi_hist": RETENTION_S,
+    "lte_obs": RETENTION_S,
     "events": 30 * 86400,
     "cells": RETENTION_S,
     "phy": RETENTION_S,
@@ -81,6 +82,7 @@ TABLE_TS_COL = {
 WIFI_MIN_RECENCY_S = 24 * 3600
 TABLE_SIZE_CAP_TIER = {
     "rssi_hist": 0,
+    "lte_obs": 0,
     "events": 0,
     "cells": 0,
     "phy": 0,
@@ -94,7 +96,7 @@ TABLE_SIZE_CAP_TIER = {
 TABLE_MIN_RECENCY_S = {
     "wifi": WIFI_MIN_RECENCY_S,
 }
-LAZY_LTE_TABLES = ("phy", "sib1", "mib", "paging", "ring_manifest")
+LAZY_LTE_TABLES = ("phy", "sib1", "mib", "paging", "ring_manifest", "lte_obs")
 
 def log(*a): print("[collector]", *a, flush=True)
 

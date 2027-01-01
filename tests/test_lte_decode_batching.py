@@ -226,7 +226,7 @@ class TestLteDecodeBatching(unittest.TestCase):
         tables_via_executemany = {sql.split()[2].split("(")[0] if "OR REPLACE" not in sql else sql.split()[4].split("(")[0] for sql, _ in spy.executemany_calls}
         self.assertEqual(
             tables_via_executemany,
-            {"sib1", "ring_manifest", "phy", "mib", "paging", "cells"},
+            {"sib1", "ring_manifest", "phy", "mib", "paging", "cells", "lte_cells", "lte_obs"},
         )
 
         # Verify actual committed rows in SQLite
