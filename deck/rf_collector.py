@@ -23,14 +23,16 @@ except ImportError:  # pragma: no cover - package import path
         table_has_column,
     )
 try:
-    from deck.lab.wifi_sockets import (
+    from deck.wifi_sockets import (
         DEFAULT_WPA_SOCK_CANDIDATES,
         resolve_wpa_socket,
+        wpa_client_socket_dir,
     )
 except ImportError:  # pragma: no cover - direct script execution inside chroot
-    from lab.wifi_sockets import (
+    from wifi_sockets import (
         DEFAULT_WPA_SOCK_CANDIDATES,
         resolve_wpa_socket,
+        wpa_client_socket_dir,
     )
 try:
     from lab.runtime import MIN_SYNCED_EPOCH_S, prune_sqlite_tables
@@ -214,7 +216,7 @@ def wpa(cmd):
         return "ERR no wpa socket"
     s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
     # client socket must live where uid 1010 (supplicant) can write replies
-    tmp = os.path.join(os.path.dirname(resolved_sock), "wpc_%d" % os.getpid())
+    tmp = os.path.join(wpa_client_socket_dir(resolved_sock), "wpc_%d" % os.getpid())
     try:
         try: os.unlink(tmp)
         except OSError: pass

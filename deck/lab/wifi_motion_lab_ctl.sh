@@ -209,7 +209,8 @@ check_wifi_motion_lab_target() {
     "$_lab_dir/validation.py" \
     "$_lab_dir/terminal_layout.py" \
     "$_lab_dir/wifi_sockets.py" \
-    "$_deck_dir/terminal_layout.py"
+    "$_deck_dir/terminal_layout.py" \
+    "$_deck_dir/wifi_sockets.py"
   do
     if ! verify_trusted_script "$_lab_mod" "$_target_uid"; then
       return 1

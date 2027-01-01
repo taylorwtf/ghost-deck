@@ -1784,6 +1784,29 @@ prep() {
     fi
   fi
 
+  # 4c. Read-only post-mount verification of chroot Wi-Fi socket availability
+  _wifi_any_mounted=0
+  _wifi_mounted_list=""
+  if is_mounted "$_wifi_vendor_dst"; then
+    _wifi_any_mounted=1
+    _wifi_mounted_list="$_wifi_vendor_dst"
+  fi
+  if is_mounted "$_wifi_dst"; then
+    _wifi_any_mounted=1
+    if [ -n "$_wifi_mounted_list" ]; then
+      if [ "$_wifi_dst" != "$_wifi_vendor_dst" ]; then
+        _wifi_mounted_list="$_wifi_mounted_list,$_wifi_dst"
+      fi
+    else
+      _wifi_mounted_list="$_wifi_dst"
+    fi
+  fi
+  if [ "$_wifi_any_mounted" -eq 1 ]; then
+    boot_log "[BOOT] INFO wifi_sockets_mount status=OK mounted=$_wifi_mounted_list"
+  else
+    boot_log "[BOOT] WARN wifi_sockets_mount status=MISSING vendor_dst=$_wifi_vendor_dst canonical_dst=$_wifi_dst (continuing boot; rf_collector will use fallback sources until sockets appear)"
+  fi
+
   # 5. /system bind (optional; rf_collector dumpsys fallback needs it)
   if ! is_mounted "$CH/system"; then
     mkdir -p "$CH/system" 2>/dev/null

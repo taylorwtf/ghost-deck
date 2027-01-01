@@ -284,6 +284,7 @@ def check_wifi_motion_lab_target(lab_script, expected_uid=0):
         os.path.join(lab_dir, "terminal_layout.py"),
         os.path.join(lab_dir, "wifi_sockets.py"),
         os.path.join(deck_dir, "terminal_layout.py"),
+        os.path.join(deck_dir, "wifi_sockets.py"),
     ):
         ok, err = verify_trusted_script(mod_path, expected_uid=expected_uid)
         if not ok:

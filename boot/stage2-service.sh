@@ -573,6 +573,25 @@ _s2_check_mount_target_not_symlink() {
   return 0
 }
 
+_s2_is_mounted() {
+  _s2im_target="${1:-}"
+  _s2im_mounts="${2:-${PROC_MOUNTS:-/proc/mounts}}"
+  [ -n "$_s2im_target" ] || return 1
+  if [ "${_s2_lib_loaded:-0}" -eq 1 ]; then
+    is_mounted "$_s2im_target" "$_s2im_mounts"
+    return $?
+  fi
+  [ -r "$_s2im_mounts" ] || return 1
+  _s2im_mnt=""
+  while IFS=' 	' read -r _s2im_src _s2im_mnt _s2im_rest || [ -n "${_s2im_mnt:-}" ]; do
+    if [ "${_s2im_mnt:-}" = "$_s2im_target" ]; then
+      return 0
+    fi
+    _s2im_mnt=""
+  done < "$_s2im_mounts"
+  return 1
+}
+
 _s2_prepare_stage2_log() {
   TRUST_ERR=""
   if [ -z "$STAGE2_LOG" ]; then
@@ -1240,6 +1259,29 @@ stage2_main() {
           fi
         fi
       fi
+    fi
+
+    # Read-only post-mount verification of chroot Wi-Fi socket availability
+    _s2_wifi_any_mounted=0
+    _s2_wifi_mounted_list=""
+    if _s2_is_mounted "$WIFI_SOCKETS_VENDOR_DST"; then
+      _s2_wifi_any_mounted=1
+      _s2_wifi_mounted_list="$WIFI_SOCKETS_VENDOR_DST"
+    fi
+    if _s2_is_mounted "$WIFI_SOCKETS_DST"; then
+      _s2_wifi_any_mounted=1
+      if [ -n "$_s2_wifi_mounted_list" ]; then
+        if [ "$WIFI_SOCKETS_DST" != "$WIFI_SOCKETS_VENDOR_DST" ]; then
+          _s2_wifi_mounted_list="$_s2_wifi_mounted_list,$WIFI_SOCKETS_DST"
+        fi
+      else
+        _s2_wifi_mounted_list="$WIFI_SOCKETS_DST"
+      fi
+    fi
+    if [ "$_s2_wifi_any_mounted" -eq 1 ]; then
+      stage2_log "[STAGE2] INFO: wifi_sockets_mount status=OK mounted=$_s2_wifi_mounted_list"
+    else
+      stage2_log "[STAGE2] WARN: wifi_sockets_mount status=MISSING vendor_dst=$WIFI_SOCKETS_VENDOR_DST canonical_dst=$WIFI_SOCKETS_DST (continuing startup; rf_collector will use fallback sources until sockets appear)"
     fi
   fi
 
