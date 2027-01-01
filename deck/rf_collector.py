@@ -13,6 +13,7 @@ try:
         ensure_rssi_hist_keys,
         get_local_node_id,
         migrate_rfdb_node_provenance,
+        table_exists,
         table_has_column,
     )
 except ImportError:  # pragma: no cover - package import path
@@ -20,6 +21,7 @@ except ImportError:  # pragma: no cover - package import path
         ensure_rssi_hist_keys,
         get_local_node_id,
         migrate_rfdb_node_provenance,
+        table_exists,
         table_has_column,
     )
 try:
@@ -151,6 +153,189 @@ def _migrate_watch_and_notes_uniqueness(conn):
         raise
 
 
+_BSSID_LOWERCASE_MIGRATION_VERSION = 1
+
+
+def _wifi_merge_rank(row, bssid_norm):
+    # row: (rowid, bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last)
+    rowid, bssid, _ssid, _chan, _mhz, _rssi, _cipher, _vendor, _first, last = row
+    has_last = 1 if isinstance(last, (int, float)) and not isinstance(last, bool) and math.isfinite(last) else 0
+    last_val = float(last) if has_last else 0.0
+    is_canon = 1 if bssid == bssid_norm else 0
+    return (has_last, last_val, is_canon, rowid)
+
+
+def _watch_merge_rank(row, canon_key):
+    # row: (rowid, key, ts)
+    rowid, key, ts = row
+    has_ts = 1 if isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts) else 0
+    ts_val = float(ts) if has_ts else 0.0
+    is_canon = 1 if key == canon_key else 0
+    return (has_ts, ts_val, is_canon, rowid)
+
+
+def _migrate_wifi_bssid_lowercase(conn):
+    """Idempotently lowercase and merge legacy uppercase Wi-Fi BSSIDs and w: keys."""
+    cur_ver = conn.execute("PRAGMA user_version").fetchone()[0]
+    if cur_ver >= _BSSID_LOWERCASE_MIGRATION_VERSION:
+        return False
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        # 1. wifi: merge case-colliding rows per (node_id, LOWER(TRIM(bssid)))
+        if table_exists(conn, "wifi"):
+            has_node = table_has_column(conn, "wifi", "node_id")
+            if has_node:
+                dirty_groups = conn.execute(
+                    "SELECT DISTINCT node_id, LOWER(TRIM(bssid)) FROM wifi "
+                    "WHERE bssid IS NOT NULL AND TRIM(bssid) != '' AND bssid != LOWER(TRIM(bssid))"
+                ).fetchall()
+                for nid, bssid_norm in dirty_groups:
+                    rows = conn.execute(
+                        "SELECT rowid, bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last "
+                        "FROM wifi WHERE node_id IS ? AND LOWER(TRIM(bssid)) = ?",
+                        (nid, bssid_norm),
+                    ).fetchall()
+                    if not rows:
+                        continue
+                    best = max(rows, key=lambda r: _wifi_merge_rank(r, bssid_norm))
+                    firsts = [
+                        r[8] for r in rows
+                        if isinstance(r[8], (int, float)) and not isinstance(r[8], bool) and math.isfinite(r[8])
+                    ]
+                    lasts = [
+                        r[9] for r in rows
+                        if isinstance(r[9], (int, float)) and not isinstance(r[9], bool) and math.isfinite(r[9])
+                    ]
+                    min_first = min(firsts) if firsts else best[8]
+                    max_last = max(lasts) if lasts else best[9]
+                    rowids = [r[0] for r in rows]
+                    ph = ",".join("?" * len(rowids))
+                    conn.execute(f"DELETE FROM wifi WHERE rowid IN ({ph})", rowids)
+                    conn.execute(
+                        "INSERT INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last,node_id) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        (bssid_norm, best[2], best[3], best[4], best[5], best[6], best[7], min_first, max_last, nid),
+                    )
+            else:
+                dirty_groups = conn.execute(
+                    "SELECT DISTINCT LOWER(TRIM(bssid)) FROM wifi "
+                    "WHERE bssid IS NOT NULL AND TRIM(bssid) != '' AND bssid != LOWER(TRIM(bssid))"
+                ).fetchall()
+                for (bssid_norm,) in dirty_groups:
+                    rows = conn.execute(
+                        "SELECT rowid, bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last "
+                        "FROM wifi WHERE LOWER(TRIM(bssid)) = ?",
+                        (bssid_norm,),
+                    ).fetchall()
+                    if not rows:
+                        continue
+                    best = max(rows, key=lambda r: _wifi_merge_rank(r, bssid_norm))
+                    firsts = [
+                        r[8] for r in rows
+                        if isinstance(r[8], (int, float)) and not isinstance(r[8], bool) and math.isfinite(r[8])
+                    ]
+                    lasts = [
+                        r[9] for r in rows
+                        if isinstance(r[9], (int, float)) and not isinstance(r[9], bool) and math.isfinite(r[9])
+                    ]
+                    min_first = min(firsts) if firsts else best[8]
+                    max_last = max(lasts) if lasts else best[9]
+                    rowids = [r[0] for r in rows]
+                    ph = ",".join("?" * len(rowids))
+                    conn.execute(f"DELETE FROM wifi WHERE rowid IN ({ph})", rowids)
+                    conn.execute(
+                        "INSERT INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last) "
+                        "VALUES(?,?,?,?,?,?,?,?,?)",
+                        (bssid_norm, best[2], best[3], best[4], best[5], best[6], best[7], min_first, max_last),
+                    )
+
+        # 2. watch: merge case-colliding w: keys by keeping newest ts
+        if table_exists(conn, "watch"):
+            dirty_watch = conn.execute(
+                "SELECT DISTINCT ('w:' || LOWER(TRIM(SUBSTR(TRIM(key), 3)))) FROM watch "
+                "WHERE key IS NOT NULL AND SUBSTR(TRIM(key), 1, 2) = 'w:' "
+                "AND key != ('w:' || LOWER(TRIM(SUBSTR(TRIM(key), 3))))"
+            ).fetchall()
+            for (canon_key,) in dirty_watch:
+                rows = conn.execute(
+                    "SELECT rowid, key, ts FROM watch "
+                    "WHERE key IS NOT NULL AND SUBSTR(TRIM(key), 1, 2) = 'w:' "
+                    "AND ('w:' || LOWER(TRIM(SUBSTR(TRIM(key), 3)))) = ?",
+                    (canon_key,),
+                ).fetchall()
+                if not rows:
+                    continue
+                best = max(rows, key=lambda r: _watch_merge_rank(r, canon_key))
+                rowids = [r[0] for r in rows]
+                ph = ",".join("?" * len(rowids))
+                conn.execute(f"DELETE FROM watch WHERE rowid IN ({ph})", rowids)
+                conn.execute("INSERT INTO watch(key, ts) VALUES(?, ?)", (canon_key, best[2]))
+
+        # 3. notes: merge case-colliding w: keys by keeping most recent non-empty note
+        if table_exists(conn, "notes"):
+            dirty_notes = conn.execute(
+                "SELECT DISTINCT ('w:' || LOWER(TRIM(SUBSTR(TRIM(key), 3)))) FROM notes "
+                "WHERE key IS NOT NULL AND SUBSTR(TRIM(key), 1, 2) = 'w:' "
+                "AND key != ('w:' || LOWER(TRIM(SUBSTR(TRIM(key), 3))))"
+            ).fetchall()
+            for (canon_key,) in dirty_notes:
+                rows = conn.execute(
+                    "SELECT rowid, key, txt FROM notes "
+                    "WHERE key IS NOT NULL AND SUBSTR(TRIM(key), 1, 2) = 'w:' "
+                    "AND ('w:' || LOWER(TRIM(SUBSTR(TRIM(key), 3)))) = ?",
+                    (canon_key,),
+                ).fetchall()
+                if not rows:
+                    continue
+                non_empty = [r for r in rows if isinstance(r[2], str) and r[2].strip() != ""]
+                best = max(non_empty, key=lambda r: r[0]) if non_empty else max(rows, key=lambda r: r[0])
+                rowids = [r[0] for r in rows]
+                ph = ",".join("?" * len(rowids))
+                conn.execute(f"DELETE FROM notes WHERE rowid IN ({ph})", rowids)
+                conn.execute("INSERT INTO notes(key, txt) VALUES(?, ?)", (canon_key, best[2]))
+
+        # 4. rssi_hist: lowercase w: keys only, leaving non-Wi-Fi keys (L:..., c:...) untouched
+        if table_exists(conn, "rssi_hist"):
+            conn.execute(
+                "UPDATE rssi_hist "
+                "SET key = ('w:' || LOWER(TRIM(SUBSTR(TRIM(key), 3)))) "
+                "WHERE key IS NOT NULL AND SUBSTR(TRIM(key), 1, 2) = 'w:' "
+                "AND key != ('w:' || LOWER(TRIM(SUBSTR(TRIM(key), 3))))"
+            )
+
+        # 5. rssi_hist_keys: merge case-colliding w: keys per (node_id, canonical_key)
+        if table_exists(conn, "rssi_hist_keys"):
+            dirty_hk = conn.execute(
+                "SELECT DISTINCT node_id, ('w:' || LOWER(TRIM(SUBSTR(TRIM(key), 3)))) FROM rssi_hist_keys "
+                "WHERE key IS NOT NULL AND SUBSTR(TRIM(key), 1, 2) = 'w:' "
+                "AND key != ('w:' || LOWER(TRIM(SUBSTR(TRIM(key), 3))))"
+            ).fetchall()
+            for nid, canon_key in dirty_hk:
+                rows = conn.execute(
+                    "SELECT rowid, last_ts FROM rssi_hist_keys "
+                    "WHERE node_id IS ? AND key IS NOT NULL AND SUBSTR(TRIM(key), 1, 2) = 'w:' "
+                    "AND ('w:' || LOWER(TRIM(SUBSTR(TRIM(key), 3)))) = ?",
+                    (nid, canon_key),
+                ).fetchall()
+                if not rows:
+                    continue
+                max_last_ts = max(r[1] for r in rows)
+                rowids = [r[0] for r in rows]
+                ph = ",".join("?" * len(rowids))
+                conn.execute(f"DELETE FROM rssi_hist_keys WHERE rowid IN ({ph})", rowids)
+                conn.execute(
+                    "INSERT INTO rssi_hist_keys(node_id, key, last_ts) VALUES(?, ?, ?)",
+                    (nid, canon_key, max_last_ts),
+                )
+
+        conn.execute(f"PRAGMA user_version = {_BSSID_LOWERCASE_MIGRATION_VERSION}")
+        conn.commit()
+        return True
+    except Exception:
+        conn.rollback()
+        raise
+
+
 def db_init():
     node_id = get_local_node_id()
     c = sqlite3.connect(DB, timeout=15)
@@ -182,6 +367,7 @@ def db_init():
     migrate_rfdb_node_provenance(c, default_node_id=node_id)
     ensure_rssi_hist_keys(c)
     _migrate_watch_and_notes_uniqueness(c)
+    _migrate_wifi_bssid_lowercase(c)
     c.commit()
     return c
 

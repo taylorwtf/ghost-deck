@@ -3829,12 +3829,22 @@ def query_hists(conn, mins=40, now=None, node_id=None):
         else:
             raise
     out = {}
-    for k, ts, v in cur:
+    seen_raw = {}
+    merged_keys = set()
+    for raw_k, ts, v in cur:
+        k = raw_k
+        if isinstance(k, str) and k.strip().startswith("w:"):
+            k = "w:" + k.strip()[2:].strip().lower()
         pts = out.get(k)
         if pts is None:
             out[k] = [[round(ts), v]]
+            seen_raw[k] = raw_k
         else:
+            if seen_raw[k] != raw_k:
+                merged_keys.add(k)
             pts.append([round(ts), v])
+    for k in merged_keys:
+        out[k].sort(key=lambda pt: pt[0])
     return out
 
 
@@ -5417,6 +5427,8 @@ def insights_bundle():
                 or not isinstance(peak_pack, str)
             ):
                 continue
+            if isinstance(key, str) and key.strip().startswith("w:"):
+                key = "w:" + key.strip()[2:].strip().lower()
             try:
                 h_i = int(h)
                 min_ts_f = float(min_ts)
@@ -5498,7 +5510,15 @@ def insights_bundle():
         names = {}
         try:
             for b, nm, m in c.execute("SELECT bssid,ssid,mhz FROM wifi"):
-                names["w:" + b] = nm or "<hidden>"
+                if not b:
+                    continue
+                b_norm = str(b).strip().lower()
+                if not b_norm:
+                    continue
+                wkey = "w:" + b_norm
+                val = nm or "<hidden>"
+                if wkey not in names or b == b_norm or names[wkey] == "<hidden>":
+                    names[wkey] = val
         except Exception:
             pass
         notes = {}
@@ -7704,7 +7724,10 @@ class H(BaseHTTPRequestHandler):
                         (key[2:].lower(),),
                     ).fetchone()
                     if r:
-                        out["facts"] = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
+                        facts = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
+                        if isinstance(facts.get("bssid"), str):
+                            facts["bssid"] = facts["bssid"].strip().lower()
+                        out["facts"] = facts
                 elif lte_pci is not None:
                     out["facts"] = _lookup_lte_contact_facts(c, lte_pci, earfcn=lte_earfcn)
                 for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (key,)):
