@@ -289,6 +289,62 @@ class TestRfWatchdog(unittest.TestCase):
         self.assertEqual(self._fetch_events("CIPHER_OPEN"), [])
         self.assertEqual(base["ssid_bss"], {})
 
+    def test_sentinel_bssids_and_unknown_ssid_skipped_for_baseline_evil_twin_and_ciphers(self):
+        now_ts = time.time()
+        self._insert_wifi([
+            ("00:00:00:00:00:00", "MyLabAP", 36, 5180, -55, "OPEN", "", now_ts, now_ts),
+            ("02:00:00:00:00:00", "MyLabAP", 36, 5180, -55, "?", "", now_ts, now_ts),
+            ("aa:bb:cc:11:22:33", "MyLabAP", 36, 5180, -52, "?", "LabVendor", now_ts, now_ts),
+            ("dd:00:00:00:00:01", "<unknown ssid>", 1, 2412, -60, "OPEN", "", now_ts, now_ts),
+            ("dd:00:00:00:00:02", '"<UNKNOWN SSID>"', 6, 2437, -60, "WPA-PSK", "", now_ts, now_ts),
+        ])
+
+        # Also pre-seed legacy sentinel BSSID in ssid_bss to verify legacy baselines do not fire EVIL_TWIN.
+        base = {
+            "bssids": {},
+            "ssid_bss": {
+                "MyLabAP": {"02:00:00:00:00:00": 5180},
+            },
+        }
+        base, alerts, _ = rf_watchdog.run_cycle(base, [], dirty=False)
+
+        self.assertEqual(list(base["bssids"].keys()), ["aa:bb:cc:11:22:33"])
+        self.assertNotIn("00:00:00:00:00:00", base["bssids"])
+        self.assertNotIn("02:00:00:00:00:00", base["bssids"])
+        self.assertNotIn("dd:00:00:00:00:01", base["bssids"])
+        self.assertNotIn("dd:00:00:00:00:02", base["bssids"])
+        self.assertEqual(
+            [e[3] for e in self._fetch_events("NEW_BSSID")],
+            ["aa:bb:cc:11:22:33"],
+        )
+        self.assertEqual([a for a in alerts if a.get("rule") == "EVIL_TWIN"], [])
+        self.assertEqual(self._fetch_events("EVIL_TWIN"), [])
+        self.assertEqual(self._fetch_events("CIPHER_?"), [])
+        self.assertEqual(self._fetch_events("CIPHER_OPEN"), [])
+        self.assertEqual(self._fetch_events("CIPHER_WPA-PSK"), [])
+
+    def test_unknown_cipher_does_not_emit_event_while_open_and_wpa_psk_still_do(self):
+        now_ts = time.time()
+        self._insert_wifi([
+            ("aa:bb:cc:22:00:01", "DumpsysNet", 36, 5180, -54, "?", "V", now_ts, now_ts),
+            ("aa:bb:cc:22:00:02", "OpenNet", 1, 2412, -58, "OPEN", "V", now_ts, now_ts),
+            ("aa:bb:cc:22:00:03", "LegacyWpaNet", 6, 2437, -61, "WPA-PSK", "V", now_ts, now_ts),
+        ])
+
+        base = {"bssids": {}, "ssid_bss": {}}
+        base, alerts, _ = rf_watchdog.run_cycle(base, [], dirty=False)
+
+        self.assertEqual(self._fetch_events("CIPHER_?"), [])
+        self.assertEqual(
+            [e[3] for e in self._fetch_events("CIPHER_OPEN")],
+            ["OpenNet aa:bb:cc:22:00:02"],
+        )
+        self.assertEqual(
+            [e[3] for e in self._fetch_events("CIPHER_WPA-PSK")],
+            ["LegacyWpaNet aa:bb:cc:22:00:03"],
+        )
+        self.assertNotIn("aa:bb:cc:22:00:01|?", base.get("cipher_evt", {}))
+
     def test_evil_twin_suppresses_stale_and_missing_wifi_rows(self):
         now_ts = time.time()
         stale_ts = now_ts - (7 * 86400)

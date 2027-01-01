@@ -43,16 +43,28 @@ LOOP_BACKOFF_BASE = 5.0
 LOOP_BACKOFF_MAX = 60.0
 EVIL_TWIN_RECENCY_S = 300
 IGNORED_SSIDS = frozenset({"<hidden>", "<unknown ssid>"})
+SENTINEL_BSSIDS = frozenset({"00:00:00:00:00:00", "02:00:00:00:00:00"})
 _hb = 0
 
 
-def _is_named_ssid(ssid):
+def _normalize_ssid(ssid):
     if not ssid:
-        return False
+        return ""
     norm = str(ssid).strip()
     if len(norm) >= 2 and norm[0] == '"' and norm[-1] == '"':
         norm = norm[1:-1].strip()
+    return norm
+
+
+def _is_named_ssid(ssid):
+    norm = _normalize_ssid(ssid)
     return bool(norm) and norm.lower() not in IGNORED_SSIDS
+
+
+def _is_sentinel_wifi_row(bssid, ssid):
+    if isinstance(bssid, str) and bssid.strip().lower() in SENTINEL_BSSIDS:
+        return True
+    return _normalize_ssid(ssid).lower() == "<unknown ssid>"
 
 
 def _valid_earfcn(val):
@@ -541,6 +553,8 @@ def run_cycle(base, alerts, dirty=False):
             pass
 
         for bssid, ssid, mhz, rssi, cipher, last in rows:
+            if _is_sentinel_wifi_row(bssid, ssid):
+                continue
             if bssid not in next_base["bssids"]:
                 next_base["bssids"][bssid] = {"ssid": ssid, "first": last}
                 next_dirty = True
@@ -558,7 +572,13 @@ def run_cycle(base, alerts, dirty=False):
                     next_dirty = True
                 if last is not None and (ts - last) < EVIL_TWIN_RECENCY_S:
                     for b2, m2 in ssid_map.items():
-                        if b2 == bssid or m2 is None or mhz is None or abs(m2 - mhz) > 25:
+                        if (
+                            b2 == bssid
+                            or (isinstance(b2, str) and b2.strip().lower() in SENTINEL_BSSIDS)
+                            or m2 is None
+                            or mhz is None
+                            or abs(m2 - mhz) > 25
+                        ):
                             continue
                         b2_last = wifi_last.get(b2)
                         if b2_last is None or (ts - b2_last) >= EVIL_TWIN_RECENCY_S:
@@ -574,7 +594,7 @@ def run_cycle(base, alerts, dirty=False):
                 if ssid_map.get(bssid) != mhz:
                     ssid_map[bssid] = mhz
                     next_dirty = True
-            if cipher in ("OPEN", "WPA-PSK", "?") and _is_named_ssid(ssid):
+            if cipher in ("OPEN", "WPA-PSK") and _is_named_ssid(ssid):
                 _day = int(ts // 86400)
                 _ce = next_base.get("cipher_evt")
                 if not isinstance(_ce, dict) or _ce.get(bssid + "|" + cipher) != _day:
