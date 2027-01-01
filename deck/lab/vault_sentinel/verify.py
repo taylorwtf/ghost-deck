@@ -3,7 +3,8 @@
 
 Checks both:
 1. Hash-chain continuity & HMAC-SHA256 signatures across every row of
-   ``vault_ledger.jsonl`` using the offline ``/dev/hwrng``-seeded key.
+   ``vault_ledger.db`` (or legacy ``vault_ledger.jsonl``) using the offline
+   ``/dev/hwrng``-seeded key.
 2. Live ring segment files (strict path confinement, no symlinks, size match,
    and streaming SHA-256 digest match).
 
@@ -18,6 +19,7 @@ import hashlib
 import hmac
 import json
 import os
+import sqlite3
 import stat
 import sys
 import tempfile
@@ -41,6 +43,7 @@ from deck.lab.vault_sentinel import (
     DEFAULT_USB_STATE_PATH,
     HWRNG_KEY_BYTES,
     LEDGER_GENESIS_HASH,
+    LEGACY_LEDGER_JSONL_NAME,
     VAULT_HASH_CHUNK_SIZE,
     VAULT_MAX_FILE_BYTES,
 )
@@ -54,6 +57,9 @@ from deck.lab.vault_sentinel.vault_ledger import (
     CHECKPOINT_CORE_FIELDS,
     CHECKPOINT_ROW_TYPE,
     KEY_ALGORITHM,
+    LedgerCorruptionError,
+    SQLITE_LEDGER_COLUMNS,
+    SQLITE_LEDGER_TABLE,
     _is_usb_ring_dir,
     _is_valid_vault_name,
     _safe_compare_ascii_digest,
@@ -63,6 +69,9 @@ from deck.lab.vault_sentinel.vault_ledger import (
     discover_ledger_epochs,
     discover_ledger_epochs_strict,
     hash_confined_ring_file,
+    open_sqlite_ledger_readonly,
+    validate_sqlite_ledger_paths,
+    validate_sqlite_ledger_schema,
 )
 
 CORE_FIELDS = (
@@ -304,6 +313,395 @@ def _load_evicted_usb_files(
     )
 
 
+_SQLITE_MAGIC = b"SQLite format 3\x00"
+
+
+def _is_sqlite_ledger_path(ledger_path: Path) -> bool:
+    """Return True if ``ledger_path`` should be verified as a SQLite database."""
+    suffix = ledger_path.suffix.lower()
+    if suffix == ".jsonl":
+        return False
+    if suffix in (".db", ".sqlite", ".sqlite3"):
+        return True
+    try:
+        with open_regular_readonly(ledger_path, binary=True) as fh:
+            return fh.read(len(_SQLITE_MAGIC)) == _SQLITE_MAGIC
+    except OSError:
+        return False
+
+
+def _verify_sqlite_ledger_and_files(
+    l_path: Path,
+    *,
+    key_bytes: bytes,
+    key_id: str,
+    ring_dirs: Sequence[Union[str, Path]],
+    max_file_bytes: int,
+    check_files: bool,
+    usb_state_path: Optional[Union[str, Path]],
+    usb_eviction_key_path: Optional[Union[str, Path]],
+) -> Dict[str, Any]:
+    """Verify a SQLite WAL ``vault_ledger.db`` strictly in read-only URI mode."""
+    errors: List[Dict[str, Any]] = []
+    try:
+        validate_sqlite_ledger_paths(l_path, allow_missing=False)
+    except LedgerCorruptionError as exc:
+        errors.append(
+            {
+                "file": exc.file_name or l_path.name,
+                "line": exc.line,
+                "err": exc.err,
+                "detail": str(exc),
+            }
+        )
+        return {
+            "ts": utc_iso(),
+            "passed": False,
+            "verified_count": 0,
+            "live_verified_count": 0,
+            "evicted_count": 0,
+            "verified_checkpoints": 0,
+            "epochs_verified": 0,
+            "total_rows": 0,
+            "key_id": key_id,
+            "head_chain_hash": LEDGER_GENESIS_HASH,
+            "errors": errors,
+            "synthetic_records": 0,
+        }
+
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        conn = open_sqlite_ledger_readonly(l_path)
+        validate_sqlite_ledger_schema(conn, l_path.name, require_triggers=False)
+        cols_sql = ", ".join(SQLITE_LEDGER_COLUMNS)
+        db_rows = conn.execute(
+            f"SELECT {cols_sql} FROM {SQLITE_LEDGER_TABLE} ORDER BY seq ASC"
+        ).fetchall()
+    except LedgerCorruptionError as exc:
+        errors.append(
+            {
+                "file": exc.file_name or l_path.name,
+                "line": exc.line,
+                "err": exc.err,
+                "detail": str(exc),
+            }
+        )
+        return {
+            "ts": utc_iso(),
+            "passed": False,
+            "verified_count": 0,
+            "live_verified_count": 0,
+            "evicted_count": 0,
+            "verified_checkpoints": 0,
+            "epochs_verified": 0,
+            "total_rows": 0,
+            "key_id": key_id,
+            "head_chain_hash": LEDGER_GENESIS_HASH,
+            "errors": errors,
+            "synthetic_records": 0,
+        }
+    except sqlite3.Error as exc:
+        errors.append(
+            {
+                "file": l_path.name,
+                "line": 0,
+                "err": "sqlite_error",
+                "detail": str(exc),
+            }
+        )
+        return {
+            "ts": utc_iso(),
+            "passed": False,
+            "verified_count": 0,
+            "live_verified_count": 0,
+            "evicted_count": 0,
+            "verified_checkpoints": 0,
+            "epochs_verified": 0,
+            "total_rows": 0,
+            "key_id": key_id,
+            "head_chain_hash": LEDGER_GENESIS_HASH,
+            "errors": errors,
+            "synthetic_records": 0,
+        }
+    finally:
+        if conn is not None:
+            conn.close()
+
+    if check_files:
+        evicted_usb_files, eviction_err = _load_evicted_usb_files(
+            usb_state_path,
+            usb_eviction_key_path=usb_eviction_key_path,
+        )
+        if eviction_err is not None:
+            errors.append(eviction_err)
+    else:
+        evicted_usb_files = frozenset()
+
+    expected_seq = 1
+    expected_prev = LEDGER_GENESIS_HASH
+    verified_count = 0
+    live_verified_count = 0
+    evicted_count = 0
+    total_rows = 0
+    seen_file_names: Set[str] = set()
+    seen_resolved_paths: Set[str] = set()
+    seen_file_ids: Set[Tuple[int, int]] = set()
+
+    for line_no, raw_tuple in enumerate(db_rows, start=1):
+        total_rows += 1
+        row = dict(zip(SQLITE_LEDGER_COLUMNS, raw_tuple))
+        row_ok = True
+
+        if isinstance(row["seq"], bool) or row["seq"] != expected_seq:
+            errors.append(
+                {
+                    "file": l_path.name,
+                    "line": line_no,
+                    "err": "sequence_gap",
+                    "detail": f"expected seq={expected_seq}, got {row['seq']}",
+                }
+            )
+            row_ok = False
+
+        if row["prev_chain_hash"] != expected_prev:
+            errors.append(
+                {
+                    "file": l_path.name,
+                    "line": line_no,
+                    "err": "prev_hash_mismatch",
+                    "detail": f"expected prev={expected_prev}, got {row['prev_chain_hash']}",
+                }
+            )
+            row_ok = False
+
+        if row["key_id"] != key_id:
+            errors.append(
+                {
+                    "file": l_path.name,
+                    "line": line_no,
+                    "err": "key_id_mismatch",
+                    "detail": f"expected key_id={key_id}, got {row['key_id']}",
+                }
+            )
+            row_ok = False
+
+        if row["algorithm"] != KEY_ALGORITHM:
+            errors.append(
+                {
+                    "file": l_path.name,
+                    "line": line_no,
+                    "err": "invalid_algorithm",
+                    "detail": (
+                        f"expected algorithm={KEY_ALGORITHM}, got {row['algorithm']}"
+                    ),
+                }
+            )
+            row_ok = False
+
+        nonce_hex = row["hwrng_nonce"]
+        if not isinstance(nonce_hex, str) or len(nonce_hex) < 16:
+            errors.append(
+                {
+                    "file": l_path.name,
+                    "line": line_no,
+                    "err": "invalid_nonce",
+                    "detail": "missing/short hwrng_nonce",
+                }
+            )
+            row_ok = False
+        else:
+            try:
+                bytes.fromhex(nonce_hex)
+            except ValueError:
+                errors.append(
+                    {
+                        "file": l_path.name,
+                        "line": line_no,
+                        "err": "invalid_nonce",
+                        "detail": "non-hex hwrng_nonce",
+                    }
+                )
+                row_ok = False
+
+        entry_core = {k: row[k] for k in CORE_FIELDS}
+        recomputed_chain = compute_chain_hash(entry_core)
+        row_chain_hash = row["chain_hash"]
+        if not _safe_compare_ascii_digest(recomputed_chain, row_chain_hash):
+            errors.append(
+                {
+                    "file": l_path.name,
+                    "line": line_no,
+                    "err": "chain_hash_mismatch",
+                    "file_name": row.get("file_name"),
+                }
+            )
+            row_ok = False
+
+        if isinstance(row_chain_hash, str) and row_chain_hash.isascii():
+            recomputed_sig = compute_entry_signature(
+                key_bytes, entry_core, row_chain_hash
+            )
+            sig_ok = _safe_compare_ascii_digest(recomputed_sig, row["signature"])
+        else:
+            sig_ok = False
+        if not sig_ok:
+            errors.append(
+                {
+                    "file": l_path.name,
+                    "line": line_no,
+                    "err": "signature_mismatch",
+                    "file_name": row.get("file_name"),
+                }
+            )
+            row_ok = False
+
+        row_evicted = False
+        row_fname = row.get("file_name")
+        if isinstance(row_fname, str):
+            if row_fname in seen_file_names:
+                errors.append(
+                    {
+                        "file": l_path.name,
+                        "line": line_no,
+                        "err": "duplicate_file_name",
+                        "file_name": row_fname,
+                    }
+                )
+                row_ok = False
+            else:
+                seen_file_names.add(row_fname)
+
+        if check_files:
+            hashed = hash_confined_ring_file(
+                row["file_name"],
+                ring_dirs=ring_dirs,
+                max_bytes=max_file_bytes,
+            )
+            if not hashed["ok"]:
+                err_code = hashed.get("err", "error")
+                fname = row.get("file_name")
+                if (
+                    err_code == "missing"
+                    and isinstance(fname, str)
+                    and fname.startswith("usb__")
+                    and fname[5:] in evicted_usb_files
+                ):
+                    row_evicted = True
+                else:
+                    errors.append(
+                        {
+                            "file": l_path.name,
+                            "line": line_no,
+                            "err": f"file_{err_code}",
+                            "file_name": fname,
+                        }
+                    )
+                    row_ok = False
+            else:
+                resolved_path = hashed.get("resolved_path")
+                dup_resolved_path = False
+                if isinstance(resolved_path, str):
+                    if resolved_path in seen_resolved_paths:
+                        errors.append(
+                            {
+                                "file": l_path.name,
+                                "line": line_no,
+                                "err": "duplicate_resolved_path",
+                                "file_name": row.get("file_name"),
+                                "resolved_path": resolved_path,
+                            }
+                        )
+                        row_ok = False
+                        dup_resolved_path = True
+                    else:
+                        seen_resolved_paths.add(resolved_path)
+                file_id = hashed.get("file_id")
+                if isinstance(file_id, tuple) and len(file_id) == 2:
+                    if file_id in seen_file_ids:
+                        if not dup_resolved_path:
+                            errors.append(
+                                {
+                                    "file": l_path.name,
+                                    "line": line_no,
+                                    "err": "duplicate_inode",
+                                    "file_name": row.get("file_name"),
+                                    "resolved_path": resolved_path,
+                                    "file_id": list(file_id),
+                                }
+                            )
+                            row_ok = False
+                    else:
+                        seen_file_ids.add(file_id)
+                row_size = row["size"]
+                if (
+                    isinstance(row_size, bool)
+                    or not isinstance(row_size, int)
+                    or int(hashed["size"]) != row_size
+                ):
+                    errors.append(
+                        {
+                            "file": l_path.name,
+                            "line": line_no,
+                            "err": "file_size_mismatch",
+                            "file_name": row.get("file_name"),
+                            "expected": row_size,
+                            "actual": hashed["size"],
+                        }
+                    )
+                    row_ok = False
+                if not _safe_compare_ascii_digest(
+                    str(hashed["sha256"]), row["sha256"]
+                ):
+                    errors.append(
+                        {
+                            "file": l_path.name,
+                            "line": line_no,
+                            "err": "file_sha_mismatch",
+                            "file_name": row.get("file_name"),
+                        }
+                    )
+                    row_ok = False
+
+        expected_seq += 1
+        expected_prev = str(row["chain_hash"])
+        if row_ok:
+            verified_count += 1
+            if row_evicted:
+                evicted_count += 1
+            elif check_files:
+                live_verified_count += 1
+
+    if check_files and verified_count > 0 and live_verified_count == 0:
+        errors.append(
+            {
+                "line": 0,
+                "err": "no_live_segments",
+                "detail": "at least one live verified ring segment is required",
+            }
+        )
+
+    passed = (
+        (verified_count > 0)
+        and (not check_files or live_verified_count > 0)
+        and (len(errors) == 0)
+        and (verified_count == total_rows)
+    )
+    return {
+        "ts": utc_iso(),
+        "passed": passed,
+        "verified_count": verified_count,
+        "live_verified_count": live_verified_count,
+        "evicted_count": evicted_count,
+        "verified_checkpoints": 0,
+        "epochs_verified": 1,
+        "total_rows": total_rows,
+        "key_id": key_id,
+        "head_chain_hash": expected_prev,
+        "errors": errors,
+        "synthetic_records": 0,
+    }
+
+
 def verify_ledger_and_files(
     ledger_path: Union[str, Path] = DEFAULT_LEDGER_PATH,
     key_path: Union[str, Path] = DEFAULT_KEY_PATH,
@@ -382,6 +780,18 @@ def verify_ledger_and_files(
             "errors": errors,
             "synthetic_records": 0,
         }
+
+    if _is_sqlite_ledger_path(l_path):
+        return _verify_sqlite_ledger_and_files(
+            l_path,
+            key_bytes=key_bytes,
+            key_id=key_id,
+            ring_dirs=ring_dirs,
+            max_file_bytes=max_file_bytes,
+            check_files=check_files,
+            usb_state_path=usb_state_path,
+            usb_eviction_key_path=usb_eviction_key_path,
+        )
 
     epoch_paths, symlink_paths = discover_ledger_epochs_strict(l_path)
     if symlink_paths:
@@ -895,14 +1305,7 @@ def run_tamper_detection_check(
         src_ledger = Path(ledger_path)
         tmp_ledger = tmp_path / src_ledger.name
         tmp_key = tmp_path / "vault_key.json"
-        epoch_paths = discover_ledger_epochs(src_ledger)
-        for epoch_src in epoch_paths:
-            copy_regular_file_bounded(
-                epoch_src,
-                tmp_path / epoch_src.name,
-                max_bytes=VAULT_MAX_FILE_BYTES,
-                chunk_size=VAULT_HASH_CHUNK_SIZE,
-            )
+        is_sqlite = _is_sqlite_ledger_path(src_ledger)
         copy_regular_file_bounded(
             key_path,
             tmp_key,
@@ -911,11 +1314,42 @@ def run_tamper_detection_check(
         )
 
         rows: List[Dict[str, Any]] = []
-        for epoch_src in epoch_paths:
-            copied_epoch = tmp_path / epoch_src.name
-            for line in copied_epoch.read_text(encoding="utf-8").splitlines():
-                if line.strip():
-                    rows.append(json.loads(line))
+        if is_sqlite:
+            # Copy live SQLite WAL database into an isolated temp DB via read-only
+            # backup API so live DB and WAL sidecars in out/ are never mutated.
+            src_conn = open_sqlite_ledger_readonly(src_ledger)
+            try:
+                dst_conn = sqlite3.connect(str(tmp_ledger), timeout=5)
+                try:
+                    src_conn.backup(dst_conn)
+                finally:
+                    dst_conn.close()
+            finally:
+                src_conn.close()
+
+            ro_tmp = open_sqlite_ledger_readonly(tmp_ledger)
+            try:
+                cols_sql = ", ".join(SQLITE_LEDGER_COLUMNS)
+                for tup in ro_tmp.execute(
+                    f"SELECT {cols_sql} FROM {SQLITE_LEDGER_TABLE} ORDER BY seq ASC"
+                ).fetchall():
+                    rows.append(dict(zip(SQLITE_LEDGER_COLUMNS, tup)))
+            finally:
+                ro_tmp.close()
+        else:
+            epoch_paths = discover_ledger_epochs(src_ledger)
+            for epoch_src in epoch_paths:
+                copy_regular_file_bounded(
+                    epoch_src,
+                    tmp_path / epoch_src.name,
+                    max_bytes=VAULT_MAX_FILE_BYTES,
+                    chunk_size=VAULT_HASH_CHUNK_SIZE,
+                )
+            for epoch_src in epoch_paths:
+                copied_epoch = tmp_path / epoch_src.name
+                for line in copied_epoch.read_text(encoding="utf-8").splitlines():
+                    if line.strip():
+                        rows.append(json.loads(line))
 
         # Copy only a single live non-evicted ring segment into an isolated overlay dir
         first_file_dst: Optional[Path] = None
@@ -1082,17 +1516,30 @@ def run_tamper_detection_check(
             and (not eviction_key_untrusted)
         )
 
-        # Test 3: 1-byte tamper on ledger row copy (no ring files copied to /tmp)
+        # Test 3: 1-byte tamper on ledger copy (no ring files copied to /tmp)
         ledger_raw = bytearray(tmp_ledger.read_bytes())
-        # Flip a byte inside the first row's sha256 value (or near start of line)
-        idx = ledger_raw.find(b'"sha256":"')
-        if idx != -1:
-            target_idx = idx + len(b'"sha256":"')
-            ledger_raw[target_idx] = (
-                ord("a") if ledger_raw[target_idx] != ord("a") else ord("b")
-            )
+        if is_sqlite:
+            target_idx = -1
+            if rows and isinstance(rows[0].get("sha256"), str):
+                needle = rows[0]["sha256"].encode("ascii", errors="ignore")
+                if needle:
+                    target_idx = ledger_raw.find(needle)
+            if target_idx != -1:
+                ledger_raw[target_idx] = (
+                    ord("a") if ledger_raw[target_idx] != ord("a") else ord("b")
+                )
+            elif ledger_raw:
+                ledger_raw[0] ^= 0x01
         else:
-            ledger_raw[0] ^= 0x01
+            # Flip a byte inside the first row's sha256 value (or near start of line)
+            idx = ledger_raw.find(b'"sha256":"')
+            if idx != -1:
+                target_idx = idx + len(b'"sha256":"')
+                ledger_raw[target_idx] = (
+                    ord("a") if ledger_raw[target_idx] != ord("a") else ord("b")
+                )
+            elif ledger_raw:
+                ledger_raw[0] ^= 0x01
         tmp_ledger.write_bytes(bytes(ledger_raw))
         res_ledger = verify_ledger_and_files(
             ledger_path=tmp_ledger,
@@ -1143,13 +1590,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--out-dir",
         type=Path,
         default=DEFAULT_OUT_DIR,
-        help="Lab output directory containing vault_ledger.jsonl and vault_key.json.",
+        help="Lab output directory containing vault_ledger.db and vault_key.json.",
     )
     parser.add_argument(
         "--ledger",
         type=Path,
         default=None,
-        help="Explicit path to vault_ledger.jsonl (overrides --out-dir).",
+        help="Explicit path to vault_ledger.db (or legacy vault_ledger.jsonl; overrides --out-dir).",
     )
     parser.add_argument(
         "--key",
@@ -1189,7 +1636,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--json", action="store_true", help="Emit JSON report.")
     args = parser.parse_args(argv)
 
-    ledger_path = args.ledger or (args.out_dir / DEFAULT_LEDGER_PATH.name)
+    if args.ledger is not None:
+        ledger_path = args.ledger
+    else:
+        ledger_path = args.out_dir / DEFAULT_LEDGER_PATH.name
+        legacy_path = args.out_dir / LEGACY_LEDGER_JSONL_NAME
+        if not ledger_path.exists() and not ledger_path.is_symlink() and (
+            legacy_path.exists() or legacy_path.is_symlink()
+        ):
+            ledger_path = legacy_path
     key_path = args.key or (args.out_dir / DEFAULT_KEY_PATH.name)
     ring_dirs = (
         tuple(args.ring_dirs)

@@ -316,7 +316,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--out-dir",
         type=Path,
         default=DEFAULT_OUT_DIR,
-        help="Output directory for status.json, vault_ledger.jsonl, anomalies.jsonl, etc.",
+        help="Output directory for status.json, vault_ledger.db, anomalies.jsonl, etc.",
     )
     parser.add_argument(
         "--preflight-only", action="store_true", help="Run read-only preflight only."

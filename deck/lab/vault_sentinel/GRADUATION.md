@@ -18,7 +18,7 @@ python3 /root/deck/lab/vault_sentinel/gates.py --json
   ```
 - **Pass criteria:**
   - `out/latest_probe.json` confirms live on-device verification of `/dev/hwrng` (`live_read_ok == true`), `debugfs` tracepoints (`state == "DEBUGFS_READY"`), and `ring_manifest` (`accessible == true`).
-  - `out/vault_ledger.jsonl` seals at least **5 real completed ring segments** from `rf.db` `ring_manifest` using a `/dev/hwrng`-seeded offline HMAC-SHA256 key (`out/vault_key.json`, mode `0o600`).
+  - `out/vault_ledger.db` seals at least **5 real completed ring segments** from `rf.db` `ring_manifest` using a `/dev/hwrng`-seeded offline HMAC-SHA256 key (`out/vault_key.json`, mode `0o600`).
   - `out/latest_tamper_check.json` reports `passed == true`, confirming zero false negatives on both a 1-byte ring file mutation and a 1-byte ledger row mutation.
   - Zero-mock compliance: `synthetic_records == 0`.
 
