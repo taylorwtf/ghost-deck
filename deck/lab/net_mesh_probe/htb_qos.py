@@ -16,6 +16,7 @@ Safety guardrails:
 
 from __future__ import annotations
 
+import errno
 import http.client
 import ipaddress
 import math
@@ -509,6 +510,18 @@ def _percentile(sorted_vals: Sequence[float], pct: float) -> Optional[float]:
     return round(sorted_vals[idx], 3)
 
 
+def _abort_bulk_socket(sock: socket.socket) -> None:
+    """Abort an active bulk socket, closing it if unconnected (ENOTCONN)."""
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError as exc:
+        if exc.errno == errno.ENOTCONN:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
 class _TosHTTPConnection(http.client.HTTPConnection):
     """HTTPConnection subclass that applies ``IP_TOS`` before ``connect()`` sends TCP SYN."""
 
@@ -519,15 +532,21 @@ class _TosHTTPConnection(http.client.HTTPConnection):
         timeout: Any = socket._GLOBAL_DEFAULT_TIMEOUT,
         source_address: Optional[Tuple[str, int]] = None,
         ip_tos: Optional[int] = None,
+        stop_event: Optional[threading.Event] = None,
         _on_socket: Optional[Callable[[Optional[socket.socket]], None]] = None,
     ) -> None:
         super().__init__(host, port=port, timeout=timeout, source_address=source_address)
         self.ip_tos = ip_tos
+        self.stop_event = stop_event
         self._on_socket = _on_socket
 
     def connect(self) -> None:
+        if self.stop_event is not None and self.stop_event.is_set():
+            raise OSError(errno.ECANCELED, "connection canceled")
         err: Optional[OSError] = None
         for res in socket.getaddrinfo(self.host, self.port, 0, socket.SOCK_STREAM):
+            if self.stop_event is not None and self.stop_event.is_set():
+                raise OSError(errno.ECANCELED, "connection canceled")
             af, socktype, proto, _canonname, sa = res
             sock: Optional[socket.socket] = None
             try:
@@ -543,7 +562,11 @@ class _TosHTTPConnection(http.client.HTTPConnection):
                     sock.bind(self.source_address)
                 if self._on_socket is not None:
                     self._on_socket(sock)
+                if self.stop_event is not None and self.stop_event.is_set():
+                    raise OSError(errno.ECANCELED, "connection canceled")
                 sock.connect(sa)
+                if self.stop_event is not None and self.stop_event.is_set():
+                    raise OSError(errno.ECANCELED, "connection canceled")
                 self.sock = sock
                 if self._tunnel_host:
                     self._tunnel()
@@ -557,6 +580,8 @@ class _TosHTTPConnection(http.client.HTTPConnection):
                         sock.close()
                     except OSError:
                         pass
+                if self.stop_event is not None and self.stop_event.is_set():
+                    break
         if err is not None:
             raise err
         raise OSError(f"getaddrinfo returns an empty list for {self.host}:{self.port}")
@@ -593,6 +618,7 @@ def _measure_single_http_get(
             port,
             timeout=timeout,
             ip_tos=ip_tos,
+            stop_event=stop_event,
             _on_socket=_on_socket,
         )
         conn.connect()
@@ -679,22 +705,22 @@ def measure_control_and_bulk_phase(
     }
 
     def _set_active_bulk_socket(sock: Optional[socket.socket]) -> None:
+        should_abort = False
         with active_sock_lock:
-            active_bulk_sock[0] = sock
-        if sock is not None and stop_bulk.is_set():
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
+            if sock is not None and stop_bulk.is_set():
+                active_bulk_sock[0] = None
+                should_abort = True
+            else:
+                active_bulk_sock[0] = sock
+        if should_abort and sock is not None:
+            _abort_bulk_socket(sock)
 
     def _abort_active_bulk_socket() -> None:
         with active_sock_lock:
             sock = active_bulk_sock[0]
+            active_bulk_sock[0] = None
         if sock is not None:
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
+            _abort_bulk_socket(sock)
 
     def _bulk_worker() -> None:
         if not bulk_url:
