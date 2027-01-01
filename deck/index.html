@@ -1794,8 +1794,8 @@ function updateHudRibbon(items){
  }
  for(i=0;i<items.length;i++){
   it=items[i];slot=_hudRibbonSlots[i];
-  var stU=String(it[1]||"").toUpperCase();
-  live=stU.indexOf("STANDBY")<0&&stU.indexOf("DOWN")<0;
+  var stU=String(it[1]==null?"":it[1]).trim().toUpperCase();
+  live=!!stU&&stU!=="-"&&stU.indexOf("STANDBY")<0&&stU.indexOf("DOWN")<0&&stU.indexOf("UNAVAILABLE")<0&&stU.indexOf("PRESENT_NO_KERNEL_DRIVER")<0;
   cls=live?"rb-item st-live":"rb-item st-sb";
   if(cls!==slot.cls){slot.cls=cls;slot.el.className=cls;}
   val=shortSt(it[1]);
@@ -2279,7 +2279,9 @@ function shortSt(x){x=String(x==null?"-":x);
  if(x==="CAPTURE_STANDBY_NO_SIM")return "STANDBY";
  return x.length>18?x.slice(0,17)+"…":x;}
 function stTile(name,state,age,sub){
- var cls=(state||"").indexOf("STANDBY")>=0?"standby":"live";
+ var stU=String(state==null?"":state).trim().toUpperCase();
+ var isLive=!!stU&&stU!=="-"&&stU.indexOf("STANDBY")<0&&stU.indexOf("DOWN")<0&&stU.indexOf("UNAVAILABLE")<0&&stU.indexOf("PRESENT_NO_KERNEL_DRIVER")<0;
+ var cls=isLive?"live":"standby";
  return '<div class="tile st-'+cls+'"><div class="tile-hd"><span class="l">'+name+'</span><span class="led '+cls+'"></span></div><div class="n '+cls+'">'+esc(shortSt(state))+'</div><div class="a">'+(age?("data "+ago(age)+" old"):"no data yet")+'</div><div class="a">'+esc(sub||"")+'</div></div>';}
 function setCanvasFallback(el,txt){
  if(!el)return;

@@ -7018,8 +7018,7 @@ class H(BaseHTTPRequestHandler):
                         msg = json.dumps({"hb": True, "ts": time.time()}).encode("utf-8")
                         last_sent_at = now_mono
                 except Exception:
-                    msg = b"{}"
-                    last_sent_at = now_mono
+                    msg = None
                 if msg is not None:
                     n = len(msg)
                     if n < 126: hdr = b"\x81" + bytes([n])
@@ -7037,7 +7036,7 @@ class H(BaseHTTPRequestHandler):
                         data = sock.recv(1024)
                     except Exception:
                         return
-                    if not data or (len(data) >= 2 and ((data[0] & 0x0f) == 8 or (data[1] & 0x0f) == 8)):
+                    if not data or (len(data) >= 2 and (data[0] & 0x0f) == 8):
                         return
         finally:
             if ws_acquired:

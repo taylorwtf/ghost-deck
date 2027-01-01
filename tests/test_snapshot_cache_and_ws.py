@@ -746,6 +746,222 @@ class TestSnapshotCacheAndWS(unittest.TestCase):
         )
         self.assertEqual(sig3, sig2)
 
+    def test_ws_snapshot_error_does_not_emit_empty_json(self):
+        deck_server.S2_CACHE_TTL = 0.02
+        deck_server.WS_POLL_INTERVAL = 0.05
+        deck_server.WS_HEARTBEAT_INTERVAL = 0.15
+
+        orig_get_s2_snapshot = deck_server.get_s2_snapshot
+        call_count = 0
+        error_count = 0
+        lock = threading.Lock()
+        initial_payload, initial_hash = orig_get_s2_snapshot()
+        recovered_payload = json.dumps(
+            {"state": {"lte": "DIAG_LIVE_VIA_USB", "wifi": "LIVE", "wifi_networks": 9}, "wifi": []}
+        ).encode("utf-8")
+
+        def flaky_get_s2_snapshot():
+            nonlocal call_count, error_count
+            with lock:
+                call_count += 1
+                n = call_count
+                if 2 <= n <= 4:
+                    error_count += 1
+                    raise RuntimeError("simulated snapshot failure")
+            if n == 1:
+                return initial_payload, initial_hash
+            return recovered_payload, "recovered-hash"
+
+        deck_server.get_s2_snapshot = flaky_get_s2_snapshot
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+
+        sock = None
+        try:
+            sock, buf = _ws_connect(port, self.token)
+            _, raw1 = _ws_recv_frame(sock, buf, timeout=2.0)
+            self.assertNotEqual(raw1, b"{}")
+            msg1 = json.loads(raw1.decode("utf-8"))
+            self.assertEqual(msg1["state"]["lte_diag_bytes"], 102400)
+
+            got_recovered = False
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                _, raw_next = _ws_recv_frame(sock, buf, timeout=1.5)
+                self.assertNotEqual(raw_next, b"{}", "Snapshot exception must not emit empty JSON b'{}'")
+                msg_next = json.loads(raw_next.decode("utf-8"))
+                if (msg_next.get("state") or {}).get("wifi_networks") == 9:
+                    got_recovered = True
+                    break
+
+            self.assertGreaterEqual(error_count, 3, "Expected simulated snapshot exceptions to occur")
+            self.assertTrue(got_recovered, "Expected WS stream to recover without emitting b'{}'")
+        finally:
+            deck_server.get_s2_snapshot = orig_get_s2_snapshot
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_ws_byte1_length_8_does_not_close_and_opcode_8_closes(self):
+        deck_server.S2_CACHE_TTL = 0.05
+        deck_server.WS_POLL_INTERVAL = 0.05
+        deck_server.WS_HEARTBEAT_INTERVAL = 0.15
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+
+        sock = None
+        try:
+            sock, buf = _ws_connect(port, self.token)
+            # Frame 1: initial full bundle
+            _, raw1 = _ws_recv_frame(sock, buf, timeout=2.0)
+            self.assertNotIn("hb", json.loads(raw1.decode("utf-8")))
+
+            # Send a masked RFC 6455 text frame (opcode=1) with payload length=8:
+            # byte 0 = 0x81 ((b0 & 0x0f) == 1), byte 1 = 0x88 ((b1 & 0x0f) == 8).
+            mask = b"\x12\x34\x56\x78"
+            plain = b"12345678"
+            masked = bytes(plain[i] ^ mask[i % 4] for i in range(len(plain)))
+            sock.sendall(b"\x81\x88" + mask + masked)
+
+            # Connection must remain open and keep emitting heartbeat frames
+            got_hb = False
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                _, raw_hb = _ws_recv_frame(sock, buf, timeout=1.0)
+                msg_hb = json.loads(raw_hb.decode("utf-8"))
+                if msg_hb.get("hb"):
+                    got_hb = True
+                    break
+            self.assertTrue(got_hb, "Client frame with (data[1] & 0x0f) == 8 must not close WS")
+
+            # Send a genuine masked RFC 6455 close frame (opcode=8): byte 0 = 0x88, byte 1 = 0x80
+            sock.sendall(b"\x88\x80\x00\x00\x00\x00")
+            closed = False
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                try:
+                    _ws_recv_frame(sock, buf, timeout=0.5)
+                except EOFError:
+                    closed = True
+                    break
+            self.assertTrue(closed, "Genuine RFC 6455 close frame ((data[0] & 0x0f) == 8) must close WS")
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_hud_ribbon_and_st_tile_non_live_status_classification(self):
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed")
+
+        index_path = os.path.join(DECK_DIR, "index.html")
+        with open(index_path, "r", encoding="utf-8") as fh:
+            html = fh.read()
+
+        def extract_fn(src, sig):
+            start = src.index(sig)
+            brace = src.index("{", start)
+            depth = 0
+            for idx in range(brace, len(src)):
+                ch = src[idx]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return src[start : idx + 1]
+            raise AssertionError(f"Could not extract {sig}")
+
+        ribbon_fn = extract_fn(html, "function updateHudRibbon(items)")
+        short_fn = extract_fn(html, "function shortSt(x)")
+        tile_fn = extract_fn(html, "function stTile(name,state,age,sub)")
+
+        script = f"""
+var _hudRibbonSlots = null;
+var ribbonEl = {{
+  firstChild: null,
+  children: [],
+  removeChild: function(c) {{ var i = this.children.indexOf(c); if (i >= 0) this.children.splice(i, 1); this.firstChild = this.children[0] || null; }},
+  appendChild: function(c) {{ c.parentNode = this; this.children.push(c); this.firstChild = this.children[0] || null; return c; }}
+}};
+function $(id) {{ return id === "ribbon" ? ribbonEl : null; }}
+var document = {{
+  createElement: function(tag) {{
+    return {{
+      tag: tag, className: "", style: {{}}, parentNode: null, children: [],
+      appendChild: function(c) {{ c.parentNode = this; this.children.push(c); return c; }}
+    }};
+  }},
+  createTextNode: function(v) {{ return {{ nodeValue: String(v) }}; }}
+}};
+function esc(s) {{ return String(s == null ? "" : s); }}
+function ago(ts) {{ return ts + "s"; }}
+{short_fn}
+{ribbon_fn}
+{tile_fn}
+
+var cases = [
+  ["", false],
+  [null, false],
+  ["   ", false],
+  ["-", false],
+  ["UNAVAILABLE", false],
+  ["unavailable", false],
+  ["DOWN", false],
+  ["WS DOWN", false],
+  ["STANDBY", false],
+  ["STANDBY_NO_SIM", false],
+  ["PRESENT_NO_KERNEL_DRIVER", false],
+  ["LIVE", true],
+  ["DIAG_LIVE_VIA_USB", true],
+  ["WS LIVE", true],
+  ["HTTP POLL", true],
+  ["SCANNING", true]
+];
+var items = cases.map(function(c, idx) {{ return ["S" + idx, c[0], ""]; }});
+updateHudRibbon(items);
+var out = cases.map(function(c, idx) {{
+  var rCls = ribbonEl.children[idx].className;
+  var tHtml = stTile("S" + idx, c[0], null, "");
+  return {{
+    input: c[0],
+    expectLive: c[1],
+    ribbonCls: rCls,
+    tileHtml: tHtml
+  }};
+}});
+console.log(JSON.stringify(out));
+"""
+        proc = subprocess.run([node, "-e", script], capture_output=True, text=True, check=True)
+        results = json.loads(proc.stdout)
+        for row in results:
+            with self.subTest(status=row["input"]):
+                if row["expectLive"]:
+                    self.assertEqual(row["ribbonCls"], "rb-item st-live")
+                    self.assertIn('class="tile st-live"', row["tileHtml"])
+                    self.assertIn('class="led live"', row["tileHtml"])
+                else:
+                    self.assertEqual(row["ribbonCls"], "rb-item st-sb")
+                    self.assertIn('class="tile st-standby"', row["tileHtml"])
+                    self.assertIn('class="led standby"', row["tileHtml"])
+
 
 if __name__ == "__main__":
     unittest.main()
