@@ -1,7 +1,11 @@
 """Unit and regression tests for Android Location parsing and per-provider deduplication in gnss_log.py."""
 
+import io
 import os
+import signal
+import sqlite3
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -141,6 +145,29 @@ Location Manager State:
         self.assertEqual(fixes[0]["provider"], "gps")
         self.assertAlmostEqual(fixes[0]["accuracy_m"], 4.0)
 
+    def test_rejects_out_of_range_wgs84_coordinates_and_accepts_bounds(self):
+        sample = """\
+  Last Known Locations:
+    gps: Location[gps 999.0,-500.0 hAcc=5]
+    network: Location[network 90.0001,10.0 hAcc=5]
+    fused: Location[fused -90.0001,10.0 hAcc=5]
+    passive: Location[passive 10.0,180.0001 hAcc=5]
+    gps2: Location[gps2 10.0,-180.0001 hAcc=5]
+    provider=legacy_oob_lat lat=95.0 lon=10.0
+    provider=legacy_oob_lon lat=10.0 lon=-200.0
+    provider=legacy_huge lat=999.0 lon=-500.0
+    north: Location[north 90.0,180.0 hAcc=3]
+    provider=south lat=-90.0 lon=-180.0
+"""
+        fixes = gnss_log.parse_fixes(sample)
+        self.assertEqual(len(fixes), 2)
+        self.assertEqual(fixes[0]["provider"], "north")
+        self.assertAlmostEqual(fixes[0]["lat"], 90.0)
+        self.assertAlmostEqual(fixes[0]["lon"], 180.0)
+        self.assertEqual(fixes[1]["provider"], "south")
+        self.assertAlmostEqual(fixes[1]["lat"], -90.0)
+        self.assertAlmostEqual(fixes[1]["lon"], -180.0)
+
 
 class TestMainDeduplicationAndNofix(unittest.TestCase):
     def _run_cycles_with_sleeps(self, dumpsys_outputs, step_s=None):
@@ -148,10 +175,14 @@ class TestMainDeduplicationAndNofix(unittest.TestCase):
         db_inserts = []
         sleeps = []
         clock = [1000.0]
+        mono_clock = [500.0]
         cycle_idx = [0]
 
         def fake_time():
             return clock[0]
+
+        def fake_monotonic():
+            return mono_clock[0]
 
         def fake_dumpsys():
             idx = cycle_idx[0]
@@ -166,7 +197,9 @@ class TestMainDeduplicationAndNofix(unittest.TestCase):
             sleeps.append(dur)
             if cycle_idx[0] >= len(dumpsys_outputs):
                 raise _StopLoop()
-            clock[0] += dur if step_s is None else step_s
+            delta = dur if step_s is None else step_s
+            clock[0] += delta
+            mono_clock[0] += delta
 
         with (
             mock.patch.object(gnss_log, "acquire_lock", return_value=object()),
@@ -174,6 +207,7 @@ class TestMainDeduplicationAndNofix(unittest.TestCase):
             mock.patch.object(gnss_log, "dumpsys_location", side_effect=fake_dumpsys),
             mock.patch.object(gnss_log, "db_insert_fix", side_effect=fake_db_insert),
             mock.patch.object(gnss_log.time, "time", side_effect=fake_time),
+            mock.patch.object(gnss_log.time, "monotonic", side_effect=fake_monotonic),
             mock.patch.object(gnss_log.time, "sleep", side_effect=fake_sleep),
             self.assertRaises(_StopLoop),
         ):
@@ -295,6 +329,149 @@ class TestMainDeduplicationAndNofix(unittest.TestCase):
                 with mock.patch.dict(os.environ, {"GNSS_NOFIX_MAX_CADENCE_S": bad_val}):
                     _records, _db, sleeps = self._run_cycles_with_sleeps([""] * 8, step_s=None)
                 self.assertEqual(sleeps, [10.0, 20.0, 40.0, 80.0, 160.0, 320.0, 600.0, 600.0])
+
+    def test_monotonic_keepalive_and_sleep_unaffected_by_wall_clock_jumps(self):
+        dump = """\
+  Last Known Locations:
+    gps: Location[gps 37.421998,-122.084000 hAcc=5 et=+10s]
+"""
+        writer = _MemoryWriter()
+        db_inserts = []
+        sleeps = []
+        # Wall clock jumps wildly backward (-3600s) and forward (+7200s) between cycles,
+        # while monotonic clock advances steadily by 30s per cycle (0, 30, 60).
+        wall_times = [2000.0, 100.0, 9000.0]
+        mono_clock = [100.0]
+        cycle_idx = [0]
+
+        def fake_time():
+            idx = min(cycle_idx[0], len(wall_times) - 1)
+            return wall_times[idx]
+
+        def fake_monotonic():
+            return mono_clock[0]
+
+        def fake_dumpsys():
+            return dump
+
+        def fake_db_insert(ts, f):
+            db_inserts.append((ts, dict(f)))
+            return True
+
+        def fake_sleep(dur):
+            sleeps.append(dur)
+            cycle_idx[0] += 1
+            if cycle_idx[0] >= len(wall_times):
+                raise _StopLoop()
+            mono_clock[0] += 30.0
+
+        with (
+            mock.patch.object(gnss_log, "acquire_lock", return_value=object()),
+            mock.patch.object(gnss_log, "open_log_writer", return_value=writer),
+            mock.patch.object(gnss_log, "dumpsys_location", side_effect=fake_dumpsys),
+            mock.patch.object(gnss_log, "db_insert_fix", side_effect=fake_db_insert),
+            mock.patch.object(gnss_log.time, "time", side_effect=fake_time),
+            mock.patch.object(gnss_log.time, "monotonic", side_effect=fake_monotonic),
+            mock.patch.object(gnss_log.time, "sleep", side_effect=fake_sleep),
+            self.assertRaises(_StopLoop),
+        ):
+            gnss_log.main()
+
+        fix_recs = [r for r in writer.records if r.get("type") == "fix"]
+        # Cycle 0 (mono=100): emit; Cycle 1 (mono=130): dedup despite wall jump; Cycle 2 (mono=160): keepalive emit.
+        self.assertEqual(len(fix_recs), 2)
+        self.assertEqual([r["ts"] for r in fix_recs], [2000.0, 9000.0])
+        self.assertEqual([ts for ts, _ in db_inserts], [2000.0, 9000.0])
+        self.assertEqual(sleeps, [10.0, 10.0, 10.0])
+
+
+class _ClosableMemoryWriter(_MemoryWriter):
+    def __init__(self):
+        super().__init__()
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+
+class _ClosableLock:
+    def __init__(self):
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+
+class TestDbHardeningAndSignalCleanup(unittest.TestCase):
+    def test_db_insert_fix_escapes_single_quotes_in_node_id_ddl(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "rf.db")
+            quoted_node = "node'with'quotes"
+            with (
+                mock.patch.object(gnss_log, "RFDB", db_path),
+                mock.patch.object(gnss_log, "get_local_node_id", return_value=quoted_node),
+            ):
+                ok = gnss_log.db_insert_fix(1234.5, {"lat": 37.5, "lon": -122.1, "alt_m": 12.0})
+            self.assertTrue(ok)
+            conn = sqlite3.connect(db_path)
+            try:
+                rows = conn.execute("SELECT ts, lat, lon, alt, node_id FROM gnss").fetchall()
+            finally:
+                conn.close()
+            self.assertEqual(rows, [(1234.5, 37.5, -122.1, 12.0, quoted_node)])
+
+    def test_db_insert_fix_logs_sqlite_error_to_stderr(self):
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch.object(gnss_log.sqlite3, "connect", side_effect=sqlite3.OperationalError("disk full")),
+            mock.patch.object(sys, "stderr", stderr_buf),
+        ):
+            ok = gnss_log.db_insert_fix(1234.5, {"lat": 37.5, "lon": -122.1, "alt_m": 12.0})
+        self.assertFalse(ok)
+        self.assertIn("db_insert_fix error", stderr_buf.getvalue())
+        self.assertIn("disk full", stderr_buf.getvalue())
+
+    def test_sigterm_and_sigint_stop_loop_and_close_resources(self):
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(sig=sig):
+                writer = _ClosableMemoryWriter()
+                lock = _ClosableLock()
+                prev_handler = signal.getsignal(sig)
+
+                def fake_dumpsys():
+                    os.kill(os.getpid(), sig)
+                    return ""
+
+                with (
+                    mock.patch.object(gnss_log, "acquire_lock", return_value=lock),
+                    mock.patch.object(gnss_log, "open_log_writer", return_value=writer),
+                    mock.patch.object(gnss_log, "dumpsys_location", side_effect=fake_dumpsys),
+                    mock.patch.object(gnss_log.time, "sleep") as sleep_mock,
+                ):
+                    gnss_log.main()
+
+                self.assertTrue(writer.closed)
+                self.assertTrue(lock.closed)
+                self.assertEqual(sleep_mock.call_count, 0)
+                self.assertIs(signal.getsignal(sig), prev_handler)
+
+    def test_sigterm_during_sleep_exits_and_closes_resources(self):
+        writer = _ClosableMemoryWriter()
+        lock = _ClosableLock()
+
+        def fake_sleep(_dur):
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        with (
+            mock.patch.object(gnss_log, "acquire_lock", return_value=lock),
+            mock.patch.object(gnss_log, "open_log_writer", return_value=writer),
+            mock.patch.object(gnss_log, "dumpsys_location", return_value=""),
+            mock.patch.object(gnss_log.time, "sleep", side_effect=fake_sleep),
+        ):
+            gnss_log.main()
+
+        self.assertTrue(writer.closed)
+        self.assertTrue(lock.closed)
 
 
 if __name__ == "__main__":
