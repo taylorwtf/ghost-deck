@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import re
 import signal
 import sys
 import time
@@ -93,6 +95,25 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
 DEFAULT_EVENTS_MAX_BYTES = 2 * 1024 * 1024  # 2 MiB bounded cap
 DEFAULT_EVENTS_BACKUPS = 1
 
+# Fallback PHY sensitivity weights matching deck/lab/rf_room_map.py:L119-L128
+_BAND_WEIGHTS: Dict[str, float] = {
+    "5 ghz": 1.35,
+    "2.4 ghz": 1.00,
+}
+_BAND_WEIGHT_UNKNOWN = 0.85
+_WIDTH_WEIGHTS_MHZ: Dict[int, float] = {
+    20: 1.00,
+    40: 1.10,
+    80: 1.20,
+    160: 1.25,
+}
+_WIDTH_MHZ_RE = re.compile(r"\b(20|40|80|160)\b")
+_BRIDGE_ADAPTER_NAMES: Tuple[str, ...] = (
+    "lte_phy_tap",
+    "rtl_sdr",
+    "sensor_probe",
+)
+
 
 class _WorkerShutdown(BaseException):
     """Internal exception raised by termination signal handlers for clean teardown."""
@@ -149,6 +170,115 @@ def parse_live_snapshot(
                 observations[bssid] = entry
 
     return (observations or None), sample_ts
+
+
+def _derive_phy_link_weight(item: Mapping[str, Any]) -> Optional[float]:
+    """Extract positive finite ``weight`` or derive from ``band`` and ``channel_width``."""
+    raw_weight = item.get("weight")
+    if (
+        not isinstance(raw_weight, bool)
+        and isinstance(raw_weight, (int, float))
+        and math.isfinite(float(raw_weight))
+        and float(raw_weight) > 0.0
+    ):
+        return float(raw_weight)
+
+    raw_band = item.get("band")
+    raw_width = item.get("channel_width")
+    if raw_band is None and raw_width is None:
+        return None
+
+    band_key = str(raw_band).strip().lower() if isinstance(raw_band, str) else ""
+    band_w = _BAND_WEIGHTS.get(band_key, _BAND_WEIGHT_UNKNOWN)
+
+    width_w = 1.0
+    if isinstance(raw_width, int) and not isinstance(raw_width, bool):
+        width_w = _WIDTH_WEIGHTS_MHZ.get(raw_width, 1.0)
+    elif isinstance(raw_width, str):
+        m = _WIDTH_MHZ_RE.search(raw_width)
+        if m is not None:
+            width_w = _WIDTH_WEIGHTS_MHZ.get(int(m.group(1)), 1.0)
+
+    return round(band_w * width_w, 4)
+
+
+def parse_room_map_state(
+    payload: Optional[Mapping[str, Any]],
+) -> Tuple[
+    Optional[Dict[str, Dict[str, float]]],
+    Optional[float],
+    Optional[Dict[str, float]],
+    Optional[Dict[str, Dict[str, Any]]],
+]:
+    """Parse a read-only ``rf_room_map.py`` ``room_map_state.json`` snapshot.
+
+    Returns ``(observations, sample_ts, link_weights, adapter_metadata)`` where:
+    - ``observations`` maps ``bssid -> {"rssi_dbm": ..., "variance_dbm2": ...}``
+      (or ``None`` when absent/standby/malformed)
+    - ``sample_ts`` is the finite ``ts_epoch`` timestamp (or ``None``)
+    - ``link_weights`` maps ``bssid -> float`` from ``perturbation_vectors``
+    - ``adapter_metadata`` contains normalized entries for ``lte_phy_tap``,
+      ``rtl_sdr``, and ``sensor_probe`` from ``adapters``
+    """
+    if not isinstance(payload, Mapping):
+        return None, None, None, None
+
+    raw_ts = payload.get("ts_epoch", payload.get("sample_ts", payload.get("ts")))
+    sample_ts = parse_finite_timestamp(raw_ts)
+
+    adapters: Dict[str, Dict[str, Any]] = {}
+    raw_adapters = payload.get("adapters")
+    if isinstance(raw_adapters, Mapping):
+        for name in _BRIDGE_ADAPTER_NAMES:
+            ad = raw_adapters.get(name)
+            if isinstance(ad, Mapping):
+                adapters[name] = dict(ad)
+
+    sensor_ad = adapters.get("sensor_probe")
+    tilt_shifted = bool(
+        isinstance(sensor_ad, Mapping)
+        and str(sensor_ad.get("status", "")).strip().upper() == "LIVE"
+        and sensor_ad.get("stationary") is False
+    )
+
+    raw_status = payload.get("status")
+    if raw_status is not None:
+        norm_status = str(raw_status).strip().upper()
+        if norm_status != "LIVE" and not tilt_shifted:
+            return None, sample_ts, None, (adapters or None)
+
+    raw_vectors = payload.get("perturbation_vectors")
+    if not isinstance(raw_vectors, Sequence) or isinstance(raw_vectors, (str, bytes)):
+        return None, sample_ts, None, (adapters or None)
+
+    observations: Dict[str, Dict[str, float]] = {}
+    link_weights: Dict[str, float] = {}
+    for item in raw_vectors:
+        if not isinstance(item, Mapping):
+            continue
+        bssid = normalize_bssid(item.get("bssid"))
+        if not bssid:
+            continue
+        entry: Dict[str, float] = {}
+        rssi = item.get("rssi_dbm", item.get("rssi"))
+        if is_valid_rssi(rssi):
+            entry["rssi_dbm"] = float(rssi)
+        var = item.get("short_var", item.get("variance_dbm2", item.get("variance")))
+        if is_valid_variance(var):
+            entry["variance_dbm2"] = float(var)
+        if not entry:
+            continue
+        observations[bssid] = entry
+        weight = _derive_phy_link_weight(item)
+        if weight is not None:
+            link_weights[bssid] = weight
+
+    return (
+        (observations or None),
+        sample_ts,
+        (link_weights or None),
+        (adapters or None),
+    )
 
 
 def _make_live_wpa_sampler(
@@ -285,6 +415,8 @@ class RfmapInferenceWorker:
         sample_ts: Optional[float],
         now: Optional[float] = None,
         acquire_lock: bool = True,
+        link_weights: Optional[Mapping[str, Any]] = None,
+        adapter_metadata: Optional[Mapping[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Score one observation snapshot and atomically write ``occupancy_state.json``."""
         ts_now = time.time() if now is None else float(now)
@@ -309,6 +441,8 @@ class RfmapInferenceWorker:
                     live_observations,
                     sample_ts=sample_ts,
                     now=ts_now,
+                    link_weights=link_weights,
+                    adapter_metadata=adapter_metadata,
                 )
             except (ValueError, TypeError, KeyError, ZeroDivisionError):
                 result = self._standby_uncalibrated_result(
@@ -367,11 +501,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=DEFAULT_OUT_DIR,
         help="Lab output directory for calibration, state JSON, events, and lock.",
     )
-    parser.add_argument(
+    input_group = parser.add_mutually_exclusive_group()
+    input_group.add_argument(
         "--input-file",
         type=Path,
         default=None,
         help="Offline JSON snapshot file with live per-BSSID observations.",
+    )
+    input_group.add_argument(
+        "--room-map-state",
+        type=Path,
+        default=None,
+        help="Path to rf_room_map.py room_map_state.json snapshot to ingest as observation source.",
     )
     parser.add_argument(
         "--max-stale-sec",
@@ -435,14 +576,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--json", action="store_true", help="Emit JSON output.")
     args = parser.parse_args(argv)
 
-    # Require explicit DECK_LAB_RFMAP=1 for live daemon mode (offline --input-file allowed)
-    if args.input_file is None and not is_opt_in_enabled(ENV_OPT_IN):
+    # Require explicit DECK_LAB_RFMAP=1 for live daemon mode
+    # (offline --input-file and single-shot --room-map-state --once allowed)
+    single_shot_bridge = args.room_map_state is not None and args.once
+    if args.input_file is None and not single_shot_bridge and not is_opt_in_enabled(ENV_OPT_IN):
         standby = {
             "ts": round(time.time(), 3),
             "ts_utc": utc_iso(),
             "overall_state": STATE_STANDBY,
             "reason": REASON_OPT_IN_DISABLED,
-            "hint": f"Set {ENV_OPT_IN}=1 for live polling or pass --input-file",
+            "hint": (
+                f"Set {ENV_OPT_IN}=1 for live polling or pass --input-file / "
+                "--room-map-state --once"
+            ),
             "active_room": None,
             "rooms": [],
         }
@@ -461,6 +607,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         raw = load_json_opt(args.input_file)
         obs, sample_ts = parse_live_snapshot(raw)
         result = worker.run_once(obs, sample_ts=sample_ts)
+        if args.json:
+            print(json.dumps(result, indent=2, sort_keys=True))
+        else:
+            print(
+                f"[RFMAP WORKER] state={result['overall_state']} "
+                f"active_room={result['active_room']} reason={result['reason']}"
+            )
+        return 0
+
+    if single_shot_bridge:
+        raw = load_json_opt(args.room_map_state)
+        obs, sample_ts, link_weights, adapter_meta = parse_room_map_state(raw)
+        result = worker.run_once(
+            obs,
+            sample_ts=sample_ts,
+            link_weights=link_weights,
+            adapter_metadata=adapter_meta,
+        )
         if args.json:
             print(json.dumps(result, indent=2, sort_keys=True))
         else:
@@ -509,6 +673,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 return 0
 
             try:
+                if args.room_map_state is not None:
+                    while True:
+                        raw = load_json_opt(args.room_map_state)
+                        obs, sample_ts, link_weights, adapter_meta = (
+                            parse_room_map_state(raw)
+                        )
+                        worker.run_once(
+                            obs,
+                            sample_ts=sample_ts,
+                            acquire_lock=False,
+                            link_weights=link_weights,
+                            adapter_metadata=adapter_meta,
+                        )
+                        time.sleep(max(0.2, float(args.interval_s)))
+
                 with _make_live_wpa_sampler(
                     sock_path=args.wpa_sock,
                     min_scan_interval_s=args.min_scan_interval_s,

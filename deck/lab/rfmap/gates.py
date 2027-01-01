@@ -697,8 +697,8 @@ def evaluate_all_gates(
             "/api/stage2 and deck/amap_es56.js room occupancy overlay"
         ),
         targets=[
-            "deck/deck_server.py:L2915-L2935 (/api/stage2)",
-            "deck/deck_server.py:L3059-L3067 (meta_api)",
+            "deck/deck_server.py:L3459 (/api/stage2)",
+            "deck/deck_server.py:L3597 (meta_api)",
             "deck/amap_es56.js:L81-L92 (read-only 8-room occupancy overlay)",
         ],
     )
