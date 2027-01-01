@@ -86,6 +86,22 @@ class TestDoActionHardening(unittest.TestCase):
         self.assertNotIn("chroot-up.sh", src)
         self.assertNotIn("pkill -f deck_server", src)
 
+    def test_persist_decode_rejected_without_touching_host_service_sh(self):
+        with mock.patch("builtins.open", side_effect=AssertionError("should not open any files")), \
+             mock.patch.object(deck_server, "evt") as mock_evt:
+            res = deck_server.do_action({"action": "persist_decode"}, auth_token=self.token)
+        self.assertFalse(res["ok"])
+        self.assertIn("deck_supervisor.py", res["err"])
+        self.assertIn("lte_decode.py", res["err"])
+        mock_evt.assert_not_called()
+
+    def test_persist_decode_requires_auth_and_omits_legacy_service_sh(self):
+        res = deck_server.do_action({"action": "persist_decode"}, auth_token="wrong-token")
+        self.assertEqual(res, {"ok": False, "err": "unauthorized"})
+        with open(os.path.join(DECK_DIR, "deck_server.py"), "r", encoding="utf-8") as f:
+            src = f.read()
+        self.assertNotIn("/data/adb/modules/tb-x704v-stage2/service.sh", src)
+
     def test_reload_kiosk_force_stop_timeout_tolerated_and_start_detached(self):
         with mock.patch.object(
             deck_server.subprocess,
