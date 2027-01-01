@@ -2300,6 +2300,34 @@ class TestDeckSupervisorSensorDaemon(unittest.TestCase):
         self.assertFalse(shed_state["shed_daemons"])
         self.assertIn(["/usr/bin/python3", "-u", self.sensor_script], spawned)
 
+    def test_rndis_keep_is_core_not_shed_and_relaunched_when_absent(self):
+        self.assertIn("rndis_keep.py", deck_supervisor.CORE_DAEMON_REL)
+        self.assertNotIn("rndis_keep.py", deck_supervisor.SHED_DAEMON_REL)
+
+        # Even under low battery shedding (7%), missing rndis_keep.py MUST be relaunched
+        self._populate_procs(
+            exclude_rels=tuple(deck_supervisor.SHED_DAEMON_REL) + ("rndis_keep.py",),
+            include_kiosk=False,
+        )
+        with open(self.cap_path, "w", encoding="utf-8") as fh:
+            fh.write("7\n")
+
+        spawned = []
+
+        def fake_popen(cmd, **kwargs):
+            spawned.append(cmd)
+            m = mock.MagicMock()
+            m.pid = 6400 + len(spawned)
+            return m
+
+        shed_state = {"shed_ui": True, "shed_daemons": True}
+        with mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen), \
+             mock.patch.object(deck_supervisor.subprocess, "call", return_value=0):
+            self._run_once({}, shed_state=shed_state)
+
+        rndis_script = os.path.join(self.deck, "rndis_keep.py")
+        self.assertEqual(spawned, [["/usr/bin/python3", "-u", rndis_script]])
+
 
 class TestTrustedPowerStateShedFlags(unittest.TestCase):
     def setUp(self):

@@ -39,9 +39,12 @@ class TestCensusDaemonParity(unittest.TestCase):
         expected_python_rel = (
             ("deck_supervisor.py", "rndis_keep.py") + tuple(deck_supervisor.CORE_DAEMON_REL)
         )
-        expected_names = [
-            os.path.splitext(os.path.basename(rel))[0] for rel in expected_python_rel
-        ] + ["qcsuper"]
+        expected_names = list(
+            dict.fromkeys(
+                [os.path.splitext(os.path.basename(rel))[0] for rel in expected_python_rel]
+                + ["qcsuper"]
+            )
+        )
 
         self.assertEqual(list(census.TRACKED_DAEMONS), expected_names)
         self.assertNotIn("deck_watchdog", census.TRACKED_DAEMONS)

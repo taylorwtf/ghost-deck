@@ -1448,10 +1448,72 @@ DAEMON_NAMES = {
     "usb_pull": "usb_pull.py", "gnss_log": "gnss_log.py",
     "talk_ptt": "talk_ptt.py", "watchdog": "deck_supervisor.py",
     "ble_poll": "ble_poll.sh",
+    "rndis_keep": "rndis_keep.py",
 }
 OPTIONAL_DAEMON_NAMES = {
     "sensor_daemon": "sensor_daemon.py",
 }
+RNDIS_STATUS_FILE = os.environ.get(
+    "RNDIS_KEEP_STATUS_PATH", "/root/deck/run/rndis_keep.status.json"
+)
+
+
+def _read_rndis_status(path=None):
+    target = RNDIS_STATUS_FILE if path is None else path
+    if not target:
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    try:
+        fd = os.open(target, flags)
+    except OSError:
+        return None
+    fd_owned = True
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 65536:
+            return None
+        fh = os.fdopen(fd, "rb")
+        fd_owned = False
+        with fh:
+            raw = fh.read(65537)
+    except OSError:
+        return None
+    finally:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if len(raw) > 65536:
+        return None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    rec_count = data.get("recovery_count")
+    if isinstance(rec_count, bool) or not isinstance(rec_count, int):
+        rec_count = 0
+    reconcile_ts = data.get("last_reconcile_ts")
+    if (
+        isinstance(reconcile_ts, bool)
+        or not isinstance(reconcile_ts, (int, float))
+        or not math.isfinite(reconcile_ts)
+    ):
+        reconcile_ts = None
+    return {
+        "iface": data.get("iface") if isinstance(data.get("iface"), str) else "rndis0",
+        "cidr": data.get("cidr") if isinstance(data.get("cidr"), str) else "10.77.77.2/24",
+        "state": data.get("state") if isinstance(data.get("state"), str) else None,
+        "mode": data.get("mode") if isinstance(data.get("mode"), str) else None,
+        "has_ip": bool(data.get("has_ip", False)),
+        "recovery_count": rec_count,
+        "last_reconcile_ts": reconcile_ts,
+        "last_error": data.get("last_error") if isinstance(data.get("last_error"), str) else None,
+    }
 INPUT_DEVICES_PATH = os.environ.get("DECK_INPUT_DEVICES_PATH", "/proc/bus/input/devices")
 SENSOR_NAME_PATTERNS = (
     "accel", "gyro", "light", "als", "magn", "compass", "prox", "prs",
@@ -1814,6 +1876,7 @@ def estate():
     sensor_status = _sensor_daemon_status(alive)
     d["daemons"] = alive
     d["sensor_daemon"] = sensor_status
+    d["rndis_keep"] = _read_rndis_status()
     expected_keys = list(DAEMON_NAMES.keys())
     if sensor_status["expected"]:
         expected_keys.append("sensor_daemon")

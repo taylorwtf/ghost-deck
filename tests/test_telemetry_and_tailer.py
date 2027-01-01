@@ -647,6 +647,62 @@ class TestTelemetryAndTailer(unittest.TestCase):
         self.assertEqual(e_down["daemons_total"], len(deck_server.DAEMON_NAMES))
         self.assertEqual(e_down["daemons_up"], len(deck_server.DAEMON_NAMES) - 1)
 
+    def test_estate_tracks_rndis_keep_and_status_file(self):
+        self.assertEqual(deck_server.DAEMON_NAMES.get("rndis_keep"), "rndis_keep.py")
+        all_up = {k: 1 for k in deck_server.DAEMON_NAMES}
+        rndis_down = dict(all_up)
+        rndis_down["rndis_keep"] = 0
+
+        status_path = os.path.join(self.tmpdir, "rndis_keep.status.json")
+        status_payload = {
+            "iface": "rndis0",
+            "cidr": "10.77.77.2/24",
+            "state": "UP",
+            "mode": "netlink",
+            "has_ip": True,
+            "recovery_count": 3,
+            "last_reconcile_ts": 1700000123.5,
+            "last_error": None,
+        }
+        with open(status_path, "w", encoding="utf-8") as fh:
+            json.dump(status_payload, fh)
+
+        deck_server.DAEMON_SCAN_TTL = 0.0
+        with mock.patch.object(deck_server, "RNDIS_STATUS_FILE", status_path), \
+             mock.patch.object(deck_server, "_scan_daemons", return_value=dict(all_up)):
+            e_up = deck_server.estate()
+        self.assertEqual(e_up["daemons"]["rndis_keep"], 1)
+        self.assertEqual(e_up["daemons_total"], len(deck_server.DAEMON_NAMES))
+        self.assertEqual(e_up["daemons_up"], len(deck_server.DAEMON_NAMES))
+        self.assertEqual(e_up["rndis_keep"]["state"], "UP")
+        self.assertEqual(e_up["rndis_keep"]["mode"], "netlink")
+        self.assertTrue(e_up["rndis_keep"]["has_ip"])
+        self.assertEqual(e_up["rndis_keep"]["recovery_count"], 3)
+        self.assertEqual(e_up["rndis_keep"]["last_reconcile_ts"], 1700000123.5)
+        self.assertIsNone(e_up["rndis_keep"]["last_error"])
+
+        # Down daemon decrements daemons_up; error field surfaces from status file
+        status_payload["state"] = "ERROR"
+        status_payload["has_ip"] = False
+        status_payload["last_error"] = "ip link set rndis0 up exited with code 2"
+        with open(status_path, "w", encoding="utf-8") as fh:
+            json.dump(status_payload, fh)
+        with mock.patch.object(deck_server, "RNDIS_STATUS_FILE", status_path), \
+             mock.patch.object(deck_server, "_scan_daemons", return_value=dict(rndis_down)):
+            e_down = deck_server.estate()
+        self.assertEqual(e_down["daemons"]["rndis_keep"], 0)
+        self.assertEqual(e_down["daemons_up"], len(deck_server.DAEMON_NAMES) - 1)
+        self.assertEqual(e_down["rndis_keep"]["state"], "ERROR")
+        self.assertEqual(e_down["rndis_keep"]["last_error"], "ip link set rndis0 up exited with code 2")
+
+        # Symlinked status file is rejected safely (returns None)
+        sym_status = os.path.join(self.tmpdir, "sym_rndis_status.json")
+        os.symlink(status_path, sym_status)
+        with mock.patch.object(deck_server, "RNDIS_STATUS_FILE", sym_status), \
+             mock.patch.object(deck_server, "_scan_daemons", return_value=dict(all_up)):
+            e_sym = deck_server.estate()
+        self.assertIsNone(e_sym["rndis_keep"])
+
     def test_estate_sensor_daemon_capability_and_health_reporting(self):
         self.assertEqual(
             deck_server.OPTIONAL_DAEMON_NAMES.get("sensor_daemon"),

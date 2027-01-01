@@ -109,6 +109,7 @@ CORE_DAEMON_REL = (
     "gnss_log.py",
     "scout_ingest.py",
     "talk_ptt.py",
+    "rndis_keep.py",
 )
 
 SHED_DAEMON_REL = (

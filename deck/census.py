@@ -26,6 +26,7 @@ except Exception:
         "modem_log.py",
         "gnss_log.py",
         "talk_ptt.py",
+        "rndis_keep.py",
     )
 
 CORE_DAEMON_REL = tuple(_SUPERVISOR_CORE_DAEMON_REL)
