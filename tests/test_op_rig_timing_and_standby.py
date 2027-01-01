@@ -1052,12 +1052,17 @@ class TestOpRigBrowser(unittest.TestCase):
             page.wait_for_function("() => window.__opDrawImages > 0", timeout=5000)
             page.wait_for_timeout(150)
 
-            # Confirm initial portrait load completed.
-            initial_cache_busted = [u for u in portrait_reqs if "operator_hud.webp" in u and "t=" in u]
-            self.assertEqual(
-                len(initial_cache_busted),
+            # Confirm initial portrait load completed with clean URL (no t= cache-buster).
+            initial_hud_reqs = [u for u in portrait_reqs if "operator_hud.webp" in u]
+            self.assertGreaterEqual(
+                len(initial_hud_reqs),
                 1,
-                f"Expected 1 initial cache-busted portrait fetch, got: {initial_cache_busted}",
+                f"Expected initial portrait fetch, got: {portrait_reqs}",
+            )
+            self.assertEqual(
+                [u for u in portrait_reqs if "t=" in u],
+                [],
+                f"Unexpected cache-busted portrait fetch(es): {portrait_reqs}",
             )
 
             # Reset counters, open Operator Studio (#opBtn), and confirm zero extra portrait
@@ -1072,13 +1077,10 @@ class TestOpRigBrowser(unittest.TestCase):
             page.wait_for_timeout(350)
 
             canvas_texts = page.evaluate("() => window.__opCanvasTexts.slice()")
-            cache_busted_after = [
-                u for u in portrait_reqs[before_open_reqs:] if "t=" in u
-            ]
             self.assertEqual(
-                cache_busted_after,
+                portrait_reqs[before_open_reqs:],
                 [],
-                f"Opening #opBtn triggered unexpected cache-busted portrait reload(s): {cache_busted_after}",
+                f"Opening #opBtn triggered unexpected portrait reload(s): {portrait_reqs[before_open_reqs:]}",
             )
             loading_frames = [t for t in canvas_texts if "LOADING OPERATOR" in t]
             self.assertEqual(
@@ -1087,22 +1089,22 @@ class TestOpRigBrowser(unittest.TestCase):
                 f"Opening #opBtn painted LOADING OPERATOR... frames: {loading_frames}",
             )
 
-            # Switching to a different operator in #opRoster must still load the new portrait.
-            before_switch_reqs = len(portrait_reqs)
+            # Switching to a different operator in #opRoster must still load and render the new portrait cleanly.
+            before_switch_draws = page.evaluate("() => window.__opDrawImages")
             page.click('#opRoster .op-card[data-idx="1"]')
             page.wait_for_function(
                 "() => document.getElementById('opTitle').textContent === 'OP · VANGUARD'",
                 timeout=3000,
             )
-            page.wait_for_timeout(250)
-            rig_reqs = [
-                u for u in portrait_reqs[before_switch_reqs:]
-                if "operator_rig.webp" in u and "t=" in u
-            ]
+            page.wait_for_function(
+                f"() => window.__opDrawImages > {before_switch_draws}",
+                timeout=3000,
+            )
+            page.wait_for_timeout(200)
             self.assertEqual(
-                len(rig_reqs),
-                1,
-                f"Expected 1 cache-busted fetch when switching operator, got: {rig_reqs}",
+                [u for u in portrait_reqs if "t=" in u],
+                [],
+                f"Unexpected cache-busted portrait fetch(es) after switch: {portrait_reqs}",
             )
             self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
         finally:
@@ -1118,7 +1120,7 @@ class TestOpRigBrowser(unittest.TestCase):
         page.on(
             "request",
             lambda req: portrait_reqs.append(req.url)
-            if "/assets/operator_hud.webp" in req.url and "t=" in req.url
+            if "/assets/operator_hud.webp" in req.url
             else None,
         )
         page.add_init_script(
@@ -1160,7 +1162,7 @@ class TestOpRigBrowser(unittest.TestCase):
         )
 
         def handle_portrait(route):
-            if fail_portrait["fail"] and "t=" in route.request.url:
+            if fail_portrait["fail"]:
                 route.abort()
             else:
                 route.continue_()
@@ -1174,17 +1176,28 @@ class TestOpRigBrowser(unittest.TestCase):
                 "() => window.__opCanvasTexts.some(function(t){ return t.indexOf('PORTRAIT UNAVAILABLE') >= 0; })",
                 timeout=5000,
             )
-            self.assertEqual(len(portrait_reqs), 1)
+            before_retry_reqs = len(portrait_reqs)
+            self.assertGreaterEqual(before_retry_reqs, 1)
+            self.assertEqual(
+                [u for u in portrait_reqs if "t=" in u],
+                [],
+                f"Unexpected cache-busted portrait fetch(es): {portrait_reqs}",
+            )
             self.assertEqual(page.evaluate("() => window.__opDrawImages"), 0)
 
             # Recover portrait asset and reopen Operator Studio -> must retry and render portrait.
             fail_portrait["fail"] = False
             page.click("#opBtn")
             page.wait_for_function("() => window.__opDrawImages > 0", timeout=5000)
-            self.assertEqual(
+            self.assertGreater(
                 len(portrait_reqs),
-                2,
+                before_retry_reqs,
                 f"Expected retry portrait fetch after imgError, got: {portrait_reqs}",
+            )
+            self.assertEqual(
+                [u for u in portrait_reqs if "t=" in u],
+                [],
+                f"Unexpected cache-busted retry portrait fetch(es): {portrait_reqs}",
             )
             self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
         finally:

@@ -8100,7 +8100,8 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
    }
    if(bi){
     if(op.portrait){
-     bi.src=op.portrait+(op.portrait.indexOf("?")>=0?"&":"?")+"t="+Date.now();
+     var curBiSrc=(bi.getAttribute?bi.getAttribute("src"):bi.src)||"";
+     if(curBiSrc!==op.portrait)bi.src=op.portrait;
      bi.style.display="block";
     }else{
      bi.style.display="none";
@@ -8132,7 +8133,7 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
     OP_STATE.imgError=true;
     scheduleOpRig();
    };
-   im.src=op.portrait+(op.portrait.indexOf("?")>=0?"&":"?")+"t="+Date.now();
+   im.src=op.portrait;
   }else{
    OP_STATE.imgSrc="";
    OP_STATE.img=null;

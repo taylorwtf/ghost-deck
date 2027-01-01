@@ -1161,6 +1161,13 @@ class TestOperatorAssets(unittest.TestCase):
             "  drawImage:function(im){ drawImages.push(im); },\n"
             "  fillText:function(txt){ drawTexts.push(txt); }\n"
             "};\n"
+            "var bootImgSrcWrites = [];\n"
+            "var bootImgEl = {style:{}};\n"
+            "var _bootImgSrc = '';\n"
+            "Object.defineProperty(bootImgEl, 'src', {\n"
+            "  get: function(){ return _bootImgSrc; },\n"
+            "  set: function(v){ _bootImgSrc = String(v); bootImgSrcWrites.push(_bootImgSrc); }\n"
+            "});\n"
             "var els = {\n"
             "  opRoster: {innerHTML:'', querySelectorAll:function(){return [];}},\n"
             "  opGenStat: {textContent:''},\n"
@@ -1174,7 +1181,7 @@ class TestOperatorAssets(unittest.TestCase):
             "  bootOpName: {textContent:''}, bootOpTag: {textContent:''}, bootOpStat: {textContent:''},\n"
             "  opTitle: {textContent:''}, opSrc: {textContent:''},\n"
             "  bootVid: {style:{}, getAttribute:function(){return '';}, setAttribute:function(){}, pause:function(){}, load:function(){}, play:function(){}},\n"
-            "  bootOpImg: {style:{}, src:''}\n"
+            "  bootOpImg: bootImgEl\n"
             "};\n"
             "function $(id){ return Object.prototype.hasOwnProperty.call(els, id) ? els[id] : null; }\n"
             "var document = { querySelectorAll: function(){ return []; } };\n"
@@ -1224,9 +1231,19 @@ class TestOperatorAssets(unittest.TestCase):
             "function flush(){ return new Promise(function(r){ setTimeout(r, 25); }); }\n"
             "var out = {};\n"
             "flush().then(function(){\n"
-            "  // Initial image loads successfully\n"
+            "  // Initial image loads successfully with clean URL (no t= cache-buster)\n"
+            "  out.initImgSrc = images[0].src;\n"
+            "  out.initBootImgWrites = bootImgSrcWrites.slice();\n"
             "  images[0].onload();\n"
             "  out.rosterInit = els.opRoster.innerHTML;\n"
+            "  // Opening drawer with unchanged active portrait must not create extra Image() or rewrite bootOpImg.src\n"
+            "  out.imgCountBeforeDrawer = images.length;\n"
+            "  out.bootWritesBeforeDrawer = bootImgSrcWrites.length;\n"
+            "  els.opBtn.onclick();\n"
+            "  return flush();\n"
+            "}).then(function(){\n"
+            "  out.imgCountAfterDrawer = images.length;\n"
+            "  out.bootWritesAfterDrawer = bootImgSrcWrites.length;\n"
             "  // Test 401 preserves roster\n"
             "  fetchMode = 'list_401';\n"
             "  els.opBtn.onclick();\n"
@@ -1244,6 +1261,8 @@ class TestOperatorAssets(unittest.TestCase):
             "  out.statAfter500 = els.opGenStat.textContent;\n"
             "  // Test double-click on #opGoBtn dispatches only 1 POST\n"
             "  fetchMode = 'post_gen';\n"
+            "  out.imgCountBeforeGen = images.length;\n"
+            "  out.bootWritesBeforeGen = bootImgSrcWrites.length;\n"
             "  els.opGoBtn.onclick();\n"
             "  out.disabledWhileGen = els.opGoBtn.disabled;\n"
             "  els.opGoBtn.onclick();\n"
@@ -1253,9 +1272,12 @@ class TestOperatorAssets(unittest.TestCase):
             "}).then(function(){\n"
             "  out.disabledAfterGen = els.opGoBtn.disabled;\n"
             "  out.statAfterGen = els.opGenStat.textContent;\n"
-            "  // Check last Image src has no double '?'\n"
+            "  out.imgCountAfterGen = images.length;\n"
+            "  out.bootWritesAfterGen = bootImgSrcWrites.length;\n"
+            "  // Check last Image src and bootOpImg.src are clean portrait URLs without t=\n"
             "  var lastImg = images[images.length - 1];\n"
             "  out.lastImgSrc = lastImg.src;\n"
+            "  out.lastBootImgSrc = els.bootOpImg.src;\n"
             "  // Trigger onerror on lastImg, then run drawOpRig()\n"
             "  drawTexts = []; drawImages = [];\n"
             "  lastImg.onerror();\n"
@@ -1268,6 +1290,18 @@ class TestOperatorAssets(unittest.TestCase):
             "  drawTexts = []; drawImages = [];\n"
             "  rafCb();\n"
             "  out.drawImagesAfterStale = drawImages.length;\n"
+            "  // Reopening drawer after onerror must retry loading the same portrait URL\n"
+            "  out.imgCountBeforeRetry = images.length;\n"
+            "  els.opBtn.onclick();\n"
+            "  return flush();\n"
+            "}).then(function(){\n"
+            "  out.imgCountAfterRetry = images.length;\n"
+            "  var retryImg = images[images.length - 1];\n"
+            "  out.retryImgSrc = retryImg.src;\n"
+            "  drawTexts = []; drawImages = [];\n"
+            "  retryImg.onload();\n"
+            "  rafCb();\n"
+            "  out.drawImagesAfterRetry = drawImages.length;\n"
             "  // Failing selectOperator shows error toast and alert sfx\n"
             "  fetchMode = 'select_500';\n"
             "  toasts = []; sfxLog = [];\n"
@@ -1290,6 +1324,11 @@ class TestOperatorAssets(unittest.TestCase):
             timeout=10,
         )
         out = json.loads(proc.stdout.strip())
+        self.assertEqual(out["initImgSrc"], "/assets/operator_hud.webp")
+        self.assertNotIn("t=", out["initImgSrc"])
+        self.assertEqual(out["initBootImgWrites"], ["/assets/operator_hud.webp"])
+        self.assertEqual(out["imgCountAfterDrawer"], out["imgCountBeforeDrawer"])
+        self.assertEqual(out["bootWritesAfterDrawer"], out["bootWritesBeforeDrawer"])
         self.assertIn("VALKYRIE", out["rosterInit"])
         self.assertEqual(out["rosterAfter401"], out["rosterInit"])
         self.assertIn("401", out["statAfter401"])
@@ -1300,11 +1339,19 @@ class TestOperatorAssets(unittest.TestCase):
         self.assertFalse(out["disabledAfterGen"])
         self.assertEqual(out["genPostCount"], 1)
         self.assertEqual(out["statAfterGen"], "SYNTH LOCKED · VALKYRIE")
-        self.assertEqual(out["lastImgSrc"].count("?"), 1)
-        self.assertIn("?v=1&t=", out["lastImgSrc"])
+        self.assertEqual(out["imgCountAfterGen"], out["imgCountBeforeGen"] + 1)
+        self.assertEqual(out["bootWritesAfterGen"], out["bootWritesBeforeGen"] + 1)
+        self.assertEqual(out["lastImgSrc"], "/assets/grok_1_abcd1234.png?v=1")
+        self.assertEqual(out["lastBootImgSrc"], "/assets/grok_1_abcd1234.png?v=1")
+        self.assertNotIn("t=", out["lastImgSrc"])
+        self.assertNotIn("t=", out["lastBootImgSrc"])
         self.assertIn("PORTRAIT UNAVAILABLE", out["drawTextsOnErr"])
         self.assertEqual(out["drawImagesOnErr"], 0)
         self.assertEqual(out["drawImagesAfterStale"], 0)
+        self.assertEqual(out["imgCountAfterRetry"], out["imgCountBeforeRetry"] + 1)
+        self.assertEqual(out["retryImgSrc"], "/assets/grok_1_abcd1234.png?v=1")
+        self.assertNotIn("t=", out["retryImgSrc"])
+        self.assertEqual(out["drawImagesAfterRetry"], 1)
         self.assertEqual(out["selectErrToast"], "disk full")
         self.assertEqual(out["selectErrSfx"], "alert")
         self.assertEqual(out["cycleSentName"], "RECON01")
