@@ -33,10 +33,12 @@ import argparse
 import dataclasses
 import inspect
 import json
+import math
 import os
 import shutil
 import sys
 import time
+import urllib.parse
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 if __package__ in (None, ""):  # pragma: no cover - direct chroot script execution
@@ -53,12 +55,14 @@ if __package__ in (None, ""):  # pragma: no cover - direct chroot script executi
         DEFAULT_LOCKFILE,
         DEFAULT_REPORT_PATH,
         DEFAULT_TUN_PATH,
+        DEFAULT_WG_HANDSHAKE_TIMEOUT_S,
         DEFAULT_WG_IFACE,
         DEFAULT_WG_LOCAL_CIDR,
         DEFAULT_WG_LOCAL_PORT,
         DEFAULT_WG_PEER_CIDR,
         DEFAULT_WG_PEER_IFACE,
         DEFAULT_WG_PEER_PORT,
+        DEFAULT_WG_REMOTE_HANDSHAKE_TIMEOUT_S,
         ENV_OPT_IN,
         EXPECTED_DECK_HOST,
         EXPECTED_DECK_PORT,
@@ -114,12 +118,14 @@ else:
         DEFAULT_LOCKFILE,
         DEFAULT_REPORT_PATH,
         DEFAULT_TUN_PATH,
+        DEFAULT_WG_HANDSHAKE_TIMEOUT_S,
         DEFAULT_WG_IFACE,
         DEFAULT_WG_LOCAL_CIDR,
         DEFAULT_WG_LOCAL_PORT,
         DEFAULT_WG_PEER_CIDR,
         DEFAULT_WG_PEER_IFACE,
         DEFAULT_WG_PEER_PORT,
+        DEFAULT_WG_REMOTE_HANDSHAKE_TIMEOUT_S,
         ENV_OPT_IN,
         EXPECTED_DECK_HOST,
         EXPECTED_DECK_PORT,
@@ -202,6 +208,7 @@ class ProbeConfig:
     peer_endpoint: Optional[str] = None
     peer_public_key: Optional[str] = None
     wg_private_key_file: Optional[str] = None
+    wg_handshake_timeout_s: Optional[float] = None
     htb_iface: Optional[str] = None
     allow_rndis_qdisc: bool = False
     control_url: Optional[str] = None
@@ -249,6 +256,59 @@ def resolve_control_url(config: ProbeConfig) -> str:
         peer_ip = config.wg_peer_cidr.split("/", 1)[0].strip()
         return f"http://{peer_ip}:{config.deck_port}/api/meta"
     return f"http://{config.deck_host}:{config.deck_port}/api/meta"
+
+
+def resolve_handshake_timeout_s(
+    config: ProbeConfig,
+    *,
+    loopback_mode: bool,
+) -> float:
+    """Resolve effective Stage 2A handshake timeout bounded to ``1..duration_s``."""
+    default_timeout = (
+        DEFAULT_WG_HANDSHAKE_TIMEOUT_S
+        if loopback_mode
+        else DEFAULT_WG_REMOTE_HANDSHAKE_TIMEOUT_S
+    )
+    requested = default_timeout
+    if config.wg_handshake_timeout_s is not None:
+        try:
+            candidate = float(config.wg_handshake_timeout_s)
+        except (TypeError, ValueError):
+            candidate = default_timeout
+        if math.isfinite(candidate):
+            requested = candidate
+    upper = max(float(MIN_DURATION_S), float(config.duration_s))
+    return max(float(MIN_DURATION_S), min(requested, upper))
+
+
+def resolve_tunnel_tcp_probe_target(config: ProbeConfig) -> Optional[Tuple[str, int]]:
+    """Derive a ``(host, port)`` TCP probe target from ``resolve_control_url``.
+
+    Returns a target only when the resolved control URL host matches the peer
+    tunnel IP so active probing stays strictly on the WireGuard tunnel.
+    """
+    control_url = resolve_control_url(config)
+    parsed = urllib.parse.urlsplit(control_url)
+    host = parsed.hostname
+    if not host:
+        return None
+    peer_ip = config.wg_peer_cidr.split("/", 1)[0].strip()
+    if host != peer_ip:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is None:
+        if parsed.scheme == "http":
+            port = 80
+        elif parsed.scheme == "https":
+            port = 443
+        else:
+            return None
+    if port < 1 or port > 65535:
+        return None
+    return host, int(port)
 
 
 def _norm_optional_str(value: Optional[str]) -> Optional[str]:
@@ -504,6 +564,13 @@ def run_probe(
             watchdog_pid = teardown_mgr.arm()
 
             # Stage 2A: WireGuard verification.
+            effective_handshake_timeout_s = resolve_handshake_timeout_s(
+                config,
+                loopback_mode=loopback_mode,
+            )
+            tcp_probe_target = (
+                None if loopback_mode else resolve_tunnel_tcp_probe_target(config)
+            )
             wg_kwargs: Dict[str, Any] = {
                 "wg_iface": config.wg_iface,
                 "peer_iface": config.wg_peer_iface,
@@ -515,7 +582,7 @@ def run_probe(
                 "peer_public_key": peer_public_key,
                 "peer_netns": planned_peer_netns,
                 "key_dir": paths["key_dir"],
-                "handshake_timeout_s": min(8.0, float(config.duration_s)),
+                "handshake_timeout_s": effective_handshake_timeout_s,
                 "which_fn": which_fn,
                 "run_cmd": run_cmd,
                 "registered_interfaces": teardown_plan.wg_interfaces,
@@ -524,6 +591,8 @@ def run_probe(
             }
             if _runner_accepts_kwarg(wg_runner, "local_private_key_file"):
                 wg_kwargs["local_private_key_file"] = wg_private_key_file
+            if _runner_accepts_kwarg(wg_runner, "tcp_probe_target"):
+                wg_kwargs["tcp_probe_target"] = tcp_probe_target
             wg_result = wg_runner(**wg_kwargs)
             teardown_mgr.sync_plan()
 
@@ -739,6 +808,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--wg-handshake-timeout",
+        type=float,
+        default=None,
+        help=(
+            f"Optional Stage 2A WireGuard handshake timeout in seconds "
+            f"(default: {DEFAULT_WG_HANDSHAKE_TIMEOUT_S:g}s local loopback, "
+            f"{DEFAULT_WG_REMOTE_HANDSHAKE_TIMEOUT_S:g}s remote peer; clamped to 1..--duration)."
+        ),
+    )
+    parser.add_argument(
         "--htb-iface",
         default=None,
         help=(
@@ -804,6 +883,7 @@ def main(
         peer_endpoint=args.peer_endpoint,
         peer_public_key=args.peer_public_key,
         wg_private_key_file=args.wg_private_key_file,
+        wg_handshake_timeout_s=args.wg_handshake_timeout,
         htb_iface=args.htb_iface,
         allow_rndis_qdisc=bool(args.allow_rndis_qdisc),
         control_url=args.control_url,

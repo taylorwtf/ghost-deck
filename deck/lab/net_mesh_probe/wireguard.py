@@ -14,7 +14,9 @@ Constraints:
 
 from __future__ import annotations
 
+import errno
 import os
+import select
 import shutil
 import socket
 import stat
@@ -23,6 +25,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import (
+    DEFAULT_WG_HANDSHAKE_TIMEOUT_S,
     DEFAULT_WG_IFACE,
     DEFAULT_WG_LOCAL_CIDR,
     DEFAULT_WG_LOCAL_PORT,
@@ -280,6 +283,28 @@ def _send_udp_probe(target_ip: str, port: int = 51899, payload: bytes = b"ghost-
                 pass
 
 
+def _send_tcp_probe(target_ip: str, port: int, timeout_s: float = 0.2) -> None:
+    """Attempt a brief non-blocking TCP connect across the tunnel to elicit RX traffic."""
+    sock: Optional[socket.socket] = None
+    try:
+        family = socket.AF_INET6 if ":" in target_ip else socket.AF_INET
+        sock = socket.socket(family, socket.SOCK_STREAM)
+        sock.setblocking(False)
+        err = sock.connect_ex((target_ip, int(port)))
+        if err in (errno.EINPROGRESS, errno.EALREADY, errno.EWOULDBLOCK):
+            wait_s = max(0.0, min(float(timeout_s), 0.2))
+            if wait_s > 0.0:
+                select.select([], [sock], [], wait_s)
+    except OSError:
+        pass
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
 def _is_perm_error(stderr: str) -> bool:
     low = stderr.lower()
     return "operation not permitted" in low or "permission denied" in low
@@ -307,11 +332,13 @@ def run_wireguard_stage2(
     local_private_key_file: Optional[str] = None,
     peer_netns: Optional[str] = None,
     key_dir: str,
-    handshake_timeout_s: float = 8.0,
+    handshake_timeout_s: float = DEFAULT_WG_HANDSHAKE_TIMEOUT_S,
+    tcp_probe_target: Optional[Tuple[str, int]] = None,
     which_fn: Callable[[str], Optional[str]] = shutil.which,
     run_cmd: CommandRunner = default_run_command,
     pubkey_runner: Optional[Callable[[str, str], Tuple[int, str, str]]] = None,
     udp_probe_fn: Callable[[str, int, bytes], None] = _send_udp_probe,
+    tcp_probe_fn: Callable[[str, int, float], None] = _send_tcp_probe,
     registered_interfaces: Optional[List[str]] = None,
     registered_netns: Optional[List[str]] = None,
     registered_files: Optional[List[str]] = None,
@@ -624,8 +651,26 @@ def run_wireguard_stage2(
     last_dump: Dict[str, Any] = {"interface": None, "peers": []}
     matched_peer: Optional[Dict[str, Any]] = None
 
+    effective_tcp_target: Optional[Tuple[str, int]] = None
+    if not loopback_mode and tcp_probe_target is not None:
+        try:
+            probe_host, probe_port = tcp_probe_target
+            probe_port_int = int(probe_port)
+            if str(probe_host).strip() == peer_ip and 1 <= probe_port_int <= 65535:
+                effective_tcp_target = (peer_ip, probe_port_int)
+        except (TypeError, ValueError):
+            effective_tcp_target = None
+
     while True:
         udp_probe_fn(peer_ip, 51899, b"ghost-deck-wg-lab-probe")
+        if effective_tcp_target is not None:
+            remaining_s = deadline - time.monotonic()
+            if remaining_s > 0.0:
+                tcp_probe_fn(
+                    effective_tcp_target[0],
+                    effective_tcp_target[1],
+                    min(0.2, remaining_s),
+                )
         rc, out, _ = run_cmd([wg_path, "show", wg_iface, "dump"], 5.0)
         if rc == 0:
             last_dump = parse_wg_dump(out)
@@ -637,16 +682,30 @@ def run_wireguard_stage2(
                 ):
                     matched_peer = peer
                     break
-        if matched_peer is not None or time.monotonic() >= deadline:
+        remaining_s = deadline - time.monotonic()
+        if matched_peer is not None or remaining_s <= 0.0:
             break
-        time.sleep(0.2)
+        time.sleep(min(0.2, remaining_s))
 
     if matched_peer is None:
         first_peer = last_dump["peers"][0] if last_dump["peers"] else None
+        detail = f"no completed handshake with non-zero rx/tx counters within {handshake_timeout_s}s"
+        if (
+            not loopback_mode
+            and first_peer is not None
+            and first_peer.get("latest_handshake_epoch", 0) > 0
+            and first_peer.get("tx_bytes", 0) > 0
+            and first_peer.get("rx_bytes", 0) == 0
+        ):
+            detail = (
+                f"handshake completed with tx_bytes={first_peer['tx_bytes']} but rx_bytes=0 "
+                f"within {handshake_timeout_s}s (firewalled remote peer may drop unsolicited "
+                "UDP probes; WireGuard passive keepalive requires >10s or a reachable tunnel TCP endpoint)"
+            )
         return {
             "status": "STANDBY",
             "reason": STANDBY_HANDSHAKE_TIMEOUT,
-            "detail": f"no completed handshake with non-zero rx/tx counters within {handshake_timeout_s}s",
+            "detail": detail,
             "interface": wg_iface,
             "mode": mode,
             "local_public_key": local_pub,
