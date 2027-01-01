@@ -27,6 +27,7 @@ try:
     from deck.lab.runtime import (
         JSON_LOAD_MISSING,
         JSON_LOAD_OK,
+        lab_runtime_dir,
         load_json_with_status,
     )
 except ImportError:  # pragma: no cover - direct script execution inside chroot
@@ -36,6 +37,7 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
     from runtime import (  # type: ignore
         JSON_LOAD_MISSING,
         JSON_LOAD_OK,
+        lab_runtime_dir,
         load_json_with_status,
     )
 
@@ -424,6 +426,109 @@ def evaluate_soak_gate(
     }
 
 
+def evaluate_wifi_monitor_smoke_gate(
+    out_dir: Optional[Union[str, Path]] = None,
+    *,
+    gate_number: int = 1,
+    gate_name: str = "wifi_monitor_smoke",
+    smoke_filename: str = "latest_smoke.json",
+    min_valid_frames: int = 1,
+    require_rollback_verified: bool = True,
+) -> Dict[str, Any]:
+    """Evaluate persisted ``wifi_monitor_smoke.py`` hardware verification results."""
+    resolved_dir = (
+        Path(out_dir)
+        if out_dir is not None
+        else lab_runtime_dir("wifi_monitor_smoke")
+    )
+    smoke_path = resolved_dir / smoke_filename
+    load_res = load_json_with_status(smoke_path)
+    if load_res.status == JSON_LOAD_MISSING:
+        return {
+            "gate": gate_number,
+            "name": gate_name,
+            "status": "PENDING",
+            "reason": f"no wifi_monitor_smoke report found at {smoke_path}",
+        }
+    if load_res.status != JSON_LOAD_OK or load_res.data is None:
+        return {
+            "gate": gate_number,
+            "name": gate_name,
+            "status": "FAIL",
+            "reason": load_res.reason or f"invalid smoke report at {smoke_path}",
+        }
+    smoke = load_res.data
+
+    failures: List[str] = []
+    if smoke.get("status") != "PASS":
+        failures.append(f"smoke status={smoke.get('status')!r}")
+    if not is_strict_true(smoke.get("passed")):
+        failures.append(f"passed is not True ({smoke.get('passed')!r})")
+    if not is_strict_true(smoke.get("firmware_accepted_monitor")):
+        failures.append(
+            "firmware_accepted_monitor is not True "
+            f"({smoke.get('firmware_accepted_monitor')!r})"
+        )
+
+    valid_frames = as_non_negative_int(smoke.get("valid_radiotap_frames"))
+    if valid_frames is None:
+        failures.append(
+            "valid_radiotap_frames is missing or invalid "
+            f"({smoke.get('valid_radiotap_frames')!r})"
+        )
+        valid_frames = 0
+    elif valid_frames < min_valid_frames:
+        failures.append(
+            f"valid_radiotap_frames {valid_frames} < required {min_valid_frames}"
+        )
+
+    raw_packets = as_non_negative_int(smoke.get("raw_packets_received"))
+    if raw_packets is None:
+        raw_packets = 0
+
+    rollback_ok = is_strict_true(smoke.get("rollback_verified"))
+    con_mode_after = as_non_negative_int(smoke.get("con_mode_after"))
+    if require_rollback_verified:
+        if not rollback_ok:
+            failures.append(
+                f"rollback_verified is not True ({smoke.get('rollback_verified')!r})"
+            )
+        if con_mode_after != 0:
+            failures.append(
+                f"con_mode_after={smoke.get('con_mode_after')!r} (expected 0)"
+            )
+
+    metrics: Dict[str, Any] = {
+        "valid_radiotap_frames": valid_frames,
+        "raw_packets_received": raw_packets,
+        "firmware_accepted_monitor": is_strict_true(
+            smoke.get("firmware_accepted_monitor")
+        ),
+        "rollback_verified": rollback_ok,
+        "con_mode_after": con_mode_after,
+    }
+
+    if failures:
+        return {
+            "gate": gate_number,
+            "name": gate_name,
+            "status": "FAIL",
+            "reason": "; ".join(failures),
+            **metrics,
+        }
+
+    return {
+        "gate": gate_number,
+        "name": gate_name,
+        "status": "PASS",
+        "reason": (
+            f"wifi monitor smoke passed ({valid_frames} valid radiotap frames, "
+            "firmware accepted con_mode=4, rollback to con_mode=0 verified)"
+        ),
+        **metrics,
+    }
+
+
 def assemble_gate_report(
     out_dir: Union[str, Path],
     gates: Sequence[Dict[str, Any]],
@@ -491,6 +596,7 @@ __all__ = [
     "as_strict_int",
     "assemble_gate_report",
     "evaluate_soak_gate",
+    "evaluate_wifi_monitor_smoke_gate",
     "is_strict_false",
     "is_strict_true",
     "run_gates_cli",
