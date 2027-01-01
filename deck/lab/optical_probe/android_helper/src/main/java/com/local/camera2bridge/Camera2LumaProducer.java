@@ -42,16 +42,19 @@ public final class Camera2LumaProducer {
     private static final long MIN_INTERVAL_MS = 250L;
     public static final long INITIAL_RECONNECT_DELAY_MS = ReconnectBackoff.INITIAL_DELAY_MS;
     public static final long MAX_RECONNECT_DELAY_MS = ReconnectBackoff.MAX_DELAY_MS;
+    public static final long OPEN_CLOSE_TIMEOUT_MS =
+            CameraOpenCloseGate.DEFAULT_OPEN_CLOSE_TIMEOUT_MS;
 
     private final Context context;
     private final OpticalFrameWriter writer;
     private final String requestedCameraId;
     private final long intervalMs;
     private final ReconnectBackoff reconnectBackoff = new ReconnectBackoff();
+    private final CameraOpenCloseGate openCloseGate = new CameraOpenCloseGate();
 
     private HandlerThread workerThread;
-    private Handler workerHandler;
-    private CameraDevice cameraDevice;
+    private volatile Handler workerHandler;
+    private volatile CameraDevice cameraDevice;
     private CameraCaptureSession captureSession;
     private ImageReader imageReader;
     private String activeCameraId;
@@ -65,8 +68,9 @@ public final class Camera2LumaProducer {
                 return;
             }
             triggerSingleCapture();
-            if (running && workerHandler != null) {
-                workerHandler.postDelayed(this, intervalMs);
+            Handler handler = workerHandler;
+            if (running && handler != null) {
+                handler.postDelayed(this, intervalMs);
             }
         }
     };
@@ -91,6 +95,19 @@ public final class Camera2LumaProducer {
         this.intervalMs = Math.max(MIN_INTERVAL_MS, intervalMs);
     }
 
+    public boolean isRunning() {
+        return running;
+    }
+
+    public boolean matchesConfig(String cameraId, long requestedIntervalMs) {
+        return CameraOpenCloseGate.isSameConfig(
+                this.requestedCameraId,
+                this.intervalMs,
+                cameraId,
+                requestedIntervalMs,
+                MIN_INTERVAL_MS);
+    }
+
     public synchronized void start() {
         if (running) {
             return;
@@ -98,6 +115,7 @@ public final class Camera2LumaProducer {
         running = true;
         lastWriteElapsedMs = 0L;
         reconnectBackoff.reset();
+        openCloseGate.reset();
         workerThread = new HandlerThread("Camera2LumaWorker");
         workerThread.start();
         workerHandler = new Handler(workerThread.getLooper());
@@ -114,11 +132,20 @@ public final class Camera2LumaProducer {
             return;
         }
         running = false;
-        if (workerHandler != null) {
-            workerHandler.removeCallbacks(reconnectRunnable);
-            workerHandler.removeCallbacks(captureTickRunnable);
-            workerHandler.removeCallbacksAndMessages(null);
-            workerHandler.post(new Runnable() {
+        Handler handler = workerHandler;
+        if (handler != null) {
+            handler.removeCallbacks(reconnectRunnable);
+            handler.removeCallbacks(captureTickRunnable);
+        }
+        boolean openSettled = openCloseGate.stopAndAwaitOpen(OPEN_CLOSE_TIMEOUT_MS);
+        if (!openSettled) {
+            Log.w(TAG, "Timed out waiting " + OPEN_CLOSE_TIMEOUT_MS
+                    + "ms for in-flight camera open; proceeding with teardown");
+        }
+        if (handler != null) {
+            handler.removeCallbacks(reconnectRunnable);
+            handler.removeCallbacks(captureTickRunnable);
+            handler.post(new Runnable() {
                 @Override
                 public void run() {
                     closeCameraResources();
@@ -181,7 +208,23 @@ public final class Camera2LumaProducer {
                     2);
             imageReader.setOnImageAvailableListener(onImageAvailableListener, workerHandler);
 
-            manager.openCamera(camId, cameraStateCallback, workerHandler);
+            if (!openCloseGate.beginOpen()) {
+                closeCameraResources();
+                return;
+            }
+            boolean openDispatched = false;
+            try {
+                if (Build.VERSION.SDK_INT >= 28) {
+                    manager.openCamera(camId, callbackExecutor, cameraStateCallback);
+                } else {
+                    manager.openCamera(camId, cameraStateCallback, workerHandler);
+                }
+                openDispatched = true;
+            } finally {
+                if (!openDispatched) {
+                    openCloseGate.finishOpen();
+                }
+            }
         } catch (SecurityException se) {
             Log.e(TAG, "Camera permission denied", se);
             emitStandby("STANDBY_PERMISSION_DENIED", activeCameraId);
@@ -251,13 +294,46 @@ public final class Camera2LumaProducer {
         return (best != null) ? best : sizes[0];
     }
 
+    private final Executor callbackExecutor = new Executor() {
+        @Override
+        public void execute(Runnable command) {
+            dispatchToWorkerOrDirect(command);
+        }
+    };
+
+    private void dispatchToWorkerOrDirect(Runnable command) {
+        if (command == null) {
+            return;
+        }
+        final Handler handler = workerHandler;
+        CameraOpenCloseGate.dispatchOrRunDirectly(
+                (handler != null) ? new CameraOpenCloseGate.PostTarget() {
+                    @Override
+                    public boolean post(Runnable r) {
+                        return handler.post(r);
+                    }
+                } : null,
+                command);
+    }
+
     private final CameraDevice.StateCallback cameraStateCallback =
             new CameraDevice.StateCallback() {
                 @Override
-                public void onOpened(CameraDevice camera) {
-                    if (!running) {
-                        camera.close();
+                public void onOpened(final CameraDevice camera) {
+                    boolean accepted = openCloseGate.completeOpenOrClose(new Runnable() {
+                        @Override
+                        public void run() {
+                            safeCloseCamera(camera);
+                        }
+                    });
+                    if (!accepted || !running) {
+                        if (accepted) {
+                            safeCloseCamera(camera);
+                        }
                         return;
+                    }
+                    if (cameraDevice != null && cameraDevice != camera) {
+                        safeCloseCamera(cameraDevice);
                     }
                     cameraDevice = camera;
                     reconnectBackoff.reset();
@@ -266,20 +342,46 @@ public final class Camera2LumaProducer {
 
                 @Override
                 public void onDisconnected(CameraDevice camera) {
-                    Log.w(TAG, "Camera disconnected: " + camera.getId());
-                    emitStandby("STANDBY_CAMERA_BUSY", camera.getId());
+                    String camId = (camera != null) ? camera.getId() : activeCameraId;
+                    boolean matchesActive = (camera != null && cameraDevice == camera);
+                    if (matchesActive) {
+                        cameraDevice = null;
+                    }
+                    safeCloseCamera(camera);
+                    CameraOpenCloseGate.CallbackDisposition disposition =
+                            openCloseGate.onCameraFailure(matchesActive);
+                    if (disposition
+                            != CameraOpenCloseGate.CallbackDisposition.HANDLE_FAILURE_AND_RECONNECT
+                            || !running) {
+                        return;
+                    }
+                    Log.w(TAG, "Camera disconnected: " + camId);
+                    emitStandby("STANDBY_CAMERA_BUSY", camId);
                     closeCameraResources();
                     scheduleReconnect();
                 }
 
                 @Override
                 public void onError(CameraDevice camera, int error) {
-                    Log.e(TAG, "Camera error " + error + " on camera " + camera.getId());
+                    String camId = (camera != null) ? camera.getId() : activeCameraId;
+                    boolean matchesActive = (camera != null && cameraDevice == camera);
+                    if (matchesActive) {
+                        cameraDevice = null;
+                    }
+                    safeCloseCamera(camera);
+                    CameraOpenCloseGate.CallbackDisposition disposition =
+                            openCloseGate.onCameraFailure(matchesActive);
+                    if (disposition
+                            != CameraOpenCloseGate.CallbackDisposition.HANDLE_FAILURE_AND_RECONNECT
+                            || !running) {
+                        return;
+                    }
+                    Log.e(TAG, "Camera error " + error + " on camera " + camId);
                     String reason = (error == CameraDevice.StateCallback.ERROR_CAMERA_IN_USE
                             || error == CameraDevice.StateCallback.ERROR_MAX_CAMERAS_IN_USE)
                             ? "STANDBY_CAMERA_BUSY"
                             : "STANDBY_CAMERA_ERROR";
-                    emitStandby(reason, camera.getId());
+                    emitStandby(reason, camId);
                     closeCameraResources();
                     scheduleReconnect();
                 }
@@ -302,14 +404,18 @@ public final class Camera2LumaProducer {
                             return;
                         }
                         captureSession = session;
-                        if (workerHandler != null) {
-                            workerHandler.removeCallbacks(captureTickRunnable);
-                            workerHandler.post(captureTickRunnable);
+                        Handler handler = workerHandler;
+                        if (handler != null) {
+                            handler.removeCallbacks(captureTickRunnable);
+                            handler.post(captureTickRunnable);
                         }
                     }
 
                     @Override
                     public void onConfigureFailed(CameraCaptureSession session) {
+                        if (!running) {
+                            return;
+                        }
                         Log.e(TAG, "Camera capture session configuration failed");
                         emitStandby("STANDBY_CAMERA_ERROR", activeCameraId);
                         closeCameraResources();
@@ -320,18 +426,10 @@ public final class Camera2LumaProducer {
         try {
             if (Build.VERSION.SDK_INT >= 28) {
                 OutputConfiguration outCfg = new OutputConfiguration(imageReader.getSurface());
-                Executor executor = new Executor() {
-                    @Override
-                    public void execute(Runnable command) {
-                        if (workerHandler != null) {
-                            workerHandler.post(command);
-                        }
-                    }
-                };
                 SessionConfiguration sessionCfg = new SessionConfiguration(
                         SessionConfiguration.SESSION_REGULAR,
                         Collections.singletonList(outCfg),
-                        executor,
+                        callbackExecutor,
                         sessionCallback);
                 camera.createCaptureSession(sessionCfg);
             } else {
@@ -436,8 +534,9 @@ public final class Camera2LumaProducer {
     }
 
     private void closeCameraResources() {
-        if (workerHandler != null) {
-            workerHandler.removeCallbacks(captureTickRunnable);
+        Handler handler = workerHandler;
+        if (handler != null) {
+            handler.removeCallbacks(captureTickRunnable);
         }
         if (captureSession != null) {
             try {
@@ -446,11 +545,9 @@ public final class Camera2LumaProducer {
             }
             captureSession = null;
         }
-        if (cameraDevice != null) {
-            try {
-                cameraDevice.close();
-            } catch (RuntimeException ignored) {
-            }
+        CameraDevice device = cameraDevice;
+        if (device != null) {
+            safeCloseCamera(device);
             cameraDevice = null;
         }
         if (imageReader != null) {
@@ -459,6 +556,16 @@ public final class Camera2LumaProducer {
             } catch (RuntimeException ignored) {
             }
             imageReader = null;
+        }
+    }
+
+    private static void safeCloseCamera(CameraDevice camera) {
+        if (camera == null) {
+            return;
+        }
+        try {
+            camera.close();
+        } catch (RuntimeException ignored) {
         }
     }
 }
