@@ -82,6 +82,7 @@ class TestRfWatchdog(unittest.TestCase):
             "MIB_OBS": rf_watchdog.MIB_OBS,
             "PAGING_OBS": rf_watchdog.PAGING_OBS,
             "ha_push": rf_watchdog.ha_push,
+            "wake_ha_worker": rf_watchdog.wake_ha_worker,
             "_hb": rf_watchdog._hb,
         }
         self._orig_alert_t = dict(rf_watchdog.ALERT_T)
@@ -96,6 +97,7 @@ class TestRfWatchdog(unittest.TestCase):
         rf_watchdog.MIB_OBS = self.mib_obs_path
         rf_watchdog.PAGING_OBS = self.paging_obs_path
         rf_watchdog.ha_push = lambda *args, **kwargs: None
+        rf_watchdog.wake_ha_worker = lambda *args, **kwargs: False
         rf_watchdog._hb = 0
         rf_watchdog.ALERT_T.clear()
 
@@ -226,6 +228,25 @@ class TestRfWatchdog(unittest.TestCase):
             return conn.execute(
                 "SELECT ts, src, kind, data FROM events WHERE kind = ?", (kind,)
             ).fetchall()
+        finally:
+            conn.close()
+
+    def _fetch_outbox(self):
+        conn = sqlite3.connect(self.db_path)
+        try:
+            has_tbl = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ha_outbox'"
+            ).fetchone()
+            if not has_tbl:
+                return []
+            rows = conn.execute(
+                "SELECT id, entity, state, attrs, created_ts, attempts, next_attempt_ts "
+                "FROM ha_outbox ORDER BY id ASC"
+            ).fetchall()
+            return [
+                (rid, entity, state, json.loads(attrs), created_ts, attempts, next_ts)
+                for rid, entity, state, attrs, created_ts, attempts, next_ts in rows
+            ]
         finally:
             conn.close()
 
@@ -433,10 +454,10 @@ class TestRfWatchdog(unittest.TestCase):
         self.assertEqual(wl_alerts[0]["data"], watched_key + " back after 45m offline")
         self.assertNotIn("msg", wl_alerts[0])
 
-        # Verify HA push received populated data and key attributes for WATCHLIST_SEEN.
-        wl_pushes = [p for p in pushes if p[0] == "sensor.rfdeck_alert" and p[1] == "WATCHLIST_SEEN"]
-        self.assertEqual(len(wl_pushes), 1)
-        _, _, attrs = wl_pushes[0]
+        # Verify HA outbox received populated data and key attributes for WATCHLIST_SEEN.
+        wl_outbox = [r for r in self._fetch_outbox() if r[1] == "sensor.rfdeck_alert" and r[2] == "WATCHLIST_SEEN"]
+        self.assertEqual(len(wl_outbox), 1)
+        attrs = wl_outbox[0][3]
         self.assertEqual(attrs["sev"], "HIGH")
         self.assertEqual(attrs["key"], "WATCH:" + watched_key)
         self.assertEqual(attrs["data"], watched_key + " back after 45m offline")
@@ -460,7 +481,7 @@ class TestRfWatchdog(unittest.TestCase):
         self.assertTrue(wrote)
         self.assertAlmostEqual(base["watch_state"][watched_key]["last"], t1 - 5, places=3)
         self.assertEqual(len([a for a in alerts if a.get("rule") == "WATCHLIST_SEEN"]), 1)
-        self.assertEqual(len([p for p in pushes if p[0] == "sensor.rfdeck_alert" and p[1] == "WATCHLIST_SEEN"]), 1)
+        self.assertEqual(len([r for r in self._fetch_outbox() if r[1] == "sensor.rfdeck_alert" and r[2] == "WATCHLIST_SEEN"]), 1)
         self.assertEqual(len(self._fetch_events("WATCHLIST_SEEN")), 1)
 
         # After the 900s cooldown expires, a new reappearance fires both alert and DB event.
@@ -478,7 +499,7 @@ class TestRfWatchdog(unittest.TestCase):
         self.assertEqual(len(wl_alerts_after), 2)
         self.assertEqual(wl_alerts_after[-1]["data"], watched_key + " back after 47m offline")
         self.assertEqual(wl_alerts_after[-1]["key"], "WATCH:" + watched_key)
-        self.assertEqual(len([p for p in pushes if p[0] == "sensor.rfdeck_alert" and p[1] == "WATCHLIST_SEEN"]), 2)
+        self.assertEqual(len([r for r in self._fetch_outbox() if r[1] == "sensor.rfdeck_alert" and r[2] == "WATCHLIST_SEEN"]), 2)
         self.assertEqual(len(self._fetch_events("WATCHLIST_SEEN")), 2)
 
     def test_skips_watchdog_json_writes_on_unchanged_cycles_while_updating_state(self):
@@ -597,7 +618,7 @@ class TestRfWatchdog(unittest.TestCase):
             json.dump({"alerts": "not-a-list"}, f)
         self.assertEqual(rf_watchdog.load_alerts(self.out_path), [])
 
-        # Mixed valid and invalid alert items -> filters invalid, marks missing _pushed
+        # Mixed valid and invalid alert items -> filters invalid and strips any legacy _pushed key
         with open(self.out_path, "w", encoding="utf-8") as f:
             json.dump(
                 {
@@ -619,9 +640,9 @@ class TestRfWatchdog(unittest.TestCase):
         hydrated = rf_watchdog.load_alerts(self.out_path)
         self.assertEqual(len(hydrated), 2)
         self.assertEqual(hydrated[0]["rule"], "EVIL_TWIN")
-        self.assertIn("_pushed", hydrated[0])
+        self.assertNotIn("_pushed", hydrated[0])
         self.assertEqual(hydrated[1]["rule"], "NEW_BSSID")
-        self.assertEqual(hydrated[1]["_pushed"], 1234.5)
+        self.assertNotIn("_pushed", hydrated[1])
 
     def test_restart_hydration_preserves_alerts_dedupes_evil_twin_and_skips_ha_push(self):
         now_ts = time.time()
@@ -638,7 +659,8 @@ class TestRfWatchdog(unittest.TestCase):
         alerts = rf_watchdog.load_alerts(self.out_path)
         base, alerts, _ = rf_watchdog.run_cycle(base, alerts, dirty=dirty)
         self.assertEqual(len([a for a in alerts if a.get("rule") == "EVIL_TWIN"]), 1)
-        self.assertEqual(len([p for p in pushed if p[0] == "sensor.rfdeck_alert" and p[1] == "EVIL_TWIN"]), 1)
+        outbox_c1 = self._fetch_outbox()
+        self.assertEqual(len([r for r in outbox_c1 if r[1] == "sensor.rfdeck_alert" and r[2] == "EVIL_TWIN"]), 1)
 
         # Simulate daemon restart: reset in-memory ALERT_T and _hb, reload BASE and OUT.
         pushed.clear()
@@ -648,13 +670,14 @@ class TestRfWatchdog(unittest.TestCase):
         restarted_alerts = rf_watchdog.load_alerts(self.out_path)
         self.assertEqual(len(restarted_alerts), len(alerts))
 
-        # First cycle after restart: preserves prior alerts, emits no duplicate EVIL_TWIN, zero alert ha_push.
+        # First cycle after restart: preserves prior alerts, emits no duplicate EVIL_TWIN, zero new outbox rows.
         restarted_base, restarted_alerts, _ = rf_watchdog.run_cycle(
             restarted_base, restarted_alerts, dirty=restarted_dirty
         )
         evil_alerts = [a for a in restarted_alerts if a.get("rule") == "EVIL_TWIN"]
         self.assertEqual(len(evil_alerts), 1)
         self.assertEqual(len(self._fetch_events("EVIL_TWIN")), 1)
+        self.assertEqual(len(self._fetch_outbox()), len(outbox_c1))
         alert_pushes = [p for p in pushed if p[0] == "sensor.rfdeck_alert"]
         self.assertEqual(alert_pushes, [])
 
@@ -662,6 +685,7 @@ class TestRfWatchdog(unittest.TestCase):
             persisted = json.load(f)
         self.assertEqual(len([a for a in persisted["alerts"] if a.get("rule") == "EVIL_TWIN"]), 1)
         self.assertEqual(len(persisted["alerts"]), len(alerts))
+        self.assertTrue(all("_pushed" not in a for a in persisted["alerts"]))
 
         # WD_RESET must still clear both baseline and hydrated alerts.
         conn = sqlite3.connect(self.db_path)
@@ -934,7 +958,9 @@ class TestRfWatchdog(unittest.TestCase):
         alert_t_before = dict(rf_watchdog.ALERT_T)
 
         pushed = []
+        wakes = []
         rf_watchdog.ha_push = lambda *args, **kwargs: pushed.append((args, kwargs))
+        rf_watchdog.wake_ha_worker = lambda: wakes.append(True) or True
 
         orig_connect = sqlite3.connect
 
@@ -955,22 +981,25 @@ class TestRfWatchdog(unittest.TestCase):
             with self.assertRaises(sqlite3.OperationalError):
                 rf_watchdog.run_cycle(base, alerts, dirty=False)
 
-        # Caller inputs, module globals, disk files, DB events, and HA pushes must be untouched.
+        # Caller inputs, module globals, disk files, DB events/outbox, and HA pushes/wakes must be untouched.
         self.assertEqual(base, base_before)
         self.assertEqual(alerts, alerts_before)
         self.assertEqual(rf_watchdog.ALERT_T, alert_t_before)
         self.assertEqual(rf_watchdog._hb, 5)
         self.assertEqual(pushed, [])
+        self.assertEqual(wakes, [])
         self.assertEqual(self._fetch_events(), [])
+        self.assertEqual(self._fetch_outbox(), [])
         self.assertFalse(os.path.exists(self.out_path))
         with open(self.base_path, "r", encoding="utf-8") as f:
             self.assertEqual(json.load(f), base_before)
 
-        # Next healthy cycle must re-evaluate and commit all 6 event types and update watchdog.json.
+        # Next healthy cycle must re-evaluate and commit all 6 event types, enqueue ha_outbox, and update watchdog.json.
         base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
         self.assertTrue(wrote)
         self.assertEqual(rf_watchdog._hb, 6)
-        self.assertTrue(len(pushed) > 0)
+        self.assertEqual(len(wakes), 1)
+        self.assertTrue(len(self._fetch_outbox()) > 0)
 
         kinds = {row[2] for row in self._fetch_events()}
         self.assertEqual(
@@ -1474,6 +1503,8 @@ class TestRfWatchdogHaPush(unittest.TestCase):
             "HA_QUEUE_MAX": rf_watchdog.HA_QUEUE_MAX,
             "HA_BACKOFF_BASE": rf_watchdog.HA_BACKOFF_BASE,
             "HA_BACKOFF_MAX": rf_watchdog.HA_BACKOFF_MAX,
+            "HA_OUTBOX_MAX_ROWS": rf_watchdog.HA_OUTBOX_MAX_ROWS,
+            "HA_OUTBOX_MAX_AGE_S": rf_watchdog.HA_OUTBOX_MAX_AGE_S,
             "_hb": rf_watchdog._hb,
         }
         self._orig_alert_t = dict(rf_watchdog.ALERT_T)
@@ -1725,6 +1756,214 @@ class TestRfWatchdogHaPush(unittest.TestCase):
             self.assertEqual(rf_watchdog._ha_consec_fails, 0)
             rf_watchdog.stop_ha_worker(timeout=2.0, drain=True)
 
+    def _fetch_outbox_rows(self):
+        conn = sqlite3.connect(self.db_path)
+        try:
+            has_tbl = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ha_outbox'"
+            ).fetchone()
+            if not has_tbl:
+                return []
+            return conn.execute(
+                "SELECT id, entity, state, attrs, created_ts, attempts, next_attempt_ts "
+                "FROM ha_outbox ORDER BY id ASC"
+            ).fetchall()
+        finally:
+            conn.close()
+
+    def test_ha_ok_atomic_update_on_success_not_on_failure_and_emits_ha_ts(self):
+        self.assertEqual(self._orig_attrs["HA_OK"], "/data/adb/edge-core/ha_ok")
+
+        ha_ok = os.path.join(self.tmpdir, "nested", "ha_ok")
+        rf_watchdog.HA_OK = ha_ok
+
+        # Network error -> must NOT create ha_ok.
+        with mock.patch("rf_watchdog.urllib.request.urlopen", side_effect=OSError("down")):
+            self.assertFalse(rf_watchdog._ha_deliver("sensor.rfdeck_link", "LIVE", {}))
+        self.assertFalse(os.path.exists(ha_ok))
+
+        # Reset cooldown and simulate non-2xx HTTP status -> must NOT create ha_ok.
+        rf_watchdog._ha_consec_fails = 0
+        rf_watchdog._ha_cooldown_until = 0.0
+        bad_resp = mock.MagicMock()
+        bad_resp.__enter__.return_value = bad_resp
+        bad_resp.read.return_value = b"err"
+        bad_resp.status = 502
+        with mock.patch("rf_watchdog.urllib.request.urlopen", return_value=bad_resp):
+            self.assertFalse(rf_watchdog._ha_deliver("sensor.rfdeck_link", "LIVE", {}))
+        self.assertFalse(os.path.exists(ha_ok))
+
+        # Reset cooldown and simulate HTTP 200 -> atomically creates ha_ok with non-null mtime (ha_ts).
+        rf_watchdog._ha_consec_fails = 0
+        rf_watchdog._ha_cooldown_until = 0.0
+        ok_resp = mock.MagicMock()
+        ok_resp.__enter__.return_value = ok_resp
+        ok_resp.read.return_value = b"{}"
+        ok_resp.status = 200
+        with mock.patch("rf_watchdog.urllib.request.urlopen", return_value=ok_resp):
+            self.assertTrue(rf_watchdog._ha_deliver("sensor.rfdeck_alert", "NEW_BSSID", {"sev": "INFO"}))
+        self.assertTrue(os.path.exists(ha_ok))
+        ha_ts_1 = os.path.getmtime(ha_ok)
+        self.assertIsNotNone(ha_ts_1)
+        self.assertGreater(ha_ts_1, 0)
+        # No leftover temp files in parent directory.
+        leftovers = [n for n in os.listdir(os.path.dirname(ha_ok)) if n.endswith(".tmp")]
+        self.assertEqual(leftovers, [])
+
+    def test_watchdog_state_json_contains_zero_pushed_keys(self):
+        now_ts = time.time()
+        self._insert_wifi([
+            ("aa:bb:cc:dd:ee:01", "CleanNet", 1, 2412, -50, "WPA2", "Vendor", now_ts, now_ts),
+        ])
+        ok_resp = mock.MagicMock()
+        ok_resp.__enter__.return_value = ok_resp
+        ok_resp.read.return_value = b"{}"
+        ok_resp.status = 200
+
+        with mock.patch("rf_watchdog.urllib.request.urlopen", return_value=ok_resp):
+            base, alerts, _ = rf_watchdog.run_cycle(
+                {"bssids": {}, "ssid_bss": {}},
+                [{"ts": "t0", "sev": "INFO", "rule": "LEGACY", "data": "old", "_pushed": 123.0}],
+                dirty=False,
+            )
+            rf_watchdog.stop_ha_worker(timeout=2.0, drain=True)
+
+        self.assertTrue(all("_pushed" not in a for a in alerts))
+        with open(self.out_path, "r", encoding="utf-8") as f:
+            persisted = json.load(f)
+        self.assertGreaterEqual(len(persisted["alerts"]), 2)
+        self.assertTrue(all("_pushed" not in a for a in persisted["alerts"]))
+
+    def test_outbox_retries_after_failure_with_backoff_and_deletes_on_success(self):
+        rf_watchdog.HA_BACKOFF_BASE = 0.08
+        rf_watchdog.HA_BACKOFF_MAX = 0.5
+        now_ts = time.time()
+        self._insert_wifi([
+            ("aa:bb:cc:dd:ee:01", "RetryNet", 1, 2412, -50, "WPA2", "Vendor", now_ts, now_ts),
+        ])
+
+        delivered_alert = threading.Event()
+        attempts_seen = []
+
+        def flaky_urlopen(req, timeout=None):
+            entity = req.full_url.rsplit("/", 1)[-1]
+            payload = json.loads(req.data.decode())
+            if entity == "sensor.rfdeck_alert":
+                attempts_seen.append(payload)
+                if len(attempts_seen) < 3:
+                    raise OSError("HA offline")
+                delivered_alert.set()
+            resp = mock.MagicMock()
+            resp.__enter__.return_value = resp
+            resp.read.return_value = b"{}"
+            resp.status = 200
+            return resp
+
+        # Skip heartbeat on this cycle so only sensor.rfdeck_alert exercises outbox retry.
+        rf_watchdog._hb = 1
+        with mock.patch("rf_watchdog.urllib.request.urlopen", side_effect=flaky_urlopen):
+            rf_watchdog.run_cycle({"bssids": {}, "ssid_bss": {}}, [], dirty=False)
+            self.assertTrue(delivered_alert.wait(timeout=3.0), "outbox alert was not retried and delivered")
+            rf_watchdog.stop_ha_worker(timeout=2.0, drain=True)
+
+        self.assertEqual(len(attempts_seen), 3)
+        self.assertEqual(attempts_seen[0]["state"], "NEW_BSSID")
+        self.assertEqual(self._fetch_outbox_rows(), [])
+        self.assertTrue(os.path.exists(rf_watchdog.HA_OK))
+
+    def test_outbox_survives_worker_restart_and_delivers_when_ha_recovers(self):
+        rf_watchdog.HA_BACKOFF_BASE = 0.05
+        rf_watchdog.HA_BACKOFF_MAX = 0.2
+        now_ts = time.time()
+        self._insert_wifi([
+            ("aa:bb:cc:dd:ee:01", "OfflineNet", 1, 2412, -50, "WPA2", "Vendor", now_ts, now_ts),
+            ("aa:bb:cc:dd:ee:02", "OfflineNet", 6, 2437, -52, "WPA2", "Vendor", now_ts, now_ts),
+        ])
+
+        first_fail = threading.Event()
+
+        def offline_urlopen(req, timeout=None):
+            first_fail.set()
+            raise OSError("network unreachable")
+
+        # Skip heartbeat so only alerts are tested.
+        rf_watchdog._hb = 1
+        with mock.patch("rf_watchdog.urllib.request.urlopen", side_effect=offline_urlopen):
+            rf_watchdog.run_cycle({"bssids": {}, "ssid_bss": {}}, [], dirty=False)
+            self.assertTrue(first_fail.wait(timeout=2.0))
+            # Simulate daemon / worker restart while HA is still unreachable.
+            rf_watchdog.stop_ha_worker(timeout=2.0, drain=False)
+
+        # Alerts must survive in ha_outbox in rf.db and ha_ok must not exist yet.
+        pending = self._fetch_outbox_rows()
+        self.assertGreaterEqual(len(pending), 3)  # 2x NEW_BSSID + 1x EVIL_TWIN
+        pending_rules = [row[2] for row in pending]
+        self.assertIn("EVIL_TWIN", pending_rules)
+        self.assertTrue(any(row[5] >= 1 for row in pending), "expected attempt count >= 1 after failure")
+        self.assertFalse(os.path.exists(rf_watchdog.HA_OK))
+
+        # Wait past backoff, bring HA online, and restart worker.
+        time.sleep(0.1)
+        delivered = []
+
+        def online_urlopen(req, timeout=None):
+            entity = req.full_url.rsplit("/", 1)[-1]
+            payload = json.loads(req.data.decode())
+            delivered.append((entity, payload["state"], payload["attributes"]))
+            resp = mock.MagicMock()
+            resp.__enter__.return_value = resp
+            resp.read.return_value = b"{}"
+            resp.status = 200
+            return resp
+
+        with mock.patch("rf_watchdog.urllib.request.urlopen", side_effect=online_urlopen):
+            self.assertTrue(rf_watchdog.wake_ha_worker())
+            rf_watchdog.stop_ha_worker(timeout=3.0, drain=True)
+
+        self.assertEqual(len(delivered), len(pending))
+        self.assertIn("EVIL_TWIN", [d[1] for d in delivered])
+        self.assertEqual(self._fetch_outbox_rows(), [])
+        self.assertTrue(os.path.exists(rf_watchdog.HA_OK))
+
+    def test_outbox_enforces_row_cap_max_age_and_keeps_heartbeats_ephemeral(self):
+        rf_watchdog.HA_OUTBOX_MAX_ROWS = 5
+        rf_watchdog.HA_OUTBOX_MAX_AGE_S = 60.0
+        rf_watchdog.init_ha_outbox(self.db_path)
+
+        now_ts = time.time()
+        # Seed an expired row older than HA_OUTBOX_MAX_AGE_S.
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            "INSERT INTO ha_outbox(entity, state, attrs, created_ts, attempts, next_attempt_ts) "
+            "VALUES (?, ?, ?, ?, 0, 0.0)",
+            ("sensor.rfdeck_alert", "EXPIRED_RULE", json.dumps({"sev": "INFO"}), now_ts - 120.0),
+        )
+        conn.commit()
+        conn.close()
+
+        # Generate a burst of 8 alerts while HA is offline (stub wake_ha_worker to inspect DB directly).
+        self._insert_wifi([
+            (f"aa:bb:cc:dd:ee:{i:02x}", f"CapNet{i}", 1, 2412, -50, "WPA2", "Vendor", now_ts, now_ts)
+            for i in range(8)
+        ])
+        with mock.patch.object(rf_watchdog, "wake_ha_worker", return_value=True), \
+             mock.patch.object(rf_watchdog, "ha_push", return_value=True) as mock_hp:
+            rf_watchdog._hb = 0  # Triggers sensor.rfdeck_link heartbeat on cycle 1
+            rf_watchdog.run_cycle({"bssids": {}, "ssid_bss": {}}, [], dirty=False)
+
+        # Heartbeat was dispatched ephemerally via ha_push, NOT stored in ha_outbox.
+        mock_hp.assert_called_once()
+        self.assertEqual(mock_hp.call_args[0][0], "sensor.rfdeck_link")
+
+        rows = self._fetch_outbox_rows()
+        self.assertEqual(len(rows), 5)
+        self.assertTrue(all(r[1] == "sensor.rfdeck_alert" for r in rows))
+        self.assertTrue(all(r[2] != "EXPIRED_RULE" for r in rows))
+        # Newest 5 alerts (CapNet3..CapNet7) are retained.
+        datas = [json.loads(r[3])["data"] for r in rows]
+        for idx in range(3, 8):
+            self.assertTrue(any(f"CapNet{idx}" in d for d in datas), f"expected CapNet{idx} in {datas}")
+
 
 class TestRfWatchdogSchemaParity(unittest.TestCase):
     def setUp(self):
@@ -1752,6 +1991,7 @@ class TestRfWatchdogSchemaParity(unittest.TestCase):
             "MIB_OBS": rf_watchdog.MIB_OBS,
             "PAGING_OBS": rf_watchdog.PAGING_OBS,
             "ha_push": rf_watchdog.ha_push,
+            "wake_ha_worker": rf_watchdog.wake_ha_worker,
             "_hb": rf_watchdog._hb,
         }
         self._orig_alert_t = dict(rf_watchdog.ALERT_T)
@@ -1766,6 +2006,7 @@ class TestRfWatchdogSchemaParity(unittest.TestCase):
         rf_watchdog.MIB_OBS = self.mib_obs_path
         rf_watchdog.PAGING_OBS = self.paging_obs_path
         rf_watchdog.ha_push = lambda *args, **kwargs: None
+        rf_watchdog.wake_ha_worker = lambda *args, **kwargs: False
         rf_watchdog._hb = 0
         rf_watchdog.ALERT_T.clear()
 
@@ -1876,6 +2117,7 @@ class TestRfWatchdogMultiNode(unittest.TestCase):
             "MIB_OBS": rf_watchdog.MIB_OBS,
             "PAGING_OBS": rf_watchdog.PAGING_OBS,
             "ha_push": rf_watchdog.ha_push,
+            "wake_ha_worker": rf_watchdog.wake_ha_worker,
             "_hb": rf_watchdog._hb,
         }
         self._orig_alert_t = dict(rf_watchdog.ALERT_T)
@@ -1890,6 +2132,7 @@ class TestRfWatchdogMultiNode(unittest.TestCase):
         rf_watchdog.MIB_OBS = self.mib_obs_path
         rf_watchdog.PAGING_OBS = self.paging_obs_path
         rf_watchdog.ha_push = lambda *args, **kwargs: None
+        rf_watchdog.wake_ha_worker = lambda *args, **kwargs: False
         rf_watchdog._hb = 0
         rf_watchdog.ALERT_T.clear()
 

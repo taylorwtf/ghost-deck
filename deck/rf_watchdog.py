@@ -31,11 +31,13 @@ MIB_OBS = "/data/adb/edge-core/mib_obs.json"
 PAGING_OBS = "/data/adb/edge-core/paging_obs.json"
 HA_URL = os.environ.get("HA_URL", "http://192.168.137.1:8123")  # operator-authoritative; old HA IPs are banned, do not reintroduce
 HA_TOKEN_FILE = "/root/deck/ha_token"
-HA_OK = "/data/adb/edge-core/ha_ok"
+HA_OK = os.environ.get("HA_OK", "/data/adb/edge-core/ha_ok")
 HA_TIMEOUT = 2
 HA_QUEUE_MAX = 64
 HA_BACKOFF_BASE = 5.0
 HA_BACKOFF_MAX = 60.0
+HA_OUTBOX_MAX_ROWS = int(os.environ.get("HA_OUTBOX_MAX_ROWS", "256"))
+HA_OUTBOX_MAX_AGE_S = float(os.environ.get("HA_OUTBOX_MAX_AGE_S", str(24 * 3600)))
 CYCLE = 10
 SQLITE_TIMEOUT = 15
 SQLITE_BUSY_TIMEOUT_MS = 15000
@@ -117,8 +119,11 @@ def _dedupe_wifi_rows(rows):
 _ha_lock = threading.Lock()
 _ha_queue = None
 _ha_worker = None
+_ha_wake_event = None
+_ha_stop_event = None
 _ha_consec_fails = 0
 _ha_cooldown_until = 0.0
+_HA_WAKE = object()
 _HA_STOP = object()
 
 ALERT_T = {}
@@ -209,12 +214,29 @@ def _read_ha_token():
 
 
 def _touch_ha_ok():
+    target = HA_OK
+    if not target:
+        return
+    abs_target = os.path.abspath(target)
+    parent = os.path.dirname(abs_target)
+    base = os.path.basename(abs_target)
+    tmp_path = os.path.join(
+        parent,
+        ".%s.%d.%d.tmp" % (base, os.getpid(), threading.get_ident()),
+    )
     try:
-        with open(HA_OK, "a", encoding="utf-8"):
-            pass
-        os.utime(HA_OK, None)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            fh.write(f"{time.time():.6f}\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, abs_target)
     except OSError:
-        pass
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
 
 
 def _extract_http_status(resp):
@@ -233,13 +255,13 @@ def _ha_deliver(entity, state, attrs):
     global _ha_consec_fails, _ha_cooldown_until
     now_mono = time.monotonic()
     if now_mono < _ha_cooldown_until:
-        return
+        return False
     base_url = (HA_URL or "").strip().rstrip("/")
     if not base_url:
-        return
+        return False
     tok = _read_ha_token()
     if not tok:
-        return
+        return False
     try:
         req = urllib.request.Request(
             f"{base_url}/api/states/{entity}",
@@ -254,51 +276,277 @@ def _ha_deliver(entity, state, attrs):
         _touch_ha_ok()
         _ha_consec_fails = 0
         _ha_cooldown_until = 0.0
+        return True
     except Exception:
         _ha_consec_fails += 1
         delay = min(HA_BACKOFF_MAX, HA_BACKOFF_BASE * (2 ** (_ha_consec_fails - 1)))
         _ha_cooldown_until = time.monotonic() + delay
+        return False
 
 
-def _ha_worker_loop(q):
+def _ensure_ha_outbox(db):
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS ha_outbox ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "entity TEXT NOT NULL, "
+        "state TEXT NOT NULL, "
+        "attrs TEXT NOT NULL, "
+        "created_ts REAL NOT NULL, "
+        "attempts INTEGER NOT NULL DEFAULT 0, "
+        "next_attempt_ts REAL NOT NULL DEFAULT 0)"
+    )
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_ha_outbox_due "
+        "ON ha_outbox(next_attempt_ts, id)"
+    )
+
+
+def init_ha_outbox(db_path=None):
+    """Ensure the bounded ha_outbox table exists in rf.db."""
+    db = _open_db(db_path)
+    try:
+        _ensure_ha_outbox(db)
+        db.commit()
+    finally:
+        db.close()
+
+
+def _prune_ha_outbox(db, now_ts):
+    max_age = float(HA_OUTBOX_MAX_AGE_S)
+    if max_age >= 0:
+        cutoff = now_ts - max_age
+        db.execute("DELETE FROM ha_outbox WHERE created_ts < ?", (cutoff,))
+    max_rows = max(0, int(HA_OUTBOX_MAX_ROWS))
+    if max_rows == 0:
+        db.execute("DELETE FROM ha_outbox")
+    else:
+        db.execute(
+            "DELETE FROM ha_outbox WHERE id NOT IN ("
+            "SELECT id FROM ha_outbox ORDER BY id DESC LIMIT ?)",
+            (max_rows,),
+        )
+
+
+def _enqueue_ha_outbox(db, new_alerts, ts):
+    if not new_alerts:
+        return
+    _ensure_ha_outbox(db)
+    for a in new_alerts:
+        attrs = {
+            "sev": a.get("sev"),
+            "data": a.get("data"),
+            "key": a.get("key", ""),
+            "ts": a.get("ts"),
+        }
+        db.execute(
+            "INSERT INTO ha_outbox(entity, state, attrs, created_ts, attempts, next_attempt_ts) "
+            "VALUES (?, ?, ?, ?, 0, 0.0)",
+            ("sensor.rfdeck_alert", str(a.get("rule") or ""), json.dumps(attrs), ts),
+        )
+    _prune_ha_outbox(db, ts)
+
+
+def _ha_outbox_delete_row(row_id):
+    db = _open_db()
+    try:
+        db.execute("DELETE FROM ha_outbox WHERE id = ?", (row_id,))
+        db.commit()
+    finally:
+        db.close()
+
+
+def _ha_outbox_reschedule_row(row_id, attempts, next_attempt_ts):
+    db = _open_db()
+    try:
+        db.execute(
+            "UPDATE ha_outbox SET attempts = ?, next_attempt_ts = ? WHERE id = ?",
+            (attempts, next_attempt_ts, row_id),
+        )
+        db.commit()
+    finally:
+        db.close()
+
+
+def _drain_ha_outbox_once(stop_evt=None):
+    """Drain due rows from ha_outbox using short SQLite transactions.
+
+    Returns the number of seconds until the next retry is due, or None if idle.
+    """
+    base_url = (HA_URL or "").strip().rstrip("/")
+    if not base_url or not _read_ha_token():
+        return None
+    now_mono = time.monotonic()
+    if now_mono < _ha_cooldown_until:
+        return max(0.01, _ha_cooldown_until - now_mono)
+
+    batch_limit = 32
     while True:
-        item = q.get()
+        if stop_evt is not None and stop_evt.is_set():
+            return None
+        now_wall = time.time()
+        try:
+            db = _open_db()
+            try:
+                _ensure_ha_outbox(db)
+                _prune_ha_outbox(db, now_wall)
+                rows = db.execute(
+                    "SELECT id, entity, state, attrs, attempts "
+                    "FROM ha_outbox "
+                    "WHERE next_attempt_ts <= ? "
+                    "ORDER BY id ASC LIMIT ?",
+                    (now_wall, batch_limit),
+                ).fetchall()
+                min_next = None
+                if not rows:
+                    row_min = db.execute(
+                        "SELECT MIN(next_attempt_ts) FROM ha_outbox"
+                    ).fetchone()
+                    if row_min is not None:
+                        min_next = row_min[0]
+                db.commit()
+            finally:
+                db.close()
+        except sqlite3.Error:
+            return max(0.05, float(HA_BACKOFF_BASE))
+
+        if not rows:
+            if min_next is None:
+                return None
+            return max(0.01, float(min_next) - time.time())
+
+        for row_id, entity, state, attrs_raw, attempts in rows:
+            if stop_evt is not None and stop_evt.is_set():
+                return None
+            try:
+                attrs = json.loads(attrs_raw) if isinstance(attrs_raw, str) else {}
+            except (TypeError, ValueError):
+                try:
+                    _ha_outbox_delete_row(row_id)
+                except sqlite3.Error:
+                    pass
+                continue
+            now_mono = time.monotonic()
+            if now_mono < _ha_cooldown_until:
+                return max(0.01, _ha_cooldown_until - now_mono)
+            if _ha_deliver(entity, state, attrs):
+                try:
+                    _ha_outbox_delete_row(row_id)
+                except sqlite3.Error:
+                    return max(0.05, float(HA_BACKOFF_BASE))
+            else:
+                if not (HA_URL or "").strip().rstrip("/") or not _read_ha_token():
+                    return None
+                next_attempts = int(attempts or 0) + 1
+                delay = min(
+                    float(HA_BACKOFF_MAX),
+                    float(HA_BACKOFF_BASE) * (2 ** (next_attempts - 1)),
+                )
+                next_ts = time.time() + delay
+                try:
+                    _ha_outbox_reschedule_row(row_id, next_attempts, next_ts)
+                except sqlite3.Error:
+                    pass
+                return max(0.01, delay)
+
+        if len(rows) < batch_limit:
+            try:
+                db = _open_db()
+                try:
+                    row_min = db.execute(
+                        "SELECT MIN(next_attempt_ts) FROM ha_outbox"
+                    ).fetchone()
+                    min_next = row_min[0] if row_min is not None else None
+                finally:
+                    db.close()
+            except sqlite3.Error:
+                return max(0.05, float(HA_BACKOFF_BASE))
+            if min_next is None:
+                return None
+            return max(0.01, float(min_next) - time.time())
+
+
+def _ha_worker_loop(q, wake_evt, stop_evt):
+    next_wait = None
+    while True:
+        try:
+            item = q.get(timeout=next_wait)
+        except queue.Empty:
+            if stop_evt.is_set():
+                return
+            wake_evt.clear()
+            next_wait = _drain_ha_outbox_once(stop_evt)
+            continue
         try:
             if item is _HA_STOP:
+                if not stop_evt.is_set():
+                    wake_evt.clear()
+                    _drain_ha_outbox_once(stop_evt)
                 return
+            if item is _HA_WAKE:
+                wake_evt.clear()
+                next_wait = _drain_ha_outbox_once(stop_evt)
+                continue
             entity, state, attrs = item
             _ha_deliver(entity, state, attrs)
         finally:
             q.task_done()
+        if wake_evt.is_set() and q.empty() and not stop_evt.is_set():
+            wake_evt.clear()
+            next_wait = _drain_ha_outbox_once(stop_evt)
 
 
 def _ensure_ha_worker():
-    global _ha_queue, _ha_worker
+    global _ha_queue, _ha_worker, _ha_wake_event, _ha_stop_event
     with _ha_lock:
         if _ha_queue is None:
             _ha_queue = queue.Queue(maxsize=HA_QUEUE_MAX)
+        if _ha_wake_event is None:
+            _ha_wake_event = threading.Event()
+        if _ha_stop_event is None:
+            _ha_stop_event = threading.Event()
         if _ha_worker is None or not _ha_worker.is_alive():
             q = _ha_queue
+            wake_evt = _ha_wake_event
+            stop_evt = _ha_stop_event
             _ha_worker = threading.Thread(
                 target=_ha_worker_loop,
-                args=(q,),
+                args=(q, wake_evt, stop_evt),
                 name="rf-watchdog-ha-push",
                 daemon=True,
             )
             _ha_worker.start()
-        return _ha_queue
+        return _ha_queue, _ha_wake_event
+
+
+def wake_ha_worker():
+    """Wake the background HA worker to drain due ha_outbox rows without blocking."""
+    base_url = (HA_URL or "").strip().rstrip("/")
+    if not base_url:
+        return False
+    q, wake_evt = _ensure_ha_worker()
+    wake_evt.set()
+    try:
+        q.put_nowait(_HA_WAKE)
+    except queue.Full:
+        pass
+    return True
 
 
 def stop_ha_worker(timeout=5.0, drain=True):
     """Stop the background HA push worker and reset queue/backoff state."""
-    global _ha_queue, _ha_worker, _ha_consec_fails, _ha_cooldown_until
+    global _ha_queue, _ha_worker, _ha_wake_event, _ha_stop_event, _ha_consec_fails, _ha_cooldown_until
     with _ha_lock:
         q = _ha_queue
         t = _ha_worker
+        stop_evt = _ha_stop_event
         _ha_queue = None
         _ha_worker = None
+        _ha_wake_event = None
+        _ha_stop_event = None
     if q is not None:
         if not drain:
+            if stop_evt is not None:
+                stop_evt.set()
             while True:
                 try:
                     q.get_nowait()
@@ -322,12 +570,12 @@ def stop_ha_worker(timeout=5.0, drain=True):
 
 
 def ha_push(entity, state, attrs):
-    # Home Assistant REST push; non-blocking best-effort sink for phone-side alerting
+    # Home Assistant REST push; non-blocking ephemeral sink (e.g. sensor.rfdeck_link heartbeats)
     base_url = (HA_URL or "").strip().rstrip("/")
     if not base_url:
         return False
     payload_attrs = dict(attrs) if isinstance(attrs, dict) else attrs
-    q = _ensure_ha_worker()
+    q, _ = _ensure_ha_worker()
     try:
         q.put_nowait((entity, state, payload_attrs))
         return True
@@ -383,7 +631,7 @@ def load_base(path=None):
 
 
 def load_alerts(path=None):
-    """Hydrate prior valid alert dicts from watchdog_state.json and mark them pushed."""
+    """Hydrate prior valid alert dicts from watchdog_state.json without internal keys."""
     target = OUT if path is None else path
     try:
         with open(target) as f:
@@ -396,16 +644,13 @@ def load_alerts(path=None):
     if not isinstance(raw_alerts, list):
         return []
     hydrated = []
-    pushed_ts = time.time()
     for item in raw_alerts:
         if not isinstance(item, dict):
             continue
         rule = item.get("rule")
         if not isinstance(rule, str) or not rule.strip():
             continue
-        entry = dict(item)
-        if "_pushed" not in entry:
-            entry["_pushed"] = pushed_ts
+        entry = {k: v for k, v in item.items() if k != "_pushed"}
         hydrated.append(entry)
     return hydrated[-200:]
 
@@ -445,11 +690,16 @@ def run_cycle(base, alerts, dirty=False):
     if reset_stat is not None:
         next_base = {"bssids": {}, "ssid_bss": {}}
         next_alerts = [{"ts": now(), "sev": "INFO", "rule": "BASELINE", "data": "cleared by operator"}]
+        new_alerts_start = 0
         next_dirty = True
         next_alert_t = {}
     else:
         next_base = copy.deepcopy(base)
-        next_alerts = copy.deepcopy(alerts)
+        next_alerts = [
+            {k: v for k, v in a.items() if k != "_pushed"} if isinstance(a, dict) else a
+            for a in copy.deepcopy(alerts)
+        ]
+        new_alerts_start = len(next_alerts)
         next_dirty = bool(dirty)
         next_alert_t = dict(ALERT_T)
     try:
@@ -672,26 +922,16 @@ def run_cycle(base, alerts, dirty=False):
                 next_dirty = True
         except Exception:
             pass
+        new_alerts = next_alerts[new_alerts_start:]
+        _enqueue_ha_outbox(db, new_alerts, ts)
         db.commit()
     finally:
         db.close()
-    # collect unpushed alerts and heartbeat, persist OUT and BASE first, then append ledger & dispatch HA pushes
-    pending_pushes = []
-    new_ledger_alerts = []
-    for a in next_alerts:
-        if "_pushed" not in a:
-            a["_pushed"] = ts
-            new_ledger_alerts.append(format_ledger_alert(a))
-            pending_pushes.append((
-                "sensor.rfdeck_alert",
-                a.get("rule"),
-                {"sev": a.get("sev"), "data": a.get("data"),
-                 "key": a.get("key", ""), "ts": a.get("ts")},
-            ))
+    # persist OUT and BASE first, then append ledger, push ephemeral heartbeat, and wake HA outbox worker
+    new_ledger_alerts = [format_ledger_alert(a) for a in new_alerts]
     global _hb
     next_hb = _hb + 1
-    if next_hb % 6 == 1:
-        pending_pushes.append(("sensor.rfdeck_link", "LIVE", {"deck": "tb-x704v", "cycle": ts}))
+    send_heartbeat = (next_hb % 6 == 1)
     next_alerts = next_alerts[-200:]
     tmp = OUT + ".tmp"
     with open(tmp, "w") as f:
@@ -717,12 +957,22 @@ def run_cycle(base, alerts, dirty=False):
     _hb = next_hb
     if new_ledger_alerts:
         append_alerts_jsonl(new_ledger_alerts)
-    for entity, state, attrs in pending_pushes:
-        ha_push(entity, state, attrs)
+    if send_heartbeat:
+        ha_push("sensor.rfdeck_link", "LIVE", {"deck": "tb-x704v", "cycle": ts})
+    wake_ha_worker()
     return next_base, next_alerts, next_dirty
 
 
 def main():
+    try:
+        init_ha_outbox()
+    except sqlite3.Error as exc:
+        print(
+            f"{now()} rf_watchdog ha_outbox init deferred ({type(exc).__name__}): {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+    wake_ha_worker()
     base, dirty = load_base()
     alerts = load_alerts()
     consec_errs = 0
