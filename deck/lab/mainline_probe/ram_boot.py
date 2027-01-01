@@ -24,7 +24,9 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from . import (
+    FAIL_AMBIGUOUS_DEVICE,
     FAIL_CHECKSUM_MISMATCH,
+    FAIL_DEVICE_SERIAL_MISMATCH,
     FAIL_FASTBOOT_ERROR,
     FAIL_FORBIDDEN_COMMAND,
     FAIL_UNSAFE_IMAGE_PATH,
@@ -92,6 +94,13 @@ class UnsafeManifestPathError(ValueError):
     """Raised when a SHA-256 manifest path is a symlink or otherwise unsafe."""
 
 
+def _is_valid_fastboot_serial(token: str) -> bool:
+    """Return True if ``token`` is a safe, non-flag fastboot device serial."""
+    if not token or token.startswith("-"):
+        return False
+    return not any(ch.isspace() or not ch.isprintable() for ch in token)
+
+
 def validate_fastboot_argv(argv: Sequence[str]) -> Tuple[bool, str]:
     """Validate a fastboot argv list to enforce strictly non-destructive RAM-only use.
 
@@ -112,8 +121,9 @@ def validate_fastboot_argv(argv: Sequence[str]) -> Tuple[bool, str]:
         if low == "misc" or low.startswith("misc:") or low.endswith(":misc"):
             return False, f"Protected misc partition reference rejected: {tok!r}"
 
-    # Parse optional leading flags (only -s <serial> is allowed before subcommand).
+    # Parse optional leading flags (only a single -s <serial> is allowed before subcommand).
     idx = 0
+    seen_serial = False
     while idx < len(args) and args[idx].startswith("-"):
         flag = args[idx]
         if flag == "--version":
@@ -121,8 +131,14 @@ def validate_fastboot_argv(argv: Sequence[str]) -> Tuple[bool, str]:
                 return False, "Unexpected arguments after --version"
             return True, "OK"
         if flag == "-s":
-            if idx + 1 >= len(args) or not args[idx + 1].strip():
+            if seen_serial:
+                return False, "Duplicate -s device serial flag rejected"
+            if idx + 1 >= len(args):
                 return False, "Flag -s requires a non-empty device serial"
+            serial_tok = args[idx + 1]
+            if not _is_valid_fastboot_serial(serial_tok):
+                return False, f"Invalid fastboot device serial rejected: {serial_tok!r}"
+            seen_serial = True
             idx += 2
             continue
         return False, f"Unsupported or unsafe fastboot flag rejected: {flag!r}"
@@ -499,11 +515,15 @@ def run_ram_boot(
             "detail": checksum_res["detail"],
         }
 
+    resolved_image = str(Path(image_path).resolve())
+
     # Build strictly non-destructive RAM-boot command
     argv: List[str] = [fastboot_bin]
-    if serial:
-        argv.extend(["-s", serial.strip()])
-    argv.extend(["boot", str(Path(image_path).resolve())])
+    requested_serial: Optional[str] = None
+    if serial is not None:
+        requested_serial = serial.strip()
+        argv.extend(["-s", requested_serial])
+    argv.extend(["boot", resolved_image])
 
     allowed, reason = validate_fastboot_argv(argv)
     if not allowed:
@@ -546,11 +566,64 @@ def run_ram_boot(
                 res[key] = dev_res[key]
         return res
 
+    devices = dev_res.get("devices", [])
+    detected_serials = [
+        d["serial"] for d in devices if isinstance(d, dict) and isinstance(d.get("serial"), str)
+    ]
+
     resolved_bin = dev_res["fastboot_bin"]
-    exec_argv = [resolved_bin] + argv[1:]
+    if requested_serial is None:
+        if len(devices) == 0:
+            return {
+                "status": STATUS_STANDBY,
+                "reason": STANDBY_NO_DEVICE,
+                "executed": False,
+                "command": argv,
+                "sha256": checksum_res,
+                "devices": devices,
+                "detail": "No device detected in fastboot mode",
+            }
+        if len(devices) > 1:
+            return {
+                "status": STATUS_FAIL,
+                "reason": FAIL_AMBIGUOUS_DEVICE,
+                "executed": False,
+                "command": argv,
+                "sha256": checksum_res,
+                "devices": devices,
+                "detail": (
+                    f"Multiple fastboot devices detected ({len(devices)}); "
+                    "pass --serial to select a specific target."
+                ),
+            }
+        exec_argv = [resolved_bin, "-s", devices[0]["serial"], "boot", resolved_image]
+    else:
+        if requested_serial not in detected_serials:
+            return {
+                "status": STATUS_FAIL,
+                "reason": FAIL_DEVICE_SERIAL_MISMATCH,
+                "executed": False,
+                "command": argv,
+                "sha256": checksum_res,
+                "devices": devices,
+                "detail": (
+                    f"Requested fastboot device serial {requested_serial!r} not found "
+                    f"among detected devices: {detected_serials}"
+                ),
+            }
+        exec_argv = [resolved_bin] + argv[1:]
+
     allowed_exec, reason_exec = validate_fastboot_argv(exec_argv)
-    if not allowed_exec:  # pragma: no cover - defensive guard
-        raise ForbiddenFastbootCommandError(reason_exec)
+    if not allowed_exec:
+        return {
+            "status": STATUS_FAIL,
+            "reason": FAIL_FORBIDDEN_COMMAND,
+            "executed": False,
+            "command": exec_argv,
+            "sha256": checksum_res,
+            "devices": devices,
+            "detail": reason_exec,
+        }
 
     exec_fn = subprocess.run if runner is None else runner
     try:
