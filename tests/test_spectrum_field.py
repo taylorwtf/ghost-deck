@@ -976,7 +976,7 @@ class TestIndexHtmlSpectrumField(unittest.TestCase):
 
     def test_field_loop_dedup_and_visibility_guards(self):
         self.assertIn(
-            "function stopFieldLoop(){if(FRAF){cancelAnimationFrame(FRAF);FRAF=0;}if(FRETRY_T){clearTimeout(FRETRY_T);FRETRY_T=0;}F_DIRTY=true;F_LAST_TS=0;F_KB_TGT=null;}",
+            "function stopFieldLoop(){if(FRAF){cancelAnimationFrame(FRAF);FRAF=0;}if(FRETRY_T){clearTimeout(FRETRY_T);FRETRY_T=0;}F_DIRTY=true;F_LAST_TS=0;F_KB_TGT=null;F_HOVER_TGT=null;}",
             self.field_js,
         )
         self.assertIn(
@@ -5456,6 +5456,321 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
             self.assertEqual(res["bottomArcs"], 16)
             self.assertEqual(res["bottomTexts"], 0)
             self.assertEqual(res["bottomPillRects"], 0)
+
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+        finally:
+            page.close()
+
+    def test_pointer_hover_reticle_badge_cursor_touch_guard_and_keyboard_handoff(self):
+        field_data = _make_mock_field()
+        # Add a watched emitter and an event overlapping an emitter so we test WATCH badge & event priority.
+        field_data["watch"] = ["w:aa:bb:cc:dd:ee:01"]
+        evt_t = field_data["t1"] - 120 * 60
+        field_data["evts"] = [
+            {
+                "t": evt_t,
+                "mhz": 2437.0,
+                "rule": "EVIL_TWIN",
+                "k": "w:aa:bb:cc:dd:ee:01",
+                "detail": "spoofed AP",
+                "layer": "wifi",
+            }
+        ]
+        page, errors = self._open_field_page(
+            field_data, viewport={"width": 1280, "height": 800}
+        )
+        try:
+            # 1. Verify emitter hover: cursor:pointer, reticle crosshair + dual rings, WATCH badge, silent ARIA
+            res = page.evaluate(
+                """() => {
+                    var c = document.getElementById('field');
+                    var ctx = c.getContext('2d');
+                    var r = c.getBoundingClientRect();
+                    var origArc = ctx.arc;
+                    var origFillText = ctx.fillText;
+                    var origSetDash = ctx.setLineDash;
+                    var origAnnounce = window.announceCanvasStatus;
+                    var origOpenDrawer = window.openDrawer;
+                    var origToast = window.toast;
+                    var ops = [];
+                    var announcements = [];
+                    var opened = [];
+                    var toasts = [];
+                    ctx.arc = function(x, y, rad, s, e) {
+                        ops.push({op: 'arc', x: x, y: y, r: rad, strokeStyle: ctx.strokeStyle});
+                        return origArc.apply(this, arguments);
+                    };
+                    ctx.fillText = function(txt, x, y) {
+                        ops.push({op: 'fillText', text: String(txt), x: x, y: y, fillStyle: ctx.fillStyle});
+                        return origFillText.apply(this, arguments);
+                    };
+                    ctx.setLineDash = function(seg) {
+                        ops.push({op: 'setLineDash', seg: Array.prototype.slice.call(seg || [])});
+                        return origSetDash.apply(this, arguments);
+                    };
+                    window.announceCanvasStatus = function(msg) { announcements.push(String(msg)); };
+                    window.openDrawer = function(k, opts) { opened.push({k: k, opts: opts || null}); };
+                    window.toast = function(msg) { toasts.push(String(msg)); };
+
+                    function fireMove(px, py) {
+                        ops = [];
+                        var ev = new MouseEvent('mousemove', {
+                            bubbles: true,
+                            clientX: r.left + px * (r.width / FW),
+                            clientY: r.top + py * (r.height / FH)
+                        });
+                        c.dispatchEvent(ev);
+                    }
+                    function fireClick(px, py) {
+                        var ev = new MouseEvent('click', {
+                            bubbles: true,
+                            clientX: r.left + px * (r.width / FW),
+                            clientY: r.top + py * (r.height / FH)
+                        });
+                        c.dispatchEvent(ev);
+                    }
+
+                    var out = {};
+                    try {
+                        stopFieldLoop();
+                        // Pick a point on the 2437 MHz Wi-Fi emitter ribbon away from the 120m event
+                        var emX = fX(2437.0);
+                        var emY = fY(F.mins - 1 - 300);
+                        fireMove(emX, emY);
+                        out.emitterHover = {
+                            tgtMode: F_HOVER_TGT ? F_HOVER_TGT.mode : null,
+                            tgtId: F_HOVER_TGT ? F_HOVER_TGT.id : null,
+                            cursor: c.style.cursor,
+                            computedCursor: getComputedStyle(c).cursor,
+                            hasDash: ops.some(function(o) { return o.op === 'setLineDash' && o.seg.length === 2; }),
+                            rings: ops.filter(function(o) { return o.op === 'arc' && (o.r === 14 || o.r === 8); }).map(function(o) { return o.r; }),
+                            texts: ops.filter(function(o) { return o.op === 'fillText'; }).map(function(o) { return o.text; }),
+                            announcements: announcements.length
+                        };
+
+                        // Click at the exact hovered emitter point -> opens drawer, no miss toast
+                        opened = []; toasts = [];
+                        fireClick(emX, emY);
+                        out.emitterClick = { opened: opened.slice(), toasts: toasts.slice() };
+
+                        // 2. Hover over the event marker overlapping the 2437 MHz ribbon -> prioritizes event
+                        var ep = F_EVT_PTS[0];
+                        fireMove(ep.x, ep.y);
+                        out.eventHover = {
+                            tgtMode: F_HOVER_TGT ? F_HOVER_TGT.mode : null,
+                            tgtRule: F_HOVER_TGT ? F_HOVER_TGT.rule : null,
+                            cursor: c.style.cursor,
+                            texts: ops.filter(function(o) { return o.op === 'fillText'; }).map(function(o) { return o.text; }),
+                            announcements: announcements.length
+                        };
+                        opened = []; toasts = [];
+                        fireClick(ep.x, ep.y);
+                        out.eventClick = {
+                            openedKey: opened.length ? opened[0].k : null,
+                            hasEvtOpt: !!(opened.length && opened[0].opts && opened[0].opts.evt),
+                            toastCount: toasts.length,
+                            firstToast: toasts[0] || ''
+                        };
+
+                        // 3. Move to empty canvas space -> clears hover reticle and restores crosshair cursor
+                        var emptyX = fX(3500.0);
+                        var emptyY = fY(F.mins - 1 - 10);
+                        fireMove(emptyX, emptyY);
+                        out.emptyMiss = {
+                            tgt: F_HOVER_TGT,
+                            cursor: c.style.cursor,
+                            computedCursor: getComputedStyle(c).cursor,
+                            rings: ops.filter(function(o) { return o.op === 'arc' && (o.r === 14 || o.r === 8); }).length
+                        };
+
+                        // 4. Keyboard selection + pointer hover + mouseleave returns to F_KB_TGT without clearing F_KB_SEL
+                        c.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+                        var kbId = F_KB_SEL ? F_KB_SEL.id : null;
+                        fireMove(emX, emY);
+                        var hoverOverKb = {
+                            hoverId: F_HOVER_TGT ? F_HOVER_TGT.id : null,
+                            kbStillSet: !!(F_KB_SEL && F_KB_SEL.id === kbId)
+                        };
+                        ops = [];
+                        c.dispatchEvent(new MouseEvent('mouseleave', { bubbles: false }));
+                        out.kbReturn = {
+                            kbId: kbId,
+                            hoverOverKb: hoverOverKb,
+                            hoverAfterLeave: F_HOVER_TGT,
+                            kbAfterLeave: F_KB_SEL ? F_KB_SEL.id : null,
+                            cursorAfterLeave: c.style.cursor,
+                            ringsAfterLeave: ops.filter(function(o) { return o.op === 'arc' && (o.r === 14 || o.r === 8); }).length
+                        };
+
+                        // 5. Arrow key and Escape clear F_HOVER_TGT
+                        fireMove(emX, emY);
+                        c.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+                        var hoverAfterArrow = F_HOVER_TGT;
+                        fireMove(emX, emY);
+                        c.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+                        out.kbClear = {
+                            hoverAfterArrow: hoverAfterArrow,
+                            hoverAfterEsc: F_HOVER_TGT,
+                            kbAfterEsc: F_KB_SEL,
+                            cursorAfterEsc: c.style.cursor
+                        };
+
+                        // 6. Layer toggle clears F_HOVER_TGT
+                        fireMove(emX, emY);
+                        var hadHoverBeforeToggle = !!F_HOVER_TGT;
+                        document.querySelector('#fbar .tb[data-l="evt"]').click();
+                        out.toggleClear = {
+                            hadHoverBeforeToggle: hadHoverBeforeToggle,
+                            hoverAfterToggle: F_HOVER_TGT,
+                            cursorAfterToggle: c.style.cursor
+                        };
+                        // Restore evt layer
+                        document.querySelector('#fbar .tb[data-l="evt"]').click();
+
+                        // 7. Touch guard: touchend suppresses synthetic mousemove within 500ms
+                        c.dispatchEvent(new Event('touchstart', { bubbles: true }));
+                        c.dispatchEvent(new Event('touchend', { bubbles: true }));
+                        fireMove(emX, emY);
+                        out.touchGuard = {
+                            hoverAfterTouchMove: F_HOVER_TGT,
+                            cursorAfterTouchMove: c.style.cursor
+                        };
+                    } finally {
+                        ctx.arc = origArc;
+                        ctx.fillText = origFillText;
+                        ctx.setLineDash = origSetDash;
+                        window.announceCanvasStatus = origAnnounce;
+                        window.openDrawer = origOpenDrawer;
+                        window.toast = origToast;
+                    }
+                    return out;
+                }"""
+            )
+
+            # Assert emitter hover
+            eh = res["emitterHover"]
+            self.assertEqual(eh["tgtMode"], "emitter")
+            self.assertEqual(eh["tgtId"], "w:aa:bb:cc:dd:ee:01")
+            self.assertEqual(eh["cursor"], "pointer")
+            self.assertEqual(eh["computedCursor"], "pointer")
+            self.assertTrue(eh["hasDash"])
+            self.assertIn(14, eh["rings"])
+            self.assertIn(8, eh["rings"])
+            self.assertTrue(
+                any("HOME-2G" in t and "2437 MHz" in t and "WIFI" in t and "WATCH" in t for t in eh["texts"]),
+                f"Expected emitter WATCH badge text, got {eh['texts']}",
+            )
+            self.assertEqual(eh["announcements"], 0, "Pointer hover must not call announceCanvasStatus")
+
+            # Assert emitter click matches preview
+            self.assertEqual(len(res["emitterClick"]["opened"]), 1)
+            self.assertEqual(res["emitterClick"]["opened"][0]["k"], "w:aa:bb:cc:dd:ee:01")
+            self.assertEqual(res["emitterClick"]["toasts"], [])
+
+            # Assert event hover prioritization & badge
+            evh = res["eventHover"]
+            self.assertEqual(evh["tgtMode"], "event")
+            self.assertEqual(evh["tgtRule"], "EVIL_TWIN")
+            self.assertEqual(evh["cursor"], "pointer")
+            self.assertTrue(
+                any("EVT EVIL_TWIN" in t and "2437 MHz" in t and "-120m" in t for t in evh["texts"]),
+                f"Expected event badge text, got {evh['texts']}",
+            )
+            self.assertEqual(evh["announcements"], 0, "Pointer hover on event must not call announceCanvasStatus")
+            self.assertEqual(res["eventClick"]["openedKey"], "w:aa:bb:cc:dd:ee:01")
+            self.assertTrue(res["eventClick"]["hasEvtOpt"])
+            self.assertIn("EVIL_TWIN", res["eventClick"]["firstToast"])
+
+            # Assert empty space miss clears reticle and restores crosshair
+            self.assertIsNone(res["emptyMiss"]["tgt"])
+            self.assertEqual(res["emptyMiss"]["cursor"], "")
+            self.assertEqual(res["emptyMiss"]["computedCursor"], "crosshair")
+            self.assertEqual(res["emptyMiss"]["rings"], 0)
+
+            # Assert keyboard handoff & mouseleave restoration
+            self.assertIsNotNone(res["kbReturn"]["kbId"])
+            self.assertTrue(res["kbReturn"]["hoverOverKb"]["kbStillSet"])
+            self.assertIsNone(res["kbReturn"]["hoverAfterLeave"])
+            self.assertEqual(res["kbReturn"]["kbAfterLeave"], res["kbReturn"]["kbId"])
+            self.assertEqual(res["kbReturn"]["cursorAfterLeave"], "")
+            self.assertEqual(res["kbReturn"]["ringsAfterLeave"], 2)
+
+            # Assert arrow and Escape clear F_HOVER_TGT
+            self.assertIsNone(res["kbClear"]["hoverAfterArrow"])
+            self.assertIsNone(res["kbClear"]["hoverAfterEsc"])
+            self.assertIsNone(res["kbClear"]["kbAfterEsc"])
+            self.assertEqual(res["kbClear"]["cursorAfterEsc"], "")
+
+            # Assert layer toggle clears F_HOVER_TGT
+            self.assertTrue(res["toggleClear"]["hadHoverBeforeToggle"])
+            self.assertIsNone(res["toggleClear"]["hoverAfterToggle"])
+            self.assertEqual(res["toggleClear"]["cursorAfterToggle"], "")
+
+            # Assert touch guard suppresses synthetic mousemove
+            self.assertIsNone(res["touchGuard"]["hoverAfterTouchMove"])
+            self.assertEqual(res["touchGuard"]["cursorAfterTouchMove"], "")
+
+            # Wait for the 500ms touch guard window to expire before testing Time Machine hover
+            page.wait_for_timeout(550)
+
+            # 8. Time Machine paused replay: future region (py < ty) produces no hit,
+            #    historical target redraws on demand without scheduling a continuous rAF chain.
+            tm_res = page.evaluate(
+                """() => {
+                    var c = document.getElementById('field');
+                    var r = c.getBoundingClientRect();
+                    var origRaf = window.requestAnimationFrame;
+                    var rafScheduled = 0;
+                    window.requestAnimationFrame = function(cb) {
+                        if (cb === fieldLoop) rafScheduled++;
+                        return origRaf.apply(this, arguments);
+                    };
+                    var out = {};
+                    try {
+                        // Enter paused Time Machine at -360 min (6 hours ago)
+                        tmSet(360);
+                        stopFieldLoop();
+                        fieldLoop();
+                        rafScheduled = 0;
+                        var ty = fY(Math.max(0, Math.min(F.mins, F.mins - (F.t1 - TM.t) / 60)));
+                        var futureY = Math.max(4, ty - 40);
+                        var histY = Math.min(FH - 20, ty + 60);
+                        var emX = fX(2437.0);
+
+                        // Move into dimmed future region above ty -> no hit, crosshair cursor, no rAF
+                        c.dispatchEvent(new MouseEvent('mousemove', {
+                            bubbles: true,
+                            clientX: r.left + emX * (r.width / FW),
+                            clientY: r.top + futureY * (r.height / FH)
+                        }));
+                        out.futureHit = F_HOVER_TGT;
+                        out.futureCursor = getComputedStyle(c).cursor;
+                        out.futureRaf = rafScheduled;
+
+                        // Move onto valid historical target below ty -> hit, pointer cursor, still 0 rAF (paused TM)
+                        c.dispatchEvent(new MouseEvent('mousemove', {
+                            bubbles: true,
+                            clientX: r.left + emX * (r.width / FW),
+                            clientY: r.top + histY * (r.height / FH)
+                        }));
+                        out.histHitId = F_HOVER_TGT ? F_HOVER_TGT.id : null;
+                        out.histCursor = c.style.cursor;
+                        out.histRaf = rafScheduled;
+                        out.histFraf = FRAF;
+                    } finally {
+                        window.requestAnimationFrame = origRaf;
+                        tmLive();
+                    }
+                    return out;
+                }"""
+            )
+            self.assertIsNone(tm_res["futureHit"])
+            self.assertEqual(tm_res["futureCursor"], "crosshair")
+            self.assertEqual(tm_res["futureRaf"], 0)
+            self.assertEqual(tm_res["histHitId"], "w:aa:bb:cc:dd:ee:01")
+            self.assertEqual(tm_res["histCursor"], "pointer")
+            self.assertEqual(tm_res["histRaf"], 0, "Paused Time Machine hover must not schedule continuous rAF")
+            self.assertEqual(tm_res["histFraf"], 0)
 
             self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
         finally:
