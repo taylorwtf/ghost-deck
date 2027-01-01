@@ -21,8 +21,8 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DECK_DIR = os.path.join(REPO_ROOT, "deck")
 sys.path.insert(0, DECK_DIR)
 
+import deck_maintenance  # noqa: E402
 import deck_server  # noqa: E402
-import deck_supervisor  # noqa: E402
 
 
 EXPORT_TABLES = ("cells", "phy", "mib", "paging", "events", "wifi", "gnss")
@@ -698,24 +698,16 @@ class TestExportBundle(unittest.TestCase):
 
 class TestSupervisorDailyExport(unittest.TestCase):
     def setUp(self):
-        self.tmpdir = tempfile.mkdtemp(prefix="ghost_deck_sup_test_")
-        self.log_path = os.path.join(self.tmpdir, "deck.log")
-        self._orig_log = deck_supervisor.LOG
-        self._orig_expected_uid = deck_supervisor.EXPECTED_UID
-        self._orig_day = deck_supervisor.last_export_day
-        self._orig_attempt = deck_supervisor.last_export_attempt
+        self.logs = []
+        self._orig_day = deck_maintenance.last_export_day
+        self._orig_attempt = deck_maintenance.last_export_attempt
 
-        deck_supervisor.LOG = self.log_path
-        deck_supervisor.EXPECTED_UID = os.getuid()
-        deck_supervisor.last_export_day = None
-        deck_supervisor.last_export_attempt = None
+        deck_maintenance.last_export_day = None
+        deck_maintenance.last_export_attempt = None
 
     def tearDown(self):
-        deck_supervisor.LOG = self._orig_log
-        deck_supervisor.EXPECTED_UID = self._orig_expected_uid
-        deck_supervisor.last_export_day = self._orig_day
-        deck_supervisor.last_export_attempt = self._orig_attempt
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        deck_maintenance.last_export_day = self._orig_day
+        deck_maintenance.last_export_attempt = self._orig_attempt
 
     def _mock_response(self, payload_bytes):
         cm = mock.MagicMock()
@@ -724,13 +716,13 @@ class TestSupervisorDailyExport(unittest.TestCase):
         return cm
 
     def test_daily_export_uses_60s_timeout_and_parses_ok(self):
-        with mock.patch.object(deck_supervisor, "_read_deck_token", return_value="tok123"), \
+        with mock.patch.object(deck_maintenance, "_read_deck_token", return_value="tok123"), \
              mock.patch.object(
-                 deck_supervisor.urllib.request,
+                 deck_maintenance.urllib.request,
                  "urlopen",
                  return_value=self._mock_response(b'{"ok": true, "tables": 7, "errors": {}}'),
              ) as m_open:
-            ok = deck_supervisor.daily_export()
+            ok = deck_maintenance.daily_export(log_fn=self.logs.append)
 
         self.assertTrue(ok)
         self.assertEqual(m_open.call_count, 1)
@@ -738,76 +730,74 @@ class TestSupervisorDailyExport(unittest.TestCase):
         self.assertEqual(kwargs.get("timeout"), 60)
 
     def test_daily_export_logs_non_ok_response_and_returns_false(self):
-        with mock.patch.object(deck_supervisor, "_read_deck_token", return_value=""), \
+        with mock.patch.object(deck_maintenance, "_read_deck_token", return_value=""), \
              mock.patch.object(
-                 deck_supervisor.urllib.request,
+                 deck_maintenance.urllib.request,
                  "urlopen",
                  return_value=self._mock_response(b'{"ok": false, "err": "no tables exported"}'),
              ):
-            ok = deck_supervisor.daily_export()
+            ok = deck_maintenance.daily_export(log_fn=self.logs.append)
 
         self.assertFalse(ok)
-        with open(self.log_path, "r", encoding="utf-8") as fh:
-            log_text = fh.read()
-        self.assertIn("[SUP] daily_export failed:", log_text)
+        log_text = "\n".join(self.logs)
+        self.assertIn("[MAINT] daily_export failed:", log_text)
         self.assertIn("no tables exported", log_text)
 
     def test_daily_export_logs_exception_and_returns_false(self):
-        with mock.patch.object(deck_supervisor, "_read_deck_token", return_value=""), \
+        with mock.patch.object(deck_maintenance, "_read_deck_token", return_value=""), \
              mock.patch.object(
-                 deck_supervisor.urllib.request,
+                 deck_maintenance.urllib.request,
                  "urlopen",
                  side_effect=urllib.error.URLError("connection refused"),
              ):
-            ok = deck_supervisor.daily_export()
+            ok = deck_maintenance.daily_export(log_fn=self.logs.append)
 
         self.assertFalse(ok)
-        with open(self.log_path, "r", encoding="utf-8") as fh:
-            log_text = fh.read()
-        self.assertIn("[SUP] daily_export error:", log_text)
+        log_text = "\n".join(self.logs)
+        self.assertIn("[MAINT] daily_export error:", log_text)
         self.assertIn("connection refused", log_text)
 
     def test_maybe_daily_export_retries_after_60s_cooldown_and_gates_last_export_day(self):
-        def fake_strftime(fmt):
+        def fake_strftime(fmt, *_args):
             if fmt == "%Y%m%d":
                 return "20261217"
             if fmt == "%H%M":
                 return "0003"
             return ""
 
-        with mock.patch.object(deck_supervisor.time, "strftime", side_effect=fake_strftime), \
-             mock.patch.object(deck_supervisor, "daily_export", side_effect=[False, True]) as m_exp:
+        with mock.patch.object(deck_maintenance.time, "strftime", side_effect=fake_strftime), \
+             mock.patch.object(deck_maintenance, "daily_export", side_effect=[False, True]) as m_exp:
             # First attempt fails: last_export_day must NOT advance
-            self.assertFalse(deck_supervisor.maybe_daily_export(now=1000.0))
-            self.assertIsNone(deck_supervisor.last_export_day)
+            self.assertFalse(deck_maintenance.maybe_daily_export(now=1000.0, log_fn=self.logs.append))
+            self.assertIsNone(deck_maintenance.last_export_day)
             self.assertEqual(m_exp.call_count, 1)
 
             # 30s later: within 60s cooldown, must NOT retry yet
-            self.assertFalse(deck_supervisor.maybe_daily_export(now=1030.0))
+            self.assertFalse(deck_maintenance.maybe_daily_export(now=1030.0, log_fn=self.logs.append))
             self.assertEqual(m_exp.call_count, 1)
 
             # 60s later: cooldown elapsed, retries and succeeds -> advances last_export_day
-            self.assertTrue(deck_supervisor.maybe_daily_export(now=1060.0))
+            self.assertTrue(deck_maintenance.maybe_daily_export(now=1060.0, log_fn=self.logs.append))
             self.assertEqual(m_exp.call_count, 2)
-            self.assertEqual(deck_supervisor.last_export_day, "20261217")
+            self.assertEqual(deck_maintenance.last_export_day, "20261217")
 
             # Another 60s later on same day: already succeeded, must NOT run again
-            self.assertFalse(deck_supervisor.maybe_daily_export(now=1120.0))
+            self.assertFalse(deck_maintenance.maybe_daily_export(now=1120.0, log_fn=self.logs.append))
             self.assertEqual(m_exp.call_count, 2)
 
     def test_maybe_daily_export_skips_outside_midnight_window(self):
-        def fake_strftime(fmt):
+        def fake_strftime(fmt, *_args):
             if fmt == "%Y%m%d":
                 return "20261217"
             if fmt == "%H%M":
                 return "0010"
             return ""
 
-        with mock.patch.object(deck_supervisor.time, "strftime", side_effect=fake_strftime), \
-             mock.patch.object(deck_supervisor, "daily_export") as m_exp:
-            self.assertFalse(deck_supervisor.maybe_daily_export(now=2000.0))
+        with mock.patch.object(deck_maintenance.time, "strftime", side_effect=fake_strftime), \
+             mock.patch.object(deck_maintenance, "daily_export") as m_exp:
+            self.assertFalse(deck_maintenance.maybe_daily_export(now=2000.0, log_fn=self.logs.append))
             self.assertEqual(m_exp.call_count, 0)
-            self.assertIsNone(deck_supervisor.last_export_day)
+            self.assertIsNone(deck_maintenance.last_export_day)
 
     def test_daily_export_returns_false_on_partial_errors_or_incomplete_flag(self):
         partial_payload = json.dumps({
@@ -817,39 +807,38 @@ class TestSupervisorDailyExport(unittest.TestCase):
             "complete": False,
             "partial": True,
         }).encode("utf-8")
-        with mock.patch.object(deck_supervisor, "_read_deck_token", return_value="tok123"), \
+        with mock.patch.object(deck_maintenance, "_read_deck_token", return_value="tok123"), \
              mock.patch.object(
-                 deck_supervisor.urllib.request,
+                 deck_maintenance.urllib.request,
                  "urlopen",
                  return_value=self._mock_response(partial_payload),
              ):
-            self.assertFalse(deck_supervisor.daily_export())
+            self.assertFalse(deck_maintenance.daily_export(log_fn=self.logs.append))
 
-        with open(self.log_path, "r", encoding="utf-8") as fh:
-            log_text = fh.read()
-        self.assertIn("[SUP] daily_export partial errors:", log_text)
+        log_text = "\n".join(self.logs)
+        self.assertIn("[MAINT] daily_export partial errors:", log_text)
         self.assertIn("paging", log_text)
 
         incomplete_only = b'{"ok": true, "tables": 6, "errors": {}, "complete": false, "partial": true}'
-        with mock.patch.object(deck_supervisor, "_read_deck_token", return_value="tok123"), \
+        with mock.patch.object(deck_maintenance, "_read_deck_token", return_value="tok123"), \
              mock.patch.object(
-                 deck_supervisor.urllib.request,
+                 deck_maintenance.urllib.request,
                  "urlopen",
                  return_value=self._mock_response(incomplete_only),
              ):
-            self.assertFalse(deck_supervisor.daily_export())
+            self.assertFalse(deck_maintenance.daily_export(log_fn=self.logs.append))
 
         complete_payload = b'{"ok": true, "tables": 7, "errors": {}, "complete": true, "partial": false}'
-        with mock.patch.object(deck_supervisor, "_read_deck_token", return_value="tok123"), \
+        with mock.patch.object(deck_maintenance, "_read_deck_token", return_value="tok123"), \
              mock.patch.object(
-                 deck_supervisor.urllib.request,
+                 deck_maintenance.urllib.request,
                  "urlopen",
                  return_value=self._mock_response(complete_payload),
              ):
-            self.assertTrue(deck_supervisor.daily_export())
+            self.assertTrue(deck_maintenance.daily_export(log_fn=self.logs.append))
 
     def test_maybe_daily_export_retries_partial_export_after_cooldown_until_complete(self):
-        def fake_strftime(fmt):
+        def fake_strftime(fmt, *_args):
             if fmt == "%Y%m%d":
                 return "20261217"
             if fmt == "%H%M":
@@ -871,30 +860,30 @@ class TestSupervisorDailyExport(unittest.TestCase):
             "partial": False,
         }).encode("utf-8"))
 
-        with mock.patch.object(deck_supervisor.time, "strftime", side_effect=fake_strftime), \
-             mock.patch.object(deck_supervisor, "_read_deck_token", return_value="tok123"), \
+        with mock.patch.object(deck_maintenance.time, "strftime", side_effect=fake_strftime), \
+             mock.patch.object(deck_maintenance, "_read_deck_token", return_value="tok123"), \
              mock.patch.object(
-                 deck_supervisor.urllib.request,
+                 deck_maintenance.urllib.request,
                  "urlopen",
                  side_effect=[partial_resp, complete_resp],
              ) as m_open:
             # 1st attempt is partial (6 of 7): must NOT advance last_export_day
-            self.assertFalse(deck_supervisor.maybe_daily_export(now=1000.0))
-            self.assertIsNone(deck_supervisor.last_export_day)
+            self.assertFalse(deck_maintenance.maybe_daily_export(now=1000.0, log_fn=self.logs.append))
+            self.assertIsNone(deck_maintenance.last_export_day)
             self.assertEqual(m_open.call_count, 1)
 
             # 30s later: within 60s cooldown, must NOT retry yet
-            self.assertFalse(deck_supervisor.maybe_daily_export(now=1030.0))
-            self.assertIsNone(deck_supervisor.last_export_day)
+            self.assertFalse(deck_maintenance.maybe_daily_export(now=1030.0, log_fn=self.logs.append))
+            self.assertIsNone(deck_maintenance.last_export_day)
             self.assertEqual(m_open.call_count, 1)
 
             # 60s later: retries and gets full 7-table export -> advances last_export_day
-            self.assertTrue(deck_supervisor.maybe_daily_export(now=1060.0))
-            self.assertEqual(deck_supervisor.last_export_day, "20261217")
+            self.assertTrue(deck_maintenance.maybe_daily_export(now=1060.0, log_fn=self.logs.append))
+            self.assertEqual(deck_maintenance.last_export_day, "20261217")
             self.assertEqual(m_open.call_count, 2)
 
             # Another 60s later: already completed for today, no further retries
-            self.assertFalse(deck_supervisor.maybe_daily_export(now=1120.0))
+            self.assertFalse(deck_maintenance.maybe_daily_export(now=1120.0, log_fn=self.logs.append))
             self.assertEqual(m_open.call_count, 2)
 
 
