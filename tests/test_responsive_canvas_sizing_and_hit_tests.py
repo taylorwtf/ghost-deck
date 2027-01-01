@@ -294,7 +294,7 @@ class TestResponsiveCanvasStaticGuardrails(unittest.TestCase):
                 "    moveTo:function(mx,my){curMoves.push({x:mx,y:my});},",
                 "    lineTo:function(lx,ly){curLines.push({x:lx,y:ly});},",
                 "    stroke:function(){",
-                "      if(curMoves.length===1&&curLines.length===1&&curMoves[0].y===25){",
+                "      if(curMoves.length===1&&curLines.length===1&&curMoves[0].y===60){",
                 "        _log.cursor={x0:curMoves[0].x,y0:curMoves[0].y,x1:curLines[0].x,y1:curLines[0].y};",
                 "      }",
                 "    },",

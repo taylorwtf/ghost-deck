@@ -902,12 +902,10 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                                 _rects_overlap(pill_rect, d_rect),
                                 f"Overflow pill overlaps peak diamond at {width}x{height}",
                             )
-                        self.assertEqual(len(freq_chips), 1)
-                        chip = freq_chips[0]
-                        chip_rect = (chip["x"], chip["y"], chip["x"] + chip["w"], chip["y"] + chip["h"])
-                        self.assertFalse(
-                            _rects_overlap(pill_rect, chip_rect),
-                            f"Overflow pill overlaps frequency cursor chip at {width}x{height} (sim_now={sim_now})",
+                        self.assertEqual(
+                            len(freq_chips),
+                            0,
+                            f"Floating canvas frequency chip must be removed at {width}x{height} (sim_now={sim_now})",
                         )
 
                         # All callout fillText calls must pass positive maxWidth == btw - 14
@@ -1137,11 +1135,11 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                     sq_rect = (sq["cx"] - 2.0, sq["cy"] - 2.0, sq["cx"] + 2.0, sq["cy"] + 2.0)
                     self.assertFalse(_rects_overlap(b_rect, sq_rect), "Callout box must not occlude hidden peak square")
 
-            # Hovering the <hidden> emitter promotes it to a hot diamond + 9px cyan focus ring
+            # Hovering the unwatched <hidden> emitter promotes it to a cyan/white hover marker + 9px cyan focus ring (no magenta diamond)
             hover_trace = self._trace_frame(page, wifi, [], [], hover_key="w:aa:bb:cc:aa:00:01")
             self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
             self.assertEqual(len(hover_trace["squares"]), 3)
-            self.assertEqual(len(hover_trace["diamonds"]), 1)
+            self.assertEqual(len(hover_trace["diamonds"]), 0)
             self.assertEqual(len(hover_trace["focusRings"]), 1)
             self.assertAlmostEqual(hover_trace["focusRings"][0]["r"], 9.0, places=2)
             self.assertAlmostEqual(hover_trace["focusRings"][0]["lineWidth"], 1.5, places=2)
@@ -1196,12 +1194,12 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                 any("[LOCK] AP_01" in t["text"] for t in trace["texts"]),
                 "Expected hovered unwatched peak to be unplaced in dense 420x800 plot",
             )
-            # Pass 2 Loop 3 must render its magenta diamond and 9px cyan focus ring (lineWidth 1.5)
+            # Pass 2 Loop 3 must render NO magenta diamond for unwatched hovered peak, and a 9px cyan focus ring (lineWidth 1.5)
             matched_diamonds = [
                 d for d in trace["diamonds"]
                 if abs(d["cx"] - hovered_pk["x"]) < 0.5 and abs(d["cy"] - hovered_pk["ey"]) < 0.5
             ]
-            self.assertEqual(len(matched_diamonds), 1, "Unplaced hovered unwatched peak must render a magenta diamond")
+            self.assertEqual(len(matched_diamonds), 0, "Unplaced hovered unwatched peak must not render a magenta diamond")
             self.assertEqual(len(trace["focusRings"]), 1, "Unplaced hovered unwatched peak must render a 9px cyan focus ring")
             self.assertAlmostEqual(trace["focusRings"][0]["cx"], hovered_pk["x"], places=2)
             self.assertAlmostEqual(trace["focusRings"][0]["cy"], hovered_pk["ey"], places=2)
@@ -1346,19 +1344,23 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                     for tag in unwatched_tags:
                         self.assertNotIn(tag, pin_texts, f"Unwatched tag {tag} must not claim a slot after pin at {width}x{height}")
 
-                    # 3. Hovering an unwatched emitter (PCI 100) still renders its focused [LOCK] callout
+                    # 3. Hovering an unwatched emitter (PCI 100) still renders its focused callout WITHOUT [LOCK] or magenta box
                     trace_hover = self._trace_frame(page, wifi_13, lte_13, watch_keys_8, hover_key="c:100")
                     self.assertEqual(errors, [], f"Unexpected page errors on unwatched hover at {width}x{height}: {errors}")
                     hovered_pk = next(p for p in trace_hover["peaks"] if p["skey"] == "c:100")
                     self.assertTrue(hovered_pk["hot"] and hovered_pk["hovered"] and not hovered_pk["watched"])
                     self.assertTrue(
+                        any(t["text"] == "PCI 100" for t in trace_hover["texts"]),
+                        f"Hovered unwatched emitter must render its plain focused callout at {width}x{height}",
+                    )
+                    self.assertFalse(
                         any("[LOCK] PCI 100" in t["text"] for t in trace_hover["texts"]),
-                        f"Hovered unwatched emitter must still render its focused callout at {width}x{height}",
+                        f"Hovered unwatched emitter must never render [LOCK] at {width}x{height}",
                     )
                     self.assertEqual(
                         len([b for b in trace_hover["boxes"] if not b["hot"]]),
-                        0,
-                        f"Unfocused unwatched callouts must stay gated during overflow at {width}x{height}",
+                        1,
+                        f"Only the hovered unwatched emitter should render a non-magenta callout during overflow at {width}x{height}",
                     )
 
                     # 4. When all watched targets fit (boxedWatchedCount === watchedTotal), unwatched emitters fill free slots
