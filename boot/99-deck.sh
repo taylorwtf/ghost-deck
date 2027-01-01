@@ -48,6 +48,9 @@ USB_INPUT_CURRENT_MAX_UA="${USB_INPUT_CURRENT_MAX_UA:-}"
 WIFISCAN_PKG_DIR="${WIFISCAN_PKG_DIR:-/data/data/com.local.wifiscan}"
 WIFISCAN_SRC="${WIFISCAN_SRC:-}"
 WIFISCAN_DST="${WIFISCAN_DST:-}"
+DECK_BIND_HOST="${DECK_BIND_HOST:-}"
+DECK_BIND_HOST_FILE="${DECK_BIND_HOST_FILE:-}"
+DECK_BIND_HOST_RESOLVED=""
 TRUST_ERR=""
 MOUNT_ERR=""
 
@@ -225,6 +228,103 @@ verify_chroot_paths() {
   verify_trusted_dir "$_ch" "$_expected_uid" || return 1
   verify_trusted_dir "$_ch/root" "$_expected_uid" || return 1
   verify_trusted_dir "$_ch/root/deck" "$_expected_uid" || return 1
+  return 0
+}
+
+# Validate a bind host (IPv4, IPv6, or hostname) against a strict character allowlist
+# before interpolating it into a chroot /bin/sh -c command.
+validate_bind_host() {
+  _vbh_val="$1"
+  if [ -z "$_vbh_val" ]; then
+    return 1
+  fi
+  if [ "${#_vbh_val}" -gt 253 ]; then
+    return 1
+  fi
+  case "$_vbh_val" in
+    -*|.*|*[!A-Za-z0-9.:-]*)
+      return 1
+      ;;
+  esac
+  return 0
+}
+
+# Resolve an optional DECK_BIND_HOST override from the host environment or a
+# root-owned, trusted single-line opt-in file (default: $DECK_DIR/.bind_host).
+# Sets DECK_BIND_HOST_RESOLVED to the validated address, or "" to fall back to
+# deck_server.py's loopback default (127.0.0.1).
+resolve_deck_bind_host() {
+  _rbh_uid="${1:-0}"
+  _rbh_file="${2:-${DECK_BIND_HOST_FILE:-$DECK_DIR/.bind_host}}"
+  DECK_BIND_HOST_RESOLVED=""
+
+  if [ -n "${DECK_BIND_HOST:-}" ]; then
+    if validate_bind_host "$DECK_BIND_HOST"; then
+      DECK_BIND_HOST_RESOLVED="$DECK_BIND_HOST"
+      return 0
+    fi
+    boot_log "[BOOT] WARN ignoring invalid DECK_BIND_HOST environment override; defaulting to loopback"
+    return 1
+  fi
+
+  if [ ! -e "$_rbh_file" ] && [ ! -L "$_rbh_file" ]; then
+    return 0
+  fi
+
+  if ! verify_trusted_script "$_rbh_file" "$_rbh_uid"; then
+    boot_log "[BOOT] WARN ignoring untrusted bind host opt-in $_rbh_file (${TRUST_ERR:-untrusted file}); defaulting to loopback"
+    return 1
+  fi
+
+  if [ ! -r "$_rbh_file" ]; then
+    boot_log "[BOOT] WARN ignoring unreadable bind host opt-in $_rbh_file; defaulting to loopback"
+    return 1
+  fi
+
+  _rbh_raw=""
+  _rbh_extra=0
+  _rbh_line_count=0
+  while IFS= read -r _rbh_line || [ -n "$_rbh_line" ]; do
+    _rbh_line_count=$((_rbh_line_count + 1))
+    if [ "$_rbh_line_count" -eq 1 ]; then
+      _rbh_raw="$_rbh_line"
+    else
+      _rbh_extra=1
+      break
+    fi
+  done < "$_rbh_file"
+
+  if [ "$_rbh_extra" -ne 0 ]; then
+    boot_log "[BOOT] WARN ignoring multi-line bind host opt-in $_rbh_file; defaulting to loopback"
+    return 1
+  fi
+
+  _rbh_cr=$(printf '\r')
+  _rbh_raw="${_rbh_raw%$_rbh_cr}"
+  while :; do
+    case "$_rbh_raw" in
+      " "*|"	"*) _rbh_raw="${_rbh_raw#?}" ;;
+      *) break ;;
+    esac
+  done
+  while :; do
+    case "$_rbh_raw" in
+      *" "|*"	") _rbh_raw="${_rbh_raw%?}" ;;
+      *) break ;;
+    esac
+  done
+
+  if [ -z "$_rbh_raw" ]; then
+    boot_log "[BOOT] WARN ignoring empty bind host opt-in $_rbh_file; defaulting to loopback"
+    return 1
+  fi
+
+  if ! validate_bind_host "$_rbh_raw"; then
+    boot_log "[BOOT] WARN ignoring invalid bind host opt-in in $_rbh_file; defaulting to loopback"
+    return 1
+  fi
+
+  DECK_BIND_HOST_RESOLVED="$_rbh_raw"
   return 0
 }
 
@@ -2076,14 +2176,27 @@ main_loop() {
         _ml_wd_err=""
         if ! pgrep -f "/usr/bin/python3 -u /root/deck/deck_supervisor.py" >/dev/null 2>&1; then
           if verify_trusted_script "$DECK_DIR/deck_supervisor.py" 0; then
+            resolve_deck_bind_host 0 || true
+            _ml_bind_export=""
+            if [ -n "$DECK_BIND_HOST_RESOLVED" ]; then
+              _ml_bind_export=" DECK_BIND_HOST=$DECK_BIND_HOST_RESOLVED"
+            fi
             if prepare_host_log; then
               if [ ! -e "$HOST_LOG" ]; then
                 ( umask 077 && : >> "$HOST_LOG" )
               fi
-              chroot "$CH" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin DECK_BIND_HOST=0.0.0.0; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >> $CHROOT_LOG 2>&1 </dev/null &"
+              if [ -n "$_ml_bind_export" ]; then
+                chroot "$CH" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin${_ml_bind_export}; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >> $CHROOT_LOG 2>&1 </dev/null &"
+              else
+                ( unset DECK_BIND_HOST; chroot "$CH" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >> $CHROOT_LOG 2>&1 </dev/null &" )
+              fi
             else
               boot_log "[BOOT] WARNING: host log untrusted ($TRUST_ERR); launching deck_supervisor.py without log file"
-              chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin DECK_BIND_HOST=0.0.0.0; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >/dev/null 2>&1 </dev/null &'
+              if [ -n "$_ml_bind_export" ]; then
+                chroot "$CH" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin${_ml_bind_export}; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >/dev/null 2>&1 </dev/null &"
+              else
+                ( unset DECK_BIND_HOST; chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >/dev/null 2>&1 </dev/null &' )
+              fi
             fi
             _ml_wd_rc=$?
             if [ "$_ml_wd_rc" -ne 0 ]; then

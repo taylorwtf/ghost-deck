@@ -180,6 +180,9 @@ EOF
 teardown_case() {
   PATH="$ORIG_PATH"
   unset EDGE_CORE_DIR
+  DECK_BIND_HOST=""
+  DECK_BIND_HOST_FILE=""
+  DECK_BIND_HOST_RESOLVED=""
 }
 
 # ==============================================================================
@@ -3284,6 +3287,245 @@ chmod 644 "$USB_SRC/input_current_max"
 USB_SYSFS_SRC="/sys/class/power_supply/usb"
 USB_INPUT_CURRENT_MAX_UA=""
 teardown_case
+
+# ==============================================================================
+# 18. Bind host loopback default and trusted opt-in (boot/99-deck.sh)
+# ==============================================================================
+# Helper: mock mount that succeeds for all targets so main_loop() reaches chroot launch
+_setup_bind_host_mounts() {
+  cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+  chmod 755 "$MOCK_BIN/mount"
+  # Mock stat that reports real file mode (%a) via system stat, uid 0 by default,
+  # and honors an optional per-path uid override file at $STATE_DIR/stat_uid_override
+  _real_stat=$(PATH="$ORIG_PATH" command -v stat)
+  cat > "$MOCK_BIN/stat" <<EOF
+#!/bin/sh
+if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+  if [ -f "$STATE_DIR/stat_uid_override" ]; then
+    _ov_path=\$(cut -d'|' -f1 "$STATE_DIR/stat_uid_override")
+    _ov_uid=\$(cut -d'|' -f2 "$STATE_DIR/stat_uid_override")
+    if [ "\$3" = "\$_ov_path" ]; then
+      printf '%s\n' "\$_ov_uid"
+      exit 0
+    fi
+  fi
+  printf '0\n'
+  exit 0
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%a" ]; then
+  exec "$_real_stat" -c '%a' "\$3"
+fi
+exit 1
+EOF
+  chmod 755 "$MOCK_BIN/stat"
+  hash -r 2>/dev/null || true
+}
+
+# 18a. Static check: boot/99-deck.sh must not hardcode DECK_BIND_HOST=0.0.0.0
+if grep -q 'DECK_BIND_HOST=0\.0\.0\.0' "$REPO_ROOT/boot/99-deck.sh"; then
+  fail "boot/99-deck.sh has no hardcoded DECK_BIND_HOST=0.0.0.0" "found hardcoded DECK_BIND_HOST=0.0.0.0"
+else
+  pass "boot/99-deck.sh has no hardcoded DECK_BIND_HOST=0.0.0.0"
+fi
+
+# 18b. Default main_loop() launch (logged branch): omits DECK_BIND_HOST, no warning
+setup_case "bind_host_default_logged"
+_setup_bind_host_mounts
+BOOT_MAX_LOOPS=1
+main_loop
+CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_contains "default logged launch runs deck_supervisor.py" "deck_supervisor.py" "$CHROOT_LOG_CONTENT"
+assert_contains "default logged launch redirects to CHROOT_LOG" ">> $CHROOT_LOG" "$CHROOT_LOG_CONTENT"
+assert_not_contains "default logged launch omits DECK_BIND_HOST" "DECK_BIND_HOST" "$CHROOT_LOG_CONTENT"
+assert_not_contains "default logged launch emits no bind host warning" "bind host opt-in" "$LOG_CONTENT"
+teardown_case
+
+# 18c. Default main_loop() launch (logless branch): omits DECK_BIND_HOST
+setup_case "bind_host_default_logless"
+_setup_bind_host_mounts
+BOOT_MAX_LOOPS=1
+chmod 666 "$HOST_LOG"
+main_loop >/dev/null 2>&1
+CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
+assert_contains "default logless launch runs deck_supervisor.py" "deck_supervisor.py" "$CHROOT_LOG_CONTENT"
+assert_contains "default logless launch discards output to /dev/null" ">/dev/null 2>&1" "$CHROOT_LOG_CONTENT"
+assert_not_contains "default logless launch omits DECK_BIND_HOST" "DECK_BIND_HOST" "$CHROOT_LOG_CONTENT"
+chmod 600 "$HOST_LOG"
+teardown_case
+
+# 18d. Trusted opt-in file (.bind_host) with mode 0600 and 0644 (IPv4, IPv6, hostname, CRLF)
+for _bh_case in "600|10.10.0.2" "644|192.168.1.50" "600|::1" "644|deck.local"; do
+  _bh_mode="${_bh_case%%|*}"
+  _bh_addr="${_bh_case#*|}"
+  _bh_safe=$(printf '%s_%s' "$_bh_mode" "$_bh_addr" | tr '.:' '__')
+  setup_case "bind_host_optin_${_bh_safe}"
+  _setup_bind_host_mounts
+  BOOT_MAX_LOOPS=1
+  printf '%s\n' "$_bh_addr" > "$DECK_DIR/.bind_host"
+  chmod "$_bh_mode" "$DECK_DIR/.bind_host"
+  main_loop
+  CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
+  assert_contains "trusted mode $_bh_mode opt-in forwards DECK_BIND_HOST=$_bh_addr" "DECK_BIND_HOST=$_bh_addr" "$CHROOT_LOG_CONTENT"
+  teardown_case
+done
+
+# 18d2. Trusted opt-in file without trailing newline and in logless branch
+setup_case "bind_host_optin_logless_no_nl"
+_setup_bind_host_mounts
+BOOT_MAX_LOOPS=1
+printf '10.20.30.40' > "$DECK_DIR/.bind_host"
+chmod 600 "$DECK_DIR/.bind_host"
+chmod 666 "$HOST_LOG"
+main_loop >/dev/null 2>&1
+CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
+assert_contains "logless branch forwards trusted opt-in DECK_BIND_HOST=10.20.30.40" "DECK_BIND_HOST=10.20.30.40" "$CHROOT_LOG_CONTENT"
+assert_contains "logless branch with opt-in discards output to /dev/null" ">/dev/null 2>&1" "$CHROOT_LOG_CONTENT"
+chmod 600 "$HOST_LOG"
+teardown_case
+
+# 18e. Explicit host DECK_BIND_HOST environment override (valid vs invalid + no env leak)
+setup_case "bind_host_env_valid"
+_setup_bind_host_mounts
+BOOT_MAX_LOOPS=1
+DECK_BIND_HOST="10.0.0.7"
+main_loop
+CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
+assert_contains "valid DECK_BIND_HOST env override is forwarded" "DECK_BIND_HOST=10.0.0.7" "$CHROOT_LOG_CONTENT"
+teardown_case
+
+setup_case "bind_host_env_invalid_no_leak"
+_setup_bind_host_mounts
+# Record inherited DECK_BIND_HOST inside mock chroot
+cat > "$MOCK_BIN/chroot" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chroot.log"
+printf 'INHERITED=%s\n' "\${DECK_BIND_HOST:-<unset>}" >> "$STATE_DIR/chroot_env.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chroot"
+BOOT_MAX_LOOPS=1
+export DECK_BIND_HOST="0.0.0.0;id"
+main_loop
+unset DECK_BIND_HOST
+CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
+CHROOT_ENV_CONTENT=$(cat "$STATE_DIR/chroot_env.log")
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_not_contains "invalid DECK_BIND_HOST env override is omitted from chroot cmd" "DECK_BIND_HOST" "$CHROOT_LOG_CONTENT"
+assert_contains "invalid DECK_BIND_HOST env override is unset before chroot exec" "INHERITED=<unset>" "$CHROOT_ENV_CONTENT"
+assert_contains "invalid DECK_BIND_HOST env override logs warning" "WARN ignoring invalid DECK_BIND_HOST environment override" "$LOG_CONTENT"
+teardown_case
+
+# 18f. Untrusted opt-in file refusal (symlink, dangling symlink, non-root, group/world-writable)
+setup_case "bind_host_symlink_refused"
+_setup_bind_host_mounts
+BOOT_MAX_LOOPS=1
+printf '0.0.0.0\n' > "$CASE_DIR/real_bind_host"
+chmod 600 "$CASE_DIR/real_bind_host"
+ln -s "$CASE_DIR/real_bind_host" "$DECK_DIR/.bind_host"
+main_loop
+CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_not_contains "symlinked .bind_host omits DECK_BIND_HOST" "DECK_BIND_HOST" "$CHROOT_LOG_CONTENT"
+assert_contains "symlinked .bind_host logs untrusted warning" "WARN ignoring untrusted bind host opt-in" "$LOG_CONTENT"
+teardown_case
+
+setup_case "bind_host_dangling_symlink_refused"
+_setup_bind_host_mounts
+BOOT_MAX_LOOPS=1
+ln -s "$CASE_DIR/does_not_exist" "$DECK_DIR/.bind_host"
+main_loop
+CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_not_contains "dangling symlink .bind_host omits DECK_BIND_HOST" "DECK_BIND_HOST" "$CHROOT_LOG_CONTENT"
+assert_contains "dangling symlink .bind_host logs untrusted warning" "WARN ignoring untrusted bind host opt-in" "$LOG_CONTENT"
+teardown_case
+
+setup_case "bind_host_nonroot_refused"
+_setup_bind_host_mounts
+BOOT_MAX_LOOPS=1
+printf '0.0.0.0\n' > "$DECK_DIR/.bind_host"
+chmod 600 "$DECK_DIR/.bind_host"
+printf '%s|2000\n' "$DECK_DIR/.bind_host" > "$STATE_DIR/stat_uid_override"
+main_loop
+CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_not_contains "non-root .bind_host omits DECK_BIND_HOST" "DECK_BIND_HOST" "$CHROOT_LOG_CONTENT"
+assert_contains "non-root .bind_host logs untrusted warning" "WARN ignoring untrusted bind host opt-in" "$LOG_CONTENT"
+teardown_case
+
+for _bad_mode in 664 666; do
+  setup_case "bind_host_mode_${_bad_mode}_refused"
+  _setup_bind_host_mounts
+  BOOT_MAX_LOOPS=1
+  printf '0.0.0.0\n' > "$DECK_DIR/.bind_host"
+  chmod "$_bad_mode" "$DECK_DIR/.bind_host"
+  main_loop
+  CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
+  LOG_CONTENT=$(cat "$HOST_LOG")
+  assert_not_contains "mode $_bad_mode .bind_host omits DECK_BIND_HOST" "DECK_BIND_HOST" "$CHROOT_LOG_CONTENT"
+  assert_contains "mode $_bad_mode .bind_host logs untrusted warning" "WARN ignoring untrusted bind host opt-in" "$LOG_CONTENT"
+  chmod 600 "$DECK_DIR/.bind_host"
+  teardown_case
+done
+
+# 18g. Empty, whitespace-only, multi-line, and shell-metacharacter opt-in values
+setup_case "bind_host_empty_refused"
+_setup_bind_host_mounts
+BOOT_MAX_LOOPS=1
+: > "$DECK_DIR/.bind_host"
+chmod 600 "$DECK_DIR/.bind_host"
+main_loop
+CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_not_contains "empty .bind_host omits DECK_BIND_HOST" "DECK_BIND_HOST" "$CHROOT_LOG_CONTENT"
+assert_contains "empty .bind_host logs empty warning" "WARN ignoring empty bind host opt-in" "$LOG_CONTENT"
+teardown_case
+
+setup_case "bind_host_whitespace_refused"
+_setup_bind_host_mounts
+BOOT_MAX_LOOPS=1
+printf '   \t  \n' > "$DECK_DIR/.bind_host"
+chmod 600 "$DECK_DIR/.bind_host"
+main_loop
+CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_not_contains "whitespace-only .bind_host omits DECK_BIND_HOST" "DECK_BIND_HOST" "$CHROOT_LOG_CONTENT"
+assert_contains "whitespace-only .bind_host logs empty warning" "WARN ignoring empty bind host opt-in" "$LOG_CONTENT"
+teardown_case
+
+setup_case "bind_host_multiline_refused"
+_setup_bind_host_mounts
+BOOT_MAX_LOOPS=1
+printf '10.0.0.1\n10.0.0.2\n' > "$DECK_DIR/.bind_host"
+chmod 600 "$DECK_DIR/.bind_host"
+main_loop
+CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_not_contains "multi-line .bind_host omits DECK_BIND_HOST" "DECK_BIND_HOST" "$CHROOT_LOG_CONTENT"
+assert_contains "multi-line .bind_host logs multi-line warning" "WARN ignoring multi-line bind host opt-in" "$LOG_CONTENT"
+teardown_case
+
+_bad_idx=0
+for _bad_val in '0.0.0.0;id' '127.0.0.1$(id)' '10.0.0.1`id`' '-n' '.badhost' '10.0.0.1 10.0.0.2' '10.0.0.1|sh' "10.0.0.1'&"; do
+  _bad_idx=$((_bad_idx + 1))
+  setup_case "bind_host_malformed_${_bad_idx}"
+  _setup_bind_host_mounts
+  BOOT_MAX_LOOPS=1
+  printf '%s\n' "$_bad_val" > "$DECK_DIR/.bind_host"
+  chmod 600 "$DECK_DIR/.bind_host"
+  main_loop
+  CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
+  LOG_CONTENT=$(cat "$HOST_LOG")
+  assert_not_contains "malformed .bind_host ($_bad_val) omits DECK_BIND_HOST" "DECK_BIND_HOST" "$CHROOT_LOG_CONTENT"
+  assert_contains "malformed .bind_host ($_bad_val) logs invalid warning" "WARN ignoring invalid bind host opt-in" "$LOG_CONTENT"
+  teardown_case
+done
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
