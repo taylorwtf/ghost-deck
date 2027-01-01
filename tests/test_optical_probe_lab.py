@@ -3875,6 +3875,195 @@ class TestOpticalProbeFiniteFloatValidation(unittest.TestCase):
         self.assertEqual(motion_stats["changed_fraction"], 1.0)
         json.dumps(motion_stats, allow_nan=False)
 
+    def test_parse_alert_timestamp_rejects_pre_epoch_iso_and_overflow(self) -> None:
+        # Pre-1970 ISO-8601 strings and overflowing numeric inputs must return None
+        for bad_ts in (
+            "1969-12-31T23:59:59Z",
+            "1969-12-31T23:59:59.999999+00:00",
+            "1970-01-01T00:00:00+05:00",
+            "1969-12-30T00:00:00",
+            "0001-01-01T00:00:00Z",
+            "0001-01-01T00:00:00",
+            10**400,
+            -(10**400),
+            "1" + "0" * 400,
+            "-1e400",
+        ):
+            with self.subTest(raw_ts=bad_ts):
+                self.assertIsNone(correlator.parse_alert_timestamp(bad_ts))
+
+        # Exact epoch 0.0 remains valid
+        self.assertEqual(correlator.parse_alert_timestamp(0), 0.0)
+        self.assertEqual(correlator.parse_alert_timestamp(0.0), 0.0)
+        self.assertEqual(correlator.parse_alert_timestamp("0"), 0.0)
+        self.assertEqual(
+            correlator.parse_alert_timestamp("1970-01-01T00:00:00Z"), 0.0
+        )
+
+        # Naive ISO dates whose time.mktime raises OverflowError/OSError return None
+        for exc_cls in (OverflowError, OSError, ValueError):
+            with self.subTest(exc_cls=exc_cls.__name__):
+                with mock.patch.object(
+                    correlator.time, "mktime", side_effect=exc_cls("out of range")
+                ):
+                    self.assertIsNone(
+                        correlator.parse_alert_timestamp("1969-12-31T23:59:59")
+                    )
+
+        # Pre-1970 ISO alert must not falsely correlate against a ts=0.0 sample
+        corr = correlator.OpticalWitnessCorrelator(window_sec=15.0)
+        corr.add_sample(
+            {
+                "ts": 0.0,
+                "status": STATUS_LIVE,
+                "backend": "camera2_bridge",
+                "mean_luma": 120.0,
+                "motion_energy": 5.0,
+            }
+        )
+        bad_rec = corr.correlate_alert(
+            {"rule": "EVIL_TWIN", "ts": "1969-12-31T23:59:59Z"},
+            now=10.0,
+        )
+        self.assertIsNone(bad_rec["alert"]["ts_epoch"])
+        self.assertFalse(bad_rec["optical_window"]["correlated"])
+        self.assertEqual(bad_rec["optical_window"]["sample_count"], 0)
+        json.dumps(bad_rec, allow_nan=False)
+
+        # Valid epoch-zero alert still correlates normally against ts=0.0 sample
+        ok_rec = corr.correlate_alert(
+            {"rule": "EVIL_TWIN", "ts": "1970-01-01T00:00:00Z"},
+            now=10.0,
+        )
+        self.assertEqual(ok_rec["alert"]["ts_epoch"], 0.0)
+        self.assertTrue(ok_rec["optical_window"]["correlated"])
+        self.assertEqual(ok_rec["optical_window"]["sample_count"], 1)
+        json.dumps(ok_rec, allow_nan=False)
+
+        # Defensive guard: even if fallback parser returned a negative float, clear to None
+        with mock.patch.object(correlator, "parse_alert_timestamp", return_value=-1.0):
+            guarded_rec = corr.correlate_alert(
+                {"rule": "EVIL_TWIN", "ts": "1969-12-31T23:59:59Z", "_epoch_ts": -5.0},
+                now=10.0,
+            )
+        self.assertIsNone(guarded_rec["alert"]["ts_epoch"])
+        self.assertFalse(guarded_rec["optical_window"]["correlated"])
+        self.assertEqual(guarded_rec["optical_window"]["sample_count"], 0)
+
+    def test_correlator_normalizes_unhashable_backend_keys(self) -> None:
+        t0 = 1_766_198_400.0
+        corr = correlator.OpticalWitnessCorrelator(window_sec=15.0)
+
+        # Consecutive duplicate list backend is deduplicated in add_sample
+        corr.add_sample(
+            {
+                "ts": t0,
+                "status": STATUS_LIVE,
+                "backend": ["camera2_bridge"],
+                "mean_luma": 100.0,
+                "motion_energy": 2.0,
+            }
+        )
+        corr.add_sample(
+            {
+                "ts": t0,
+                "status": STATUS_LIVE,
+                "backend": ["camera2_bridge"],
+                "mean_luma": 100.0,
+                "motion_energy": 2.0,
+            }
+        )
+        self.assertEqual(corr.sample_count(), 1)
+
+        # Dict backends with identical content in different key orders deduplicate deterministically
+        corr.add_sample(
+            {
+                "ts": t0 + 1.0,
+                "status": STATUS_LIVE,
+                "backend": {"b": 2, "a": 1},
+                "mean_luma": 110.0,
+                "motion_energy": 4.0,
+            }
+        )
+        corr.add_sample(
+            {
+                "ts": t0 + 1.0,
+                "status": STATUS_LIVE,
+                "backend": {"a": 1, "b": 2},
+                "mean_luma": 110.0,
+                "motion_energy": 4.0,
+            }
+        )
+        self.assertEqual(corr.sample_count(), 2)
+
+        # Non-consecutive duplicate list backend is deduplicated in correlate_alert
+        corr.add_sample(
+            {
+                "ts": t0,
+                "status": STATUS_LIVE,
+                "backend": ["camera2_bridge"],
+                "mean_luma": 100.0,
+                "motion_energy": 2.0,
+            }
+        )
+        self.assertEqual(corr.sample_count(), 3)
+
+        rec = corr.correlate_alert(
+            {"rule": "NEW_BSSID", "ts": t0 + 0.5},
+            now=t0 + 2.0,
+        )
+        self.assertTrue(rec["optical_window"]["correlated"])
+        self.assertEqual(rec["optical_window"]["sample_count"], 2)
+        self.assertAlmostEqual(rec["optical_window"]["mean_luma"], 105.0, places=3)
+        json.dumps(rec, allow_nan=False)
+
+        # Self-referential unhashable backend falls back cleanly to repr without raising
+        cyclic: list[object] = []
+        cyclic.append(cyclic)
+        corr_cyclic = correlator.OpticalWitnessCorrelator(window_sec=15.0)
+        corr_cyclic.add_sample(
+            {
+                "ts": t0,
+                "status": STATUS_LIVE,
+                "backend": cyclic,
+                "mean_luma": 90.0,
+            }
+        )
+        rec_cyclic = corr_cyclic.correlate_alert(
+            {"rule": "NEW_BSSID", "ts": t0},
+            now=t0 + 1.0,
+        )
+        self.assertTrue(rec_cyclic["optical_window"]["correlated"])
+        self.assertEqual(rec_cyclic["optical_window"]["sample_count"], 1)
+
+        # None and string backends remain distinct and correlate normally
+        corr_distinct = correlator.OpticalWitnessCorrelator(window_sec=15.0)
+        corr_distinct.add_sample(
+            {
+                "ts": t0,
+                "status": STATUS_LIVE,
+                "backend": None,
+                "mean_luma": 80.0,
+            }
+        )
+        corr_distinct.add_sample(
+            {
+                "ts": t0,
+                "status": STATUS_LIVE,
+                "backend": "None",
+                "mean_luma": 120.0,
+            }
+        )
+        rec_distinct = corr_distinct.correlate_alert(
+            {"rule": "EVIL_TWIN", "ts": t0},
+            now=t0 + 1.0,
+        )
+        self.assertTrue(rec_distinct["optical_window"]["correlated"])
+        self.assertEqual(rec_distinct["optical_window"]["sample_count"], 2)
+        self.assertAlmostEqual(
+            rec_distinct["optical_window"]["mean_luma"], 100.0, places=3
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
