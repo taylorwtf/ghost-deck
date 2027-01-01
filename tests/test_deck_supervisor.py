@@ -644,6 +644,7 @@ class TestDeckSupervisorCycleAndRegressions(unittest.TestCase):
         # supervisor ownership to boot/99-deck.sh.
         self.assertIn("setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py", boot_99)
         self.assertNotIn("deck_watchdog.sh", boot_99)
+        self.assertNotIn("DECK_BIND_HOST", boot_99)
         self.assertNotIn('_s2_launch_py "deck_supervisor"', stage2)
 
 
@@ -1968,6 +1969,259 @@ class TestDeckSupervisorSensorDaemon(unittest.TestCase):
 
         self.assertFalse(shed_state["shed_daemons"])
         self.assertIn(["/usr/bin/python3", "-u", self.sensor_script], spawned)
+
+
+class TestDeckSupervisorBindHostPolicy(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.uid = os.getuid()
+        self.deck = os.path.join(self.tmpdir.name, "deck")
+        self.log_dir = os.path.join(self.deck, "logs")
+        self.log_path = os.path.join(self.log_dir, "deck.log")
+        self.kmsg_path = os.path.join(self.tmpdir.name, "kmsg")
+        self.proc_root = os.path.join(self.tmpdir.name, "proc")
+        self.cap_path = os.path.join(self.tmpdir.name, "battery_cap")
+        os.makedirs(self.log_dir, mode=0o700)
+        os.chmod(self.deck, 0o700)
+        os.chmod(self.log_dir, 0o700)
+        os.makedirs(self.proc_root, mode=0o700)
+        with open(self.cap_path, "w", encoding="utf-8") as fh:
+            fh.write("80\n")
+
+        self.server_script = os.path.join(self.deck, "deck_server.py")
+        self.rf_script = os.path.join(self.deck, "rf_collector.py")
+        _make_script(self.server_script, 0o700, content="#!/usr/bin/env python3\n")
+        _make_script(self.rf_script, 0o700, content="#!/usr/bin/env python3\n")
+        _make_fake_proc(self.proc_root, {"500": [deck_supervisor.KIOSK_PKG]})
+
+    def _run_spawn_cycle(self, refusal_state=None, daemons=None):
+        spawned = []
+        next_pid = [7000]
+
+        def fake_popen(cmd, **kwargs):
+            spawned.append((cmd, kwargs))
+            next_pid[0] += 1
+            m = mock.MagicMock()
+            m.pid = next_pid[0]
+            return m
+
+        with mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen), \
+             mock.patch.object(deck_supervisor.subprocess, "call", return_value=0):
+            deck_supervisor.run_cycle(
+                deck_dir=self.deck,
+                daemons=daemons if daemons is not None else [self.server_script, self.rf_script],
+                log_path=self.log_path,
+                kmsg_path=self.kmsg_path,
+                proc_root=self.proc_root,
+                expected_uid=self.uid,
+                legacy_ble=os.path.join(self.tmpdir.name, "no_legacy.sh"),
+                refusal_state={} if refusal_state is None else refusal_state,
+                run_periodic=False,
+                kiosk_wait=0,
+                enable_wifi_motion_lab=False,
+                battery_capacity_path=self.cap_path,
+                shed_state={},
+                enable_sensor_daemon=False,
+            )
+        return spawned
+
+    def _read_log(self):
+        if not os.path.exists(self.log_path):
+            return ""
+        with open(self.log_path, "r", encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_default_loopback_without_opt_in_and_scoped_to_deck_server(self):
+        # Even if parent env has DECK_BIND_HOST=0.0.0.0, deck_server.py is forced to 127.0.0.1
+        # and other daemons do not receive an explicit env dict.
+        with mock.patch.dict(os.environ, {"DECK_BIND_HOST": "0.0.0.0"}, clear=False):
+            os.environ.pop("DECK_AUTH_TOKEN", None)
+            os.environ.pop("DECK_TOKEN_FILE", None)
+            spawned = self._run_spawn_cycle()
+
+        self.assertEqual(len(spawned), 2)
+        server_cmd, server_kwargs = spawned[0]
+        rf_cmd, rf_kwargs = spawned[1]
+        self.assertEqual(server_cmd, ["/usr/bin/python3", "-u", self.server_script])
+        self.assertIn("env", server_kwargs)
+        self.assertEqual(server_kwargs["env"]["DECK_BIND_HOST"], "127.0.0.1")
+
+        self.assertEqual(rf_cmd, ["/usr/bin/python3", "-u", self.rf_script])
+        self.assertNotIn("env", rf_kwargs)
+
+        self.assertNotIn(".bind_host", self._read_log())
+
+    def test_trusted_opt_in_with_trusted_token_file_passes_non_loopback_host(self):
+        bind_file = os.path.join(self.deck, ".bind_host")
+        token_file = os.path.join(self.deck, "deck_token")
+        _make_script(bind_file, 0o600, content="192.168.10.25\n")
+        _make_script(token_file, 0o600, content="super-secret-token\n")
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DECK_AUTH_TOKEN", None)
+            os.environ.pop("DECK_TOKEN_FILE", None)
+            spawned = self._run_spawn_cycle()
+
+        server_cmd, server_kwargs = spawned[0]
+        rf_cmd, rf_kwargs = spawned[1]
+        self.assertEqual(server_cmd, ["/usr/bin/python3", "-u", self.server_script])
+        self.assertEqual(server_kwargs["env"]["DECK_BIND_HOST"], "192.168.10.25")
+        self.assertEqual(rf_cmd, ["/usr/bin/python3", "-u", self.rf_script])
+        self.assertNotIn("env", rf_kwargs)
+        self.assertNotIn(".bind_host", self._read_log())
+
+    def test_trusted_opt_in_with_env_token_passes_ipv6_host(self):
+        bind_file = os.path.join(self.deck, ".bind_host")
+        _make_script(bind_file, 0o600, content="fd00::42\n")
+
+        with mock.patch.dict(os.environ, {"DECK_AUTH_TOKEN": "env-secret-token"}, clear=False):
+            os.environ.pop("DECK_TOKEN_FILE", None)
+            spawned = self._run_spawn_cycle(daemons=[self.server_script])
+
+        self.assertEqual(len(spawned), 1)
+        self.assertEqual(spawned[0][1]["env"]["DECK_BIND_HOST"], "fd00::42")
+        self.assertNotIn(".bind_host", self._read_log())
+
+    def test_trusted_loopback_opt_in_allowed_without_token(self):
+        bind_file = os.path.join(self.deck, ".bind_host")
+        for entry, expected in (("localhost\n", "localhost"), ("::1\n", "::1"), ("127.0.0.1\n", "127.0.0.1")):
+            _make_script(bind_file, 0o600, content=entry)
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("DECK_AUTH_TOKEN", None)
+                os.environ.pop("DECK_TOKEN_FILE", None)
+                spawned = self._run_spawn_cycle(daemons=[self.server_script])
+            self.assertEqual(spawned[0][1]["env"]["DECK_BIND_HOST"], expected)
+        self.assertNotIn(".bind_host", self._read_log())
+
+    def test_untrusted_opt_in_file_refused_and_falls_back_to_loopback(self):
+        bind_file = os.path.join(self.deck, ".bind_host")
+        token_file = os.path.join(self.deck, "deck_token")
+        _make_script(token_file, 0o600, content="valid-token\n")
+        _make_script(bind_file, 0o666, content="0.0.0.0\n")
+
+        refusal_state = {}
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DECK_AUTH_TOKEN", None)
+            os.environ.pop("DECK_TOKEN_FILE", None)
+            spawned = self._run_spawn_cycle(refusal_state=refusal_state, daemons=[self.server_script])
+            self.assertEqual(spawned[0][1]["env"]["DECK_BIND_HOST"], "127.0.0.1")
+
+            # Symlinked .bind_host is also refused
+            real_target = os.path.join(self.tmpdir.name, "real_bind_host")
+            _make_script(real_target, 0o600, content="10.0.0.5\n")
+            os.unlink(bind_file)
+            os.symlink(real_target, bind_file)
+            spawned2 = self._run_spawn_cycle(refusal_state=refusal_state, daemons=[self.server_script])
+            self.assertEqual(spawned2[0][1]["env"]["DECK_BIND_HOST"], "127.0.0.1")
+
+        log_txt = self._read_log()
+        self.assertIn("[SUP] REFUSED %s" % bind_file, log_txt)
+        self.assertIn("group/world-writable", log_txt)
+        self.assertIn("symlink", log_txt)
+        self.assertIn("falling back to 127.0.0.1", log_txt)
+
+    def test_invalid_or_empty_opt_in_refused_and_falls_back_to_loopback(self):
+        bind_file = os.path.join(self.deck, ".bind_host")
+        token_file = os.path.join(self.deck, "deck_token")
+        _make_script(token_file, 0o600, content="valid-token\n")
+
+        for bad_content, expected_substr in (
+            ("   \n", "empty bind host"),
+            ("example.com\n", "invalid bind host"),
+            ("0.0.0.0;id\n", "invalid bind host"),
+        ):
+            _make_script(bind_file, 0o600, content=bad_content)
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("DECK_AUTH_TOKEN", None)
+                os.environ.pop("DECK_TOKEN_FILE", None)
+                spawned = self._run_spawn_cycle(refusal_state={}, daemons=[self.server_script])
+            self.assertEqual(spawned[0][1]["env"]["DECK_BIND_HOST"], "127.0.0.1")
+            self.assertIn(expected_substr, self._read_log())
+
+    def test_missing_empty_or_untrusted_token_falls_back_with_deduped_refusal_and_recovers(self):
+        bind_file = os.path.join(self.deck, ".bind_host")
+        token_file = os.path.join(self.deck, "deck_token")
+        _make_script(bind_file, 0o600, content="0.0.0.0\n")
+
+        refusal_state = {}
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DECK_AUTH_TOKEN", None)
+            os.environ.pop("DECK_TOKEN_FILE", None)
+
+            # 1. Missing token across 3 cycles -> falls back to 127.0.0.1, logs refusal once
+            for _ in range(3):
+                spawned = self._run_spawn_cycle(
+                    refusal_state=refusal_state, daemons=[self.server_script]
+                )
+                self.assertEqual(spawned[0][1]["env"]["DECK_BIND_HOST"], "127.0.0.1")
+
+            missing_lines = [
+                ln for ln in self._read_log().splitlines()
+                if "REFUSED" in ln and ".bind_host" in ln and "does not exist" in ln
+            ]
+            self.assertEqual(len(missing_lines), 1)
+
+            # 2. Empty token file -> still falls back to 127.0.0.1
+            _make_script(token_file, 0o600, content="  \n")
+            spawned = self._run_spawn_cycle(
+                refusal_state=refusal_state, daemons=[self.server_script]
+            )
+            self.assertEqual(spawned[0][1]["env"]["DECK_BIND_HOST"], "127.0.0.1")
+            self.assertIn("is empty", self._read_log())
+
+            # 3. World-writable token file -> still falls back to 127.0.0.1
+            _make_script(token_file, 0o666, content="secret-token\n")
+            spawned = self._run_spawn_cycle(
+                refusal_state=refusal_state, daemons=[self.server_script]
+            )
+            self.assertEqual(spawned[0][1]["env"]["DECK_BIND_HOST"], "127.0.0.1")
+            self.assertIn("group/world-writable", self._read_log())
+
+            # 4. Provisioned trusted 0600 token file -> uses 0.0.0.0 and clears refusal state
+            os.chmod(token_file, 0o600)
+            spawned = self._run_spawn_cycle(
+                refusal_state=refusal_state, daemons=[self.server_script]
+            )
+            self.assertEqual(spawned[0][1]["env"]["DECK_BIND_HOST"], "0.0.0.0")
+            self.assertNotIn("deck_bind_host", refusal_state)
+
+    def test_missing_token_fallback_enables_deck_server_auto_provisioning(self):
+        import deck_server  # noqa: E402
+
+        bind_file = os.path.join(self.deck, ".bind_host")
+        token_file = os.path.join(self.deck, "deck_token")
+        _make_script(bind_file, 0o600, content="192.168.50.10\n")
+
+        refusal_state = {}
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DECK_AUTH_TOKEN", None)
+            os.environ.pop("DECK_TOKEN_FILE", None)
+
+            # First spawn falls back to 127.0.0.1 because deck_token does not exist yet
+            spawned = self._run_spawn_cycle(
+                refusal_state=refusal_state, daemons=[self.server_script]
+            )
+            first_host = spawned[0][1]["env"]["DECK_BIND_HOST"]
+            self.assertEqual(first_host, "127.0.0.1")
+
+            # deck_server.init_auth_token auto-provisions 0600 deck_token on loopback
+            prev_tok = deck_server.AUTH_TOKEN
+            try:
+                deck_server.AUTH_TOKEN = None
+                tok = deck_server.init_auth_token(bind_host=first_host, token_file=token_file)
+            finally:
+                deck_server.AUTH_TOKEN = prev_tok
+
+            self.assertTrue(tok)
+            self.assertEqual(os.stat(token_file).st_mode & 0o777, 0o600)
+
+            # Subsequent spawn sees the trusted auto-provisioned token and honors .bind_host
+            spawned2 = self._run_spawn_cycle(
+                refusal_state=refusal_state, daemons=[self.server_script]
+            )
+            self.assertEqual(spawned2[0][1]["env"]["DECK_BIND_HOST"], "192.168.50.10")
+            self.assertNotIn("deck_bind_host", refusal_state)
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@
 # trust checks (zero steady-state shell forks).
 # Verifies REAL interpreter processes via /proc/*/cmdline so boot sh -c
 # wrappers can never mask a dead daemon (v1 sh bug, live-verified 2026-11-28).
-import json, math, os, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, time
+import ipaddress, json, math, os, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, time
 import urllib.request
 
 DECK = os.environ.get("DECK_DIR", "/root/deck")
@@ -16,6 +16,8 @@ LOG_MAX_BACKUPS = int(os.environ.get("DECK_LOG_MAX_BACKUPS", "3"))
 LOG_ROTATE_LOCK_STALE_SECS = int(os.environ.get("LOG_ROTATE_LOCK_STALE_SECS", "30"))
 LOG_ROTATE_LOCK_WAIT_SECS = float(os.environ.get("LOG_ROTATE_LOCK_WAIT_SECS", "5"))
 EXPECTED_UID = int(os.environ.get("DECK_EXPECTED_UID", "0"))
+DEFAULT_BIND_HOST = "127.0.0.1"
+BIND_HOST_FILE_NAME = ".bind_host"
 
 SNTP_DEFAULT_HOST = "129.6.1.1"
 SNTP_DEFAULT_PORT = 123
@@ -1122,17 +1124,147 @@ def _run_android_cmd(cmd, timeout=None, env=None, max_stderr=ANDROID_CMD_MAX_STD
                 pass
 
 
-def _spawn_daemon(cmd, log_path, kmsg_path, expected_uid):
+def _read_trusted_file_text(path, expected_uid=0, max_bytes=4096):
+    """Verify path with verify_trusted_script and read up to max_bytes without following symlinks."""
+    ok, err = verify_trusted_script(path, expected_uid=expected_uid)
+    if not ok:
+        return None, err
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    fd = -1
+    try:
+        fd = os.open(path, os.O_RDONLY | nofollow)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, "file %s is not a regular file" % path
+        chunks = []
+        total = 0
+        limit = max_bytes + 1
+        while total < limit:
+            data = os.read(fd, min(512, limit - total))
+            if not data:
+                break
+            chunks.append(data)
+            total += len(data)
+        raw = b"".join(chunks)
+        if len(raw) > max_bytes:
+            return None, "file %s exceeds maximum size (%d bytes)" % (path, max_bytes)
+        return raw.decode("utf-8", errors="strict"), ""
+    except UnicodeDecodeError:
+        return None, "file %s contains invalid UTF-8" % path
+    except OSError as exc:
+        return None, "failed to read %s: %s" % (path, exc)
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _is_loopback_ip(addr):
+    """Return True if an ipaddress object is loopback (including IPv4-mapped IPv6 loopback)."""
+    if addr.is_loopback:
+        return True
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped.is_loopback
+    return False
+
+
+def _has_trusted_deck_token(base_deck, expected_uid=0, env=None):
+    """Return (True, '') if DECK_AUTH_TOKEN is set or the token file is trusted and non-empty."""
+    env_map = os.environ if env is None else env
+    if env_map.get("DECK_AUTH_TOKEN", "").strip():
+        return True, ""
+    token_file = env_map.get("DECK_TOKEN_FILE", "").strip() or os.path.join(
+        base_deck, "deck_token"
+    )
+    if not os.path.lexists(token_file):
+        return False, "token file %s does not exist" % token_file
+    text, err = _read_trusted_file_text(
+        token_file, expected_uid=expected_uid, max_bytes=4096
+    )
+    if text is None:
+        return False, err
+    if not text.strip():
+        return False, "token file %s is empty" % token_file
+    return True, ""
+
+
+def resolve_deck_bind_host(
+    base_deck,
+    expected_uid=0,
+    refusal_state=None,
+    log_fn=None,
+    env=None,
+):
+    """Resolve and validate DECK_BIND_HOST for deck_server.py; default/fall back to 127.0.0.1."""
+    bind_host_file = os.path.join(base_deck, BIND_HOST_FILE_NAME)
+
+    def _refuse(reason):
+        if refusal_state is not None and log_fn is not None:
+            _record_refusal("deck_bind_host", bind_host_file, reason, refusal_state, log_fn)
+        elif log_fn is not None:
+            log_fn("[SUP] REFUSED %s: %s" % (bind_host_file, reason))
+        return DEFAULT_BIND_HOST
+
+    def _clear():
+        if refusal_state is not None:
+            _clear_refusal("deck_bind_host", refusal_state)
+
+    if not os.path.lexists(bind_host_file):
+        _clear()
+        return DEFAULT_BIND_HOST
+
+    text, err = _read_trusted_file_text(
+        bind_host_file, expected_uid=expected_uid, max_bytes=256
+    )
+    if text is None:
+        return _refuse("%s; falling back to %s" % (err, DEFAULT_BIND_HOST))
+
+    raw = text.strip()
+    if not raw:
+        return _refuse("empty bind host entry; falling back to %s" % DEFAULT_BIND_HOST)
+
+    if raw == "localhost":
+        host = "localhost"
+        is_loopback = True
+    else:
+        try:
+            addr = ipaddress.ip_address(raw)
+        except ValueError:
+            return _refuse(
+                "invalid bind host %r; falling back to %s" % (raw, DEFAULT_BIND_HOST)
+            )
+        host = str(addr)
+        is_loopback = _is_loopback_ip(addr)
+
+    if not is_loopback:
+        tok_ok, tok_err = _has_trusted_deck_token(
+            base_deck, expected_uid=expected_uid, env=env
+        )
+        if not tok_ok:
+            return _refuse(
+                "non-loopback bind host %r requires auth token (%s); falling back to %s"
+                % (host, tok_err, DEFAULT_BIND_HOST)
+            )
+
+    _clear()
+    return host
+
+
+def _spawn_daemon(cmd, log_path, kmsg_path, expected_uid, env=None):
     lf = open_daemon_log(log_path=log_path, kmsg_path=kmsg_path, expected_uid=expected_uid)
     try:
         out = lf if lf is not None else subprocess.DEVNULL
-        return subprocess.Popen(
-            cmd,
-            stdout=out,
-            stderr=out,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        popen_kwargs = {
+            "stdout": out,
+            "stderr": out,
+            "stdin": subprocess.DEVNULL,
+            "start_new_session": True,
+        }
+        if env is not None:
+            popen_kwargs["env"] = env
+        return subprocess.Popen(cmd, **popen_kwargs)
     finally:
         if lf is not None:
             lf.close()
@@ -1288,6 +1420,7 @@ def run_cycle(
     }
 
     # 1. Core Python daemons
+    deck_server_path = os.path.normpath(os.path.join(base_deck, "deck_server.py"))
     for path in daemon_list:
         if bstate.get("shed_daemons") and os.path.normpath(path) in shed_daemon_paths:
             continue
@@ -1298,8 +1431,20 @@ def run_cycle(
         if not ok:
             _record_refusal(path, path, err, state, log_line)
             continue
+        spawn_env = None
+        if os.path.normpath(path) == deck_server_path:
+            bind_host = resolve_deck_bind_host(
+                base_deck,
+                expected_uid=uid,
+                refusal_state=state,
+                log_fn=log_line,
+            )
+            spawn_env = dict(os.environ)
+            spawn_env["DECK_BIND_HOST"] = bind_host
         try:
-            p = _spawn_daemon([PYTHON_BIN, "-u", path], target_log, kmsg_path, uid)
+            p = _spawn_daemon(
+                [PYTHON_BIN, "-u", path], target_log, kmsg_path, uid, env=spawn_env
+            )
         except OSError as exc:
             _record_refusal(path, path, "spawn failed: %s" % exc, state, log_line)
             continue

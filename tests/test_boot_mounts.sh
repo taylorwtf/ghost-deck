@@ -411,7 +411,10 @@ main_loop
 CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
 assert_contains "main_loop() launches deck_supervisor.py when required mounts succeed" "deck_supervisor.py" "$CHROOT_LOG_CONTENT"
 assert_not_contains "main_loop() does not launch deck_watchdog.sh" "deck_watchdog.sh" "$CHROOT_LOG_CONTENT"
+assert_not_contains "main_loop() does not export DECK_BIND_HOST" "DECK_BIND_HOST" "$CHROOT_LOG_CONTENT"
 assert_contains "main_loop() launches sshd -p 2222 when required mounts succeed" "sshd -p 2222" "$CHROOT_LOG_CONTENT"
+BOOT_99_CONTENT=$(cat "$REPO_ROOT/boot/99-deck.sh")
+assert_not_contains "boot/99-deck.sh does not export DECK_BIND_HOST in either launch branch" "DECK_BIND_HOST" "$BOOT_99_CONTENT"
 teardown_case
 
 # ==============================================================================
