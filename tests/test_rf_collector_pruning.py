@@ -268,8 +268,9 @@ class TestRfCollectorPruning(unittest.TestCase):
         self.assertIn("w:aa:bb:cc:44:55:66", keys)
         self.assertEqual(
             set(state.keys()),
-            {"ts", "wifi", "wifi_networks", "wifi_src", "rtl_sdr", "sdcard", "lte", "lte_cells", "ble", "gnss"},
+            {"ts", "wifi", "wifi_networks", "wifi_5ghz_seen", "wifi_src", "rtl_sdr", "sdcard", "lte", "lte_cells", "ble", "gnss"},
         )
+        self.assertTrue(state["wifi_5ghz_seen"])
         self.assertEqual(state["wifi_src"], "dumpsys")
         self.assertNotIn("cycles", state)
 

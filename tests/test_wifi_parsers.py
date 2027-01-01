@@ -1918,5 +1918,270 @@ class TestFreqToChanAndMultiBandChannels(unittest.TestCase):
         )
 
 
+class TestWifiIngestionUnificationAndParity(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="rf_wifi_parity_test_")
+        self.db_path = os.path.join(self.tmpdir, "rf.db")
+        self.scan_path = os.path.join(self.tmpdir, "wifi_scan.json")
+        self._orig_db = rf_collector.DB
+        self._orig_paths = rf_collector.WIFISCAN_PATHS
+        rf_collector.DB = self.db_path
+        rf_collector.WIFISCAN_PATHS = (self.scan_path,)
+        rf_collector.HIST_T.clear()
+        rf_collector.WIFISCAN_LAST.clear()
+        self.db = rf_collector.db_init()
+        self.oui = {"AABBCC": "LabVendor"}
+
+    def tearDown(self):
+        self.db.close()
+        rf_collector.DB = self._orig_db
+        rf_collector.WIFISCAN_PATHS = self._orig_paths
+        rf_collector.HIST_T.clear()
+        rf_collector.WIFISCAN_LAST.clear()
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _write_scan(self, payload):
+        with open(self.scan_path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh)
+
+    def test_wifiscan_normalizes_millisecond_ts_dedups_without_db_writes_and_expires(self):
+        scan_ts_s = 1_750_000_000.0
+        scan_ts_ms = int(scan_ts_s * 1000)
+        self._write_scan(
+            {
+                "ts": scan_ts_ms,
+                "rows": [
+                    ["MsLab5G", "aa:bb:cc:44:00:01", -55, 0, 5180, "[WPA2-PSK-CCMP][ESS]"],
+                ],
+            }
+        )
+
+        st1 = {}
+        with mock.patch.object(rf_collector.time, "time", return_value=scan_ts_s + 5.0):
+            self.assertTrue(rf_collector.wifiscan_poll(self.db, self.oui, st1))
+
+        self.assertEqual(st1["wifi"], "LIVE")
+        self.assertEqual(st1["wifi_networks"], 1)
+        self.assertEqual(st1["wifi_src"], "wifiscan")
+        self.assertTrue(st1["wifi_5ghz_seen"])
+
+        row = self.db.execute(
+            "SELECT ssid, chan, mhz, rssi, first, last FROM wifi WHERE bssid=?",
+            ("aa:bb:cc:44:00:01",),
+        ).fetchone()
+        # chan=0 in wifiscan row derives channel 36 from 5180 MHz
+        self.assertEqual(row, ("MsLab5G", 36, 5180, -55, scan_ts_s, scan_ts_s))
+        hist = self.db.execute(
+            "SELECT key, ts, v FROM rssi_hist WHERE key=?",
+            ("w:aa:bb:cc:44:00:01",),
+        ).fetchall()
+        self.assertEqual(hist, [("w:aa:bb:cc:44:00:01", scan_ts_s, -55.0)])
+
+        # Deduplicated poll must not write or commit to SQLite, while preserving wifi_5ghz_seen
+        class _NoWriteDB:
+            def __init__(self, inner):
+                self._inner = inner
+                self.writes = 0
+                self.commits = 0
+
+            def execute(self, sql, *args):
+                if sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE")):
+                    self.writes += 1
+                return self._inner.execute(sql, *args)
+
+            def commit(self):
+                self.commits += 1
+                return self._inner.commit()
+
+        spy_db = _NoWriteDB(self.db)
+        st2 = {}
+        with mock.patch.object(rf_collector.time, "time", return_value=scan_ts_s + 30.0):
+            self.assertTrue(rf_collector.wifiscan_poll(spy_db, self.oui, st2))
+        self.assertEqual(spy_db.writes, 0)
+        self.assertEqual(spy_db.commits, 0)
+        self.assertEqual(st2["wifi"], "LIVE")
+        self.assertEqual(st2["wifi_networks"], 1)
+        self.assertEqual(st2["wifi_src"], "wifiscan")
+        self.assertTrue(st2["wifi_5ghz_seen"])
+
+        # Stale millisecond timestamp (>120s old) is rejected
+        st3 = {}
+        with mock.patch.object(rf_collector.time, "time", return_value=scan_ts_s + 121.0):
+            self.assertFalse(rf_collector.wifiscan_poll(self.db, self.oui, st3))
+        self.assertEqual(st3, {})
+
+    def test_wifiscan_5ghz_seen_false_for_24ghz_only_and_derives_missing_chan(self):
+        scan_ts = 1_750_000_000.0
+        self._write_scan(
+            {
+                "ts": scan_ts,
+                "rows": [
+                    ["Lab24", "aa:bb:cc:44:00:02", -62, None, 2437, "[ESS]"],
+                ],
+            }
+        )
+        st = {}
+        with mock.patch.object(rf_collector.time, "time", return_value=scan_ts + 1.0):
+            self.assertTrue(rf_collector.wifiscan_poll(self.db, self.oui, st))
+        self.assertFalse(st["wifi_5ghz_seen"])
+        chan = self.db.execute(
+            "SELECT chan FROM wifi WHERE bssid=?", ("aa:bb:cc:44:00:02",)
+        ).fetchone()[0]
+        self.assertEqual(chan, 6)
+
+    def test_wifiscan_corrupt_json_and_non_finite_ts_fail_safely(self):
+        for raw_text in (
+            "{not valid json",
+            '{"ts": NaN, "rows": [["AP", "aa:bb:cc:44:00:03", -55, 6, 2437, "[ESS]"]]}',
+            '{"ts": Infinity, "rows": [["AP", "aa:bb:cc:44:00:03", -55, 6, 2437, "[ESS]"]]}',
+            '{"ts": -Infinity, "rows": [["AP", "aa:bb:cc:44:00:03", -55, 6, 2437, "[ESS]"]]}',
+        ):
+            with open(self.scan_path, "w", encoding="utf-8") as fh:
+                fh.write(raw_text)
+            st = {}
+            with mock.patch.object(rf_collector.time, "time", return_value=1_750_000_000.0):
+                self.assertFalse(rf_collector.wifiscan_poll(self.db, self.oui, st), msg=raw_text)
+            self.assertEqual(st, {}, msg=raw_text)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM wifi").fetchone()[0], 0)
+
+    def test_cross_source_parity_first_sighting_hidden_ssid_and_5ghz_flag(self):
+        t0 = 1_750_000_000.0
+        sources = ("wifiscan", "wpa_ctrl", "dumpsys")
+        results = {}
+
+        for src in sources:
+            db_path = os.path.join(self.tmpdir, f"{src}.db")
+            orig_db = rf_collector.DB
+            rf_collector.DB = db_path
+            rf_collector.HIST_T.clear()
+            rf_collector.WIFISCAN_LAST.clear()
+            conn = rf_collector.db_init()
+            st = {}
+            try:
+                if src == "wifiscan":
+                    self._write_scan(
+                        {
+                            "ts": t0,
+                            "rows": [
+                                ["", "AA:BB:CC:55:00:01", -60, 0, 2437, "[WPA2-PSK-CCMP][ESS]"],
+                                [None, "AA:BB:CC:55:00:02", -52, 0, 5180, "[WPA2-PSK-CCMP][ESS]"],
+                            ],
+                        }
+                    )
+                    with mock.patch.object(rf_collector.time, "time", return_value=t0 + 1.0):
+                        rf_collector.wifi_poll(conn, self.oui, st)
+                elif src == "wpa_ctrl":
+                    scan_out = (
+                        "bssid / frequency / signal level / flags / ssid\n"
+                        "AA:BB:CC:55:00:01\t2437\t-60\t[WPA2-PSK-CCMP][ESS]\t\n"
+                        "AA:BB:CC:55:00:02\t5180\t-52\t[WPA2-PSK-CCMP][ESS]\t   \n"
+                    )
+                    with (
+                        mock.patch.object(rf_collector, "wifiscan_poll", return_value=False),
+                        mock.patch.object(rf_collector, "wpa", return_value=scan_out),
+                        mock.patch.object(rf_collector.time, "time", return_value=t0),
+                    ):
+                        rf_collector.wifi_poll(conn, self.oui, st)
+                else:
+                    dumpsys_rows = [
+                        ("AA:BB:CC:55:00:01", 2437, -60, ""),
+                        ("AA:BB:CC:55:00:02", 5180, -52, None),
+                    ]
+                    with (
+                        mock.patch.object(rf_collector, "wifiscan_poll", return_value=False),
+                        mock.patch.object(rf_collector, "wpa", return_value="ERR no socket"),
+                        mock.patch.object(rf_collector, "dumpsys_bss", return_value=dumpsys_rows),
+                        mock.patch.object(rf_collector.time, "time", return_value=t0),
+                    ):
+                        rf_collector.wifi_poll(conn, self.oui, st)
+
+                wifi_rows = conn.execute(
+                    "SELECT bssid, ssid, chan, mhz, rssi, vendor, first, last FROM wifi ORDER BY bssid"
+                ).fetchall()
+                event_rows = conn.execute(
+                    "SELECT ts, src, kind, data FROM events ORDER BY data"
+                ).fetchall()
+                hist_rows = conn.execute(
+                    "SELECT key, ts, v FROM rssi_hist ORDER BY key"
+                ).fetchall()
+                results[src] = (wifi_rows, event_rows, hist_rows, st)
+            finally:
+                conn.close()
+                rf_collector.DB = orig_db
+
+        expected_wifi = [
+            ("aa:bb:cc:55:00:01", "<hidden>", 6, 2437, -60, "LabVendor", t0, t0),
+            ("aa:bb:cc:55:00:02", "<hidden>", 36, 5180, -52, "LabVendor", t0, t0),
+        ]
+        expected_events = [
+            (t0, "wifi", "new_bss", "aa:bb:cc:55:00:01 <hidden>"),
+            (t0, "wifi", "new_bss", "aa:bb:cc:55:00:02 <hidden>"),
+        ]
+        expected_hist = [
+            ("w:aa:bb:cc:55:00:01", t0, -60.0),
+            ("w:aa:bb:cc:55:00:02", t0, -52.0),
+        ]
+
+        for src in sources:
+            wifi_rows, event_rows, hist_rows, st = results[src]
+            self.assertEqual(wifi_rows, expected_wifi, msg=src)
+            self.assertEqual(event_rows, expected_events, msg=src)
+            self.assertEqual(hist_rows, expected_hist, msg=src)
+            self.assertEqual(st["wifi"], "LIVE", msg=src)
+            self.assertEqual(st["wifi_networks"], 2, msg=src)
+            self.assertTrue(st["wifi_5ghz_seen"], msg=src)
+
+        self.assertEqual(results["wifiscan"][3]["wifi_src"], "wifiscan")
+        self.assertEqual(results["dumpsys"][3]["wifi_src"], "dumpsys")
+        self.assertNotIn("wifi_src", results["wpa_ctrl"][3])
+
+    def test_cross_source_cipher_update_semantics(self):
+        t0 = 1_750_000_000.0
+        # 1. Seed via wpa_ctrl with WPA2 cipher
+        scan_out = (
+            "bssid / frequency / signal level / flags / ssid\n"
+            "aa:bb:cc:66:00:01\t5180\t-60\t[WPA2-PSK-CCMP][ESS]\tCipherAP\n"
+        )
+        with (
+            mock.patch.object(rf_collector, "wifiscan_poll", return_value=False),
+            mock.patch.object(rf_collector, "wpa", return_value=scan_out),
+            mock.patch.object(rf_collector.time, "time", return_value=t0),
+        ):
+            rf_collector.wifi_poll(self.db, self.oui, {})
+
+        # 2. Update via dumpsys must NOT clobber known cipher with "?"
+        with (
+            mock.patch.object(rf_collector, "wifiscan_poll", return_value=False),
+            mock.patch.object(rf_collector, "wpa", return_value="ERR no socket"),
+            mock.patch.object(
+                rf_collector,
+                "dumpsys_bss",
+                return_value=[("aa:bb:cc:66:00:01", 5180, -55, "CipherAP")],
+            ),
+            mock.patch.object(rf_collector.time, "time", return_value=t0 + 65.0),
+        ):
+            rf_collector.wifi_poll(self.db, self.oui, {})
+        cipher = self.db.execute(
+            "SELECT cipher FROM wifi WHERE bssid=?", ("aa:bb:cc:66:00:01",)
+        ).fetchone()[0]
+        self.assertEqual(cipher, "[WPA2-PSK-CCMP][ESS]")
+
+        # 3. Update via wifiscan DOES update cipher
+        self._write_scan(
+            {
+                "ts": t0 + 130.0,
+                "rows": [
+                    ["CipherAP", "aa:bb:cc:66:00:01", -50, 36, 5180, "[WPA3-SAE][ESS]"],
+                ],
+            }
+        )
+        with mock.patch.object(rf_collector.time, "time", return_value=t0 + 131.0):
+            rf_collector.wifi_poll(self.db, self.oui, {})
+        cipher_after = self.db.execute(
+            "SELECT cipher FROM wifi WHERE bssid=?", ("aa:bb:cc:66:00:01",)
+        ).fetchone()[0]
+        self.assertEqual(cipher_after, "[WPA3-SAE][ESS]")
+
+
 if __name__ == "__main__":
     unittest.main()
