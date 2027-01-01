@@ -1451,5 +1451,211 @@ RC=$?
 assert_eq "rollback_boot accepts normal --backup-dir with trailing slash" "0" "$RC"
 assert_contains "rollback_boot trailing-slash normal --backup-dir status READY" "$OUT" '"status":"READY"'
 
+# ==============================================================================
+# 7. Digest parsing, fastboot stdout redirection, and JSON escaping regressions
+# ==============================================================================
+assert_json_valid() {
+  _aj_name="$1"
+  _aj_payload="$2"
+  _aj_expr="${3:-True}"
+  _aj_res=$(python3 - "$_aj_payload" "$_aj_expr" <<'PYEOF'
+import json, sys
+try:
+    obj = json.loads(sys.argv[1])
+except Exception as exc:
+    print(f"INVALID_JSON:{exc}")
+    sys.exit(0)
+if not isinstance(obj, dict):
+    print(f"NOT_OBJECT:{type(obj).__name__}")
+    sys.exit(0)
+if not eval(sys.argv[2], {"__builtins__": {"len": len}}, {"obj": obj}):
+    print(f"ASSERT_FALSE:{obj}")
+    sys.exit(0)
+print("OK")
+PYEOF
+  )
+  assert_eq "$_aj_name" "OK" "$_aj_res"
+}
+
+# 7a. Strict POSIX sh -n syntax checks
+for _tier1_script in build_tier1.sh swap_boot_kernel.sh rollback_boot.sh; do
+  sh -n "$LAB_DIR/$_tier1_script"
+  RC=$?
+  assert_eq "sh -n syntax check passes for $_tier1_script" "0" "$RC"
+done
+
+# 7b. Backslash paths across build_tier1.sh, swap_boot_kernel.sh, and rollback_boot.sh
+BS_ROOT="$TMPDIR_ROOT/dir\\with\\backslash"
+BS_BOUT="$BS_ROOT/bout"
+BS_BAK="$BS_ROOT/backup"
+BS_SWAPPED="$BS_ROOT/tier1-bs-boot.img"
+mkdir -p "$BS_ROOT"
+
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$KSRC" --out-dir "$BS_BOUT" \
+  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-")
+RC=$?
+assert_eq "build_tier1 succeeds on backslash --out-dir" "0" "$RC"
+assert_json_valid "build_tier1 backslash --out-dir emits valid JSON with 64-hex sha256" "$OUT" \
+  'obj.get("status") == "PASS" and len(obj.get("image_gz_dtb_sha256", "")) == 64 and not obj["image_gz_dtb_sha256"].startswith("\\")'
+
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --dtb "$VALID_DTB" \
+  --backup-dir "$BS_BAK" --out "$BS_SWAPPED" --magiskboot "$MOCK_BIN/mock_magiskboot")
+RC=$?
+assert_eq "swap_boot_kernel succeeds on backslash --backup-dir and --out" "0" "$RC"
+assert_json_valid "swap_boot_kernel backslash paths emit valid JSON PASS" "$OUT" \
+  'obj.get("status") == "PASS" and len(obj.get("stock_boot_sha256", "")) == 64 and "\\" in obj.get("swapped_boot_img", "")'
+
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/rollback_boot.sh" --backup-dir "$BS_BAK")
+RC=$?
+assert_eq "rollback_boot succeeds on backslash --backup-dir" "0" "$RC"
+assert_json_valid "rollback_boot backslash --backup-dir emits valid JSON READY" "$OUT" \
+  'obj.get("status") == "READY" and len(obj.get("verified_sha256", "")) == 64 and "\\" in obj.get("stock_boot_img", "")'
+
+# 7c. Unreadable-file and failing-hasher fail-closed checks
+FAIL_HASH_BIN="$TMPDIR_ROOT/fail_hash_bin"
+mkdir -p "$FAIL_HASH_BIN"
+cat > "$FAIL_HASH_BIN/sha256sum" <<'EOF'
+#!/bin/sh
+echo "sha256sum: simulated read I/O error" >&2
+exit 1
+EOF
+chmod 755 "$FAIL_HASH_BIN/sha256sum"
+
+OUT=$(DECK_LAB_KERNEL_TIER1=1 PATH="$FAIL_HASH_BIN:$PATH" sh "$LAB_DIR/rollback_boot.sh" \
+  --backup-dir "$BACKUP_DIR" 2>&1)
+RC=$?
+assert_eq "rollback_boot fails closed when sha256sum exits non-zero" "1" "$RC"
+
+OUT=$(DECK_LAB_KERNEL_TIER1=1 PATH="$FAIL_HASH_BIN:$PATH" sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_fail_hash" \
+  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-" 2>&1)
+RC=$?
+assert_eq "build_tier1 fails closed when sha256sum exits non-zero" "1" "$RC"
+assert_eq "build_tier1 failing sha256sum writes no manifest" "0" "$([ -e "$TMPDIR_ROOT/bout_fail_hash/build_manifest.json" ] && echo 1 || echo 0)"
+
+if [ "$(id -u)" -ne 0 ]; then
+  UNREADABLE_BAK="$TMPDIR_ROOT/backup_unreadable"
+  cp -R "$BACKUP_DIR" "$UNREADABLE_BAK"
+  chmod 000 "$UNREADABLE_BAK/stock_boot.img"
+  OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/rollback_boot.sh" \
+    --backup-dir "$UNREADABLE_BAK" 2>&1)
+  RC=$?
+  chmod 600 "$UNREADABLE_BAK/stock_boot.img"
+  assert_eq "rollback_boot fails closed on unreadable stock_boot.img" "1" "$RC"
+fi
+
+# 7d. Uppercase SHA-256 manifests accepted by rollback_boot.sh and swap_boot_kernel.sh reuse
+UPPER_BAK="$TMPDIR_ROOT/backup_uppercase_sha"
+cp -R "$BACKUP_DIR" "$UPPER_BAK"
+python3 - "$UPPER_BAK/stock_boot.sha256" "$UPPER_BAK/rollback_manifest.json" <<'PYEOF'
+import json, sys
+from pathlib import Path
+
+sha_path = Path(sys.argv[1])
+manifest_path = Path(sys.argv[2])
+parts = sha_path.read_text(encoding="utf-8").split()
+sha_path.write_text(f"{parts[0].upper()}  stock_boot.img\n", encoding="utf-8")
+data = json.loads(manifest_path.read_text(encoding="utf-8"))
+data["stock_boot_sha256"] = data["stock_boot_sha256"].upper()
+manifest_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+PYEOF
+
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/rollback_boot.sh" --backup-dir "$UPPER_BAK")
+RC=$?
+assert_eq "rollback_boot accepts uppercase SHA-256 in stock_boot.sha256 and rollback_manifest.json" "0" "$RC"
+assert_json_valid "rollback_boot uppercase manifest emits valid JSON READY" "$OUT" \
+  'obj.get("status") == "READY" and obj.get("verified_sha256") == obj.get("verified_sha256", "").lower()'
+
+UPPER_REUSE_OUT="$TMPDIR_ROOT/tier1-boot-upper-reuse.img"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --dtb "$VALID_DTB" \
+  --backup-dir "$UPPER_BAK" --out "$UPPER_REUSE_OUT" \
+  --magiskboot "$MOCK_BIN/mock_magiskboot")
+RC=$?
+assert_eq "swap_boot_kernel idempotent reuse accepts uppercase SHA-256 manifests" "0" "$RC"
+assert_json_valid "swap_boot_kernel uppercase manifest reuse emits valid JSON PASS" "$OUT" \
+  'obj.get("status") == "PASS"'
+
+# 7e. fastboot stdout redirected to stderr in rollback_boot.sh --execute
+NOISY_FB="$MOCK_BIN/mock_noisy_fastboot"
+cat > "$NOISY_FB" <<'EOF'
+#!/bin/sh
+printf 'Sending boot (16384 KB)...\nOKAY [  0.420s]\nWriting boot...\nFinished.\n'
+exit 0
+EOF
+chmod 755 "$NOISY_FB"
+
+FB_STDERR_FILE="$TMPDIR_ROOT/noisy_fastboot.stderr"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/rollback_boot.sh" \
+  --backup-dir "$BACKUP_DIR" --fastboot "$NOISY_FB" --execute 2>"$FB_STDERR_FILE")
+RC=$?
+assert_eq "rollback_boot --execute with noisy fastboot exits 0" "0" "$RC"
+assert_json_valid "rollback_boot --execute stdout is single valid JSON object" "$OUT" \
+  'obj.get("status") == "EXECUTED" and obj.get("executed") is True'
+assert_contains "rollback_boot --execute redirects fastboot stdout to stderr" "$(cat "$FB_STDERR_FILE")" "Sending boot (16384 KB)..."
+
+# 7f. Quoted and backslash paths in JSON output (with Python and with POSIX sh fallback)
+QUOTE_PATH="$TMPDIR_ROOT/missing \"quoted\"\\path"
+
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$QUOTE_PATH" --out-dir "$TMPDIR_ROOT/bout_q1" --allow-standby)
+RC=$?
+assert_eq "build_tier1 STANDBY with quoted/backslash path exits 0" "0" "$RC"
+assert_json_valid "build_tier1 STANDBY with Python escapes quoted/backslash path" "$OUT" \
+  'obj.get("reason") == "STANDBY_KERNEL_SRC_MISSING" and "\"quoted\"\\path" in obj.get("detail", "")'
+
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$QUOTE_PATH" --out-dir "$TMPDIR_ROOT/bout_q2" \
+  --python-bin "$TMPDIR_ROOT/no_such_python3" --allow-standby)
+RC=$?
+assert_eq "build_tier1 STANDBY fallback without python exits 0" "0" "$RC"
+assert_json_valid "build_tier1 STANDBY POSIX fallback escapes quoted/backslash path" "$OUT" \
+  'obj.get("reason") == "STANDBY_KERNEL_SRC_MISSING" and "\"quoted\"\\path" in obj.get("detail", "")'
+
+FAIL_DEFCONFIG_MAKE="$MOCK_BIN/mock_make_defconfig_fail"
+cat > "$FAIL_DEFCONFIG_MAKE" <<'EOF'
+#!/bin/sh
+echo "simulated defconfig failure" >&2
+exit 2
+EOF
+chmod 755 "$FAIL_DEFCONFIG_MAKE"
+
+QUOTE_OUT_DIR="$TMPDIR_ROOT/defconfig_\"quoted\"\\out"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$KSRC" --out-dir "$QUOTE_OUT_DIR" \
+  --git-bin "$MOCK_BIN/mock_git" --make-bin "$FAIL_DEFCONFIG_MAKE" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-")
+RC=$?
+assert_eq "build_tier1 DEFCONFIG_FAILED exits with defconfig rc" "2" "$RC"
+assert_json_valid "build_tier1 DEFCONFIG_FAILED escapes quoted/backslash log path" "$OUT" \
+  'obj.get("status") == "FAIL" and obj.get("reason") == "DEFCONFIG_FAILED" and obj.get("build_rc") == 2 and "\"quoted\"\\out" in obj.get("log", "")'
+
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$QUOTE_PATH" --kernel "$VALID_IMG" --backup-dir "$TMPDIR_ROOT/bak_q1" \
+  --dry-run --allow-standby)
+RC=$?
+assert_eq "swap_boot_kernel STANDBY with quoted/backslash path exits 0" "0" "$RC"
+assert_json_valid "swap_boot_kernel STANDBY with Python escapes quoted/backslash path" "$OUT" \
+  'obj.get("reason") == "STANDBY_BOOT_IMG_MISSING" and "\"quoted\"\\path" in obj.get("detail", "")'
+
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$QUOTE_PATH" --kernel "$VALID_IMG" --backup-dir "$TMPDIR_ROOT/bak_q2" \
+  --python-bin "$TMPDIR_ROOT/no_such_python3" --dry-run --allow-standby)
+RC=$?
+assert_eq "swap_boot_kernel STANDBY fallback without python exits 0" "0" "$RC"
+assert_json_valid "swap_boot_kernel STANDBY POSIX fallback escapes quoted/backslash path" "$OUT" \
+  'obj.get("reason") == "STANDBY_BOOT_IMG_MISSING" and "\"quoted\"\\path" in obj.get("detail", "")'
+
+OUT=$(sh "$LAB_DIR/rollback_boot.sh" --backup-dir "$QUOTE_PATH" \
+  --python-bin "$TMPDIR_ROOT/no_such_python3")
+RC=$?
+assert_eq "rollback_boot STANDBY fallback without python exits 0" "0" "$RC"
+assert_json_valid "rollback_boot STANDBY POSIX fallback emits valid JSON" "$OUT" \
+  'obj.get("status") == "STANDBY" and obj.get("reason") == "STANDBY_OPT_IN_DISABLED"'
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
