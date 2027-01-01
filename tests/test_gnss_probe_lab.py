@@ -42,7 +42,12 @@ from deck.lab.gnss_probe.io_utils import (
     release_exclusive_lock,
     write_json_atomic,
 )
-from deck.lab.gnss_probe.modem_audit import find_diag_conflicts, run_modem_audit
+from deck.lab.gnss_probe.modem_audit import (
+    KNOWN_DIAG_CONSUMERS,
+    find_diag_conflicts,
+    run_modem_audit,
+    scan_diag_conflicts,
+)
 from deck.lab.gnss_probe.nmea_capture import (
     GnssFixAggregator,
     PosixSerialReader,
@@ -69,6 +74,7 @@ from deck.lab.gnss_probe.probe import run_hardware_preflight, run_probe
 from deck.lab.gnss_probe.verify import (
     verify_consecutive_fixes,
     verify_geojson_projection,
+    verify_modem_audit_artifact,
     verify_run,
 )
 
@@ -1006,6 +1012,322 @@ class TestReadOnlyModemAudit(unittest.TestCase):
             self.assertEqual(audit["qmi_loc"]["smdcntl_count"], 1)
             self.assertEqual(audit["diag_gnss"]["state"], "DIAG_IDLE_MAINTENANCE_CANDIDATE")
             self.assertTrue(audit["diag_gnss"]["probe_allowed_now"])
+            self.assertTrue(audit["diag_gnss"]["fd_visibility_complete"])
+            self.assertEqual(audit["diag_gnss"]["unreadable_fd_count"], 0)
+            self.assertEqual(audit["diag_gnss"]["unreadable_fd_pids"], [])
+            self.assertEqual(audit["diag_gnss"]["diag_consumer_pids"], [])
+
+    def test_detects_all_known_diag_consumers_and_preserves_find_diag_conflicts_contract(self) -> None:
+        self.assertEqual(
+            set(KNOWN_DIAG_CONSUMERS),
+            {
+                "lte_watch.py",
+                "qcsuper.py",
+                "adb_bridge",
+                "adb_bridge_lab",
+                "standalone_diag_probe.py",
+            },
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dev_root = root / "dev"
+            proc_root = root / "proc"
+            dev_root.mkdir()
+            proc_root.mkdir()
+            diag_path = dev_root / "diag"
+            diag_path.write_bytes(b"")
+
+            procs = {
+                1001: b"python3\0/root/deck/lte/lte_watch.py\0",
+                1002: b"python3\0/opt/qcsuper/qcsuper.py\0--adb\0",
+                1003: b"/data/local/tmp/adb_bridge\0",
+                1004: b"/data/local/tmp/adb_bridge_lab\0",
+                1005: b"python3\0deck/lab/standalone_diag_probe.py\0",
+                1006: b"/bin/bash\0-c\0echo hello\0",
+            }
+            for pid, cmdline in procs.items():
+                pdir = proc_root / str(pid)
+                (pdir / "fd").mkdir(parents=True)
+                (pdir / "cmdline").write_bytes(cmdline)
+
+            scan = scan_diag_conflicts(
+                diag_path=str(diag_path),
+                proc_root=str(proc_root),
+                self_pid=99999,
+            )
+            self.assertEqual(scan["lte_watch_pids"], [1001])
+            self.assertEqual(scan["diag_consumer_pids"], [1001, 1002, 1003, 1004, 1005])
+            self.assertEqual(scan["diag_holder_pids"], [])
+            self.assertEqual(scan["unreadable_fd_pids"], [])
+            self.assertFalse(scan["proc_root_unreadable"])
+            self.assertTrue(scan["fd_visibility_complete"])
+
+            lte_pids, holder_pids = find_diag_conflicts(
+                diag_path=str(diag_path),
+                proc_root=str(proc_root),
+                self_pid=99999,
+            )
+            self.assertEqual(lte_pids, [1001])
+            self.assertEqual(holder_pids, [])
+
+        # Single non-lte_watch consumer (qcsuper.py) without open /dev/diag fd still sets diag_busy=True
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dev_root = root / "dev"
+            proc_root = root / "proc"
+            dev_root.mkdir()
+            proc_root.mkdir()
+            diag_path = dev_root / "diag"
+            diag_path.write_bytes(b"")
+
+            pdir = proc_root / "2002"
+            (pdir / "fd").mkdir(parents=True)
+            (pdir / "cmdline").write_bytes(b"python3\0qcsuper.py\0")
+
+            audit = run_modem_audit(
+                diag_path=str(diag_path),
+                dev_root=str(dev_root),
+                proc_root=str(proc_root),
+                qmux_paths=(),
+                self_pid=99999,
+            )
+            diag = audit["diag_gnss"]
+            self.assertEqual(diag["state"], STATE_STANDBY_DIAG_BUSY)
+            self.assertTrue(diag["diag_busy"])
+            self.assertFalse(diag["probe_allowed_now"])
+            self.assertEqual(diag["lte_watch_pids"], [])
+            self.assertEqual(diag["diag_consumer_pids"], [2002])
+            self.assertTrue(diag["fd_visibility_complete"])
+            self.assertTrue(verify_modem_audit_artifact(audit)["passed"])
+
+    def test_fails_closed_on_unreadable_fd_dir_and_readlink_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dev_root = root / "dev"
+            proc_root = root / "proc"
+            dev_root.mkdir()
+            proc_root.mkdir()
+            diag_path = dev_root / "diag"
+            diag_path.write_bytes(b"")
+
+            pdir = proc_root / "3003"
+            fd_dir = pdir / "fd"
+            fd_dir.mkdir(parents=True)
+            (pdir / "cmdline").write_bytes(b"/usr/bin/python3\0worker.py\0")
+            os.chmod(fd_dir, 0o000)
+            try:
+                scan = scan_diag_conflicts(
+                    diag_path=str(diag_path),
+                    proc_root=str(proc_root),
+                    self_pid=99999,
+                )
+                self.assertEqual(scan["unreadable_fd_pids"], [3003])
+                self.assertFalse(scan["proc_root_unreadable"])
+                self.assertFalse(scan["fd_visibility_complete"])
+
+                audit = run_modem_audit(
+                    diag_path=str(diag_path),
+                    dev_root=str(dev_root),
+                    proc_root=str(proc_root),
+                    qmux_paths=(),
+                    self_pid=99999,
+                )
+                diag = audit["diag_gnss"]
+                self.assertFalse(diag["diag_busy"])
+                self.assertFalse(diag["fd_visibility_complete"])
+                self.assertEqual(diag["unreadable_fd_count"], 1)
+                self.assertEqual(diag["unreadable_fd_pids"], [3003])
+                self.assertEqual(diag["state"], "STANDBY_DIAG_VISIBILITY_UNVERIFIED")
+                self.assertFalse(diag["probe_allowed_now"])
+                self.assertTrue(verify_modem_audit_artifact(audit)["passed"])
+            finally:
+                os.chmod(fd_dir, 0o700)
+
+        # os.readlink raising PermissionError also fails closed
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dev_root = root / "dev"
+            proc_root = root / "proc"
+            dev_root.mkdir()
+            proc_root.mkdir()
+            diag_path = dev_root / "diag"
+            diag_path.write_bytes(b"")
+
+            pdir = proc_root / "3004"
+            fd_dir = pdir / "fd"
+            fd_dir.mkdir(parents=True)
+            (pdir / "cmdline").write_bytes(b"/bin/sleep\010\0")
+            os.symlink("/dev/null", str(fd_dir / "3"))
+
+            with mock.patch(
+                "deck.lab.gnss_probe.modem_audit.os.readlink",
+                side_effect=PermissionError(errno.EACCES, "Permission denied"),
+            ):
+                scan = scan_diag_conflicts(
+                    diag_path=str(diag_path),
+                    proc_root=str(proc_root),
+                    self_pid=99999,
+                )
+            self.assertEqual(scan["unreadable_fd_pids"], [3004])
+            self.assertFalse(scan["fd_visibility_complete"])
+
+    def test_ignores_transient_enoent_and_esrch_during_proc_scan(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dev_root = root / "dev"
+            proc_root = root / "proc"
+            dev_root.mkdir()
+            proc_root.mkdir()
+            diag_path = dev_root / "diag"
+            diag_path.write_bytes(b"")
+
+            p1 = proc_root / "4001"
+            p1.mkdir()
+            (p1 / "cmdline").write_bytes(b"/bin/true\0")
+            # Intentionally omit p1/fd -> os.listdir raises ENOENT
+
+            p2 = proc_root / "4002"
+            (p2 / "fd").mkdir(parents=True)
+            (p2 / "cmdline").write_bytes(b"/bin/true\0")
+            os.symlink("/dev/null", str(p2 / "fd" / "3"))
+
+            with mock.patch(
+                "deck.lab.gnss_probe.modem_audit.os.readlink",
+                side_effect=OSError(errno.ESRCH, "No such process"),
+            ):
+                audit = run_modem_audit(
+                    diag_path=str(diag_path),
+                    dev_root=str(dev_root),
+                    proc_root=str(proc_root),
+                    qmux_paths=(),
+                    self_pid=99999,
+                )
+            diag = audit["diag_gnss"]
+            self.assertEqual(diag["unreadable_fd_pids"], [])
+            self.assertEqual(diag["unreadable_fd_count"], 0)
+            self.assertTrue(diag["fd_visibility_complete"])
+            self.assertEqual(diag["state"], "DIAG_IDLE_MAINTENANCE_CANDIDATE")
+            self.assertTrue(diag["probe_allowed_now"])
+
+    def test_missing_or_unreadable_proc_root_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dev_root = root / "dev"
+            dev_root.mkdir()
+            diag_path = dev_root / "diag"
+            diag_path.write_bytes(b"")
+
+            missing_proc = root / "no_such_proc"
+            scan_missing = scan_diag_conflicts(
+                diag_path=str(diag_path),
+                proc_root=str(missing_proc),
+                self_pid=99999,
+            )
+            self.assertTrue(scan_missing["proc_root_unreadable"])
+            self.assertFalse(scan_missing["fd_visibility_complete"])
+
+            audit_missing = run_modem_audit(
+                diag_path=str(diag_path),
+                dev_root=str(dev_root),
+                proc_root=str(missing_proc),
+                qmux_paths=(),
+                self_pid=99999,
+            )
+            self.assertEqual(
+                audit_missing["diag_gnss"]["state"],
+                "STANDBY_DIAG_VISIBILITY_UNVERIFIED",
+            )
+            self.assertFalse(audit_missing["diag_gnss"]["probe_allowed_now"])
+            self.assertFalse(audit_missing["diag_gnss"]["fd_visibility_complete"])
+
+            unreadable_proc = root / "locked_proc"
+            unreadable_proc.mkdir()
+            os.chmod(unreadable_proc, 0o000)
+            try:
+                scan_locked = scan_diag_conflicts(
+                    diag_path=str(diag_path),
+                    proc_root=str(unreadable_proc),
+                    self_pid=99999,
+                )
+                self.assertTrue(scan_locked["proc_root_unreadable"])
+                self.assertFalse(scan_locked["fd_visibility_complete"])
+            finally:
+                os.chmod(unreadable_proc, 0o700)
+
+    def test_deleted_diag_fd_symlink_suffix_is_normalized(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dev_root = root / "dev"
+            proc_root = root / "proc"
+            dev_root.mkdir()
+            proc_root.mkdir()
+            diag_path = dev_root / "diag"
+            diag_path.write_bytes(b"")
+
+            pdir = proc_root / "5005"
+            (pdir / "fd").mkdir(parents=True)
+            (pdir / "cmdline").write_bytes(b"/usr/bin/custom_reader\0")
+            os.symlink(f"{diag_path} (deleted)", str(pdir / "fd" / "4"))
+
+            scan = scan_diag_conflicts(
+                diag_path=str(diag_path),
+                proc_root=str(proc_root),
+                self_pid=99999,
+            )
+            self.assertEqual(scan["diag_holder_pids"], [5005])
+            audit = run_modem_audit(
+                diag_path=str(diag_path),
+                dev_root=str(dev_root),
+                proc_root=str(proc_root),
+                qmux_paths=(),
+                self_pid=99999,
+            )
+            self.assertTrue(audit["diag_gnss"]["diag_busy"])
+            self.assertEqual(audit["diag_gnss"]["state"], STATE_STANDBY_DIAG_BUSY)
+            self.assertFalse(audit["diag_gnss"]["probe_allowed_now"])
+
+    def test_verify_modem_audit_artifact_enforces_fail_closed_invariants(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dev_root = root / "dev"
+            proc_root = root / "proc"
+            dev_root.mkdir()
+            proc_root.mkdir()
+            diag_path = dev_root / "diag"
+            diag_path.write_bytes(b"")
+
+            base_audit = run_modem_audit(
+                diag_path=str(diag_path),
+                dev_root=str(dev_root),
+                proc_root=str(proc_root),
+                qmux_paths=(),
+                self_pid=99999,
+            )
+            self.assertTrue(verify_modem_audit_artifact(base_audit)["passed"])
+
+            # probe_allowed_now=True with fd_visibility_complete=False must fail
+            bad_vis = json.loads(json.dumps(base_audit))
+            bad_vis["diag_gnss"]["fd_visibility_complete"] = False
+            bad_vis["diag_gnss"]["probe_allowed_now"] = True
+            res_vis = verify_modem_audit_artifact(bad_vis)
+            self.assertFalse(res_vis["passed"])
+            self.assertIn("fd_visibility_complete", res_vis["reason"])
+
+            # probe_allowed_now=True with non-empty diag_consumer_pids must fail
+            bad_consumer = json.loads(json.dumps(base_audit))
+            bad_consumer["diag_gnss"]["diag_consumer_pids"] = [2002]
+            bad_consumer["diag_gnss"]["probe_allowed_now"] = True
+            res_consumer = verify_modem_audit_artifact(bad_consumer)
+            self.assertFalse(res_consumer["passed"])
+            self.assertIn("diag_consumer_pids", res_consumer["reason"])
+
+            # probe_allowed_now=True with unreadable_fd_count > 0 must fail
+            bad_unreadable = json.loads(json.dumps(base_audit))
+            bad_unreadable["diag_gnss"]["unreadable_fd_count"] = 2
+            bad_unreadable["diag_gnss"]["probe_allowed_now"] = True
+            res_unreadable = verify_modem_audit_artifact(bad_unreadable)
+            self.assertFalse(res_unreadable["passed"])
+            self.assertIn("unreadable_fd_count", res_unreadable["reason"])
 
 
 class _ScriptedSerialReader:
