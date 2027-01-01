@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit and integration tests for collision-safe exports, error surfacing, atomic manifests, and supervisor retries."""
 
+import csv
 import hashlib
 import io
 import json
@@ -257,10 +258,11 @@ class TestExportBundle(unittest.TestCase):
                 req_wifi = urllib.request.Request(f"http://127.0.0.1:{port}/api/export/wifi", headers=headers)
                 with urllib.request.urlopen(req_wifi, timeout=5) as resp:
                     self.assertEqual(resp.status, 200)
-                    self.assertEqual(resp.headers.get("Content-Type"), "text/csv")
+                    self.assertEqual(resp.headers.get("Content-Type"), "text/csv; charset=utf-8")
+                    self.assertEqual(resp.headers.get("Content-Disposition"), 'attachment; filename="wifi.csv"')
                     wifi_body = resp.read().decode("utf-8")
                 self.assertEqual(wifi_body, deck_server.csv_export("wifi"))
-                self.assertIn("AP;0", wifi_body)
+                self.assertIn('"AP,0"', wifi_body)
                 self.assertEqual(len(wifi_body.splitlines()), 10)
 
                 req_geo = urllib.request.Request(f"http://127.0.0.1:{port}/api/export/geojson", headers=headers)
@@ -279,7 +281,9 @@ class TestExportBundle(unittest.TestCase):
                 req_empty = urllib.request.Request(f"http://127.0.0.1:{port}/api/export/events", headers=headers)
                 with urllib.request.urlopen(req_empty, timeout=5) as resp:
                     self.assertEqual(resp.status, 200)
-                    self.assertEqual(resp.read().decode("utf-8"), "ts,src,kind,data")
+                    self.assertEqual(resp.headers.get("Content-Type"), "text/csv; charset=utf-8")
+                    self.assertEqual(resp.headers.get("Content-Disposition"), 'attachment; filename="events.csv"')
+                    self.assertEqual(resp.read().decode("utf-8"), "ts,src,kind,data\r\n")
         finally:
             httpd.shutdown()
             httpd.server_close()
@@ -691,6 +695,134 @@ class TestExportBundle(unittest.TestCase):
             self.assertEqual(body["total"], 2)
             self.assertEqual(body["returned"], 2)
             self.assertEqual([item["dir"] for item in body["exports"]], ["20261217_120002", "20261217_120001"])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_csv_export_quotes_special_chars_neutralizes_formulas_and_preserves_numbers(self):
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("CREATE TABLE wifi (bssid TEXT, ssid TEXT)")
+        conn.execute("CREATE TABLE gnss (ts REAL, lat REAL, lon REAL, alt REAL, sats INTEGER, cn0 REAL)")
+        conn.executemany(
+            "INSERT INTO wifi VALUES (?, ?)",
+            [
+                ("aa:bb:cc:dd:ee:01", "line1\nline2\nline3"),
+                ("aa:bb:cc:dd:ee:02", 'AP, "quoted", test'),
+                ("aa:bb:cc:dd:ee:03", "=SUM(1;2)"),
+                ("aa:bb:cc:dd:ee:04", "+cmd|' /C calc'!A0"),
+                ("aa:bb:cc:dd:ee:05", "-2+3"),
+                ("aa:bb:cc:dd:ee:06", "@SUM(1+1)"),
+                ("aa:bb:cc:dd:ee:07", "\t=1+1"),
+                ("aa:bb:cc:dd:ee:08", "\r=1+1"),
+                ("aa:bb:cc:dd:ee:09", "  =1+1"),
+                ("aa:bb:cc:dd:ee:10", None),
+            ],
+        )
+        conn.execute("INSERT INTO gnss VALUES (?, ?, ?, ?, ?, ?)", (6.0, 37.7, -122.4, -15.5, -1, None))
+        conn.commit()
+        conn.close()
+
+        wifi_csv = deck_server.csv_export("wifi")
+        wifi_rows = list(csv.reader(io.StringIO(wifi_csv)))
+        # Header + 10 rows (embedded newlines must NOT split rows)
+        self.assertEqual(len(wifi_rows), 11)
+        self.assertEqual(wifi_rows[0], ["bssid", "ssid"])
+        self.assertEqual(wifi_rows[1], ["aa:bb:cc:dd:ee:01", "line1\nline2\nline3"])
+        self.assertEqual(wifi_rows[2], ["aa:bb:cc:dd:ee:02", 'AP, "quoted", test'])
+        self.assertEqual(wifi_rows[3], ["aa:bb:cc:dd:ee:03", "'=SUM(1;2)"])
+        self.assertEqual(wifi_rows[4], ["aa:bb:cc:dd:ee:04", "'+cmd|' /C calc'!A0"])
+        self.assertEqual(wifi_rows[5], ["aa:bb:cc:dd:ee:05", "'-2+3"])
+        self.assertEqual(wifi_rows[6], ["aa:bb:cc:dd:ee:06", "'@SUM(1+1)"])
+        self.assertEqual(wifi_rows[7], ["aa:bb:cc:dd:ee:07", "'\t=1+1"])
+        self.assertEqual(wifi_rows[8], ["aa:bb:cc:dd:ee:08", "'\r=1+1"])
+        self.assertEqual(wifi_rows[9], ["aa:bb:cc:dd:ee:09", "'  =1+1"])
+        self.assertEqual(wifi_rows[10], ["aa:bb:cc:dd:ee:10", ""])
+
+        gnss_csv = deck_server.csv_export("gnss")
+        gnss_rows = list(csv.reader(io.StringIO(gnss_csv)))
+        self.assertEqual(gnss_rows[0], ["ts", "lat", "lon", "alt", "sats", "cn0"])
+        # Negative numeric values preserved without leading quote; None mapped to empty string
+        self.assertEqual(gnss_rows[1], ["6.0", "37.7", "-122.4", "-15.5", "-1", ""])
+
+    def test_bundle_export_neutralizes_formulas_and_preserves_negative_numbers_and_manifest(self):
+        _create_export_db(self.db_path)
+        conn = sqlite3.connect(self.db_path)
+        conn.executemany(
+            "INSERT INTO wifi VALUES (?, ?)",
+            [
+                ("11:22:33:44:55:01", "=HYPERLINK(\"http://evil\")"),
+                ("11:22:33:44:55:02", "+1+1"),
+                ("11:22:33:44:55:03", "-cmd"),
+                ("11:22:33:44:55:04", "@SUM(A1)"),
+                ("11:22:33:44:55:05", "multi\nline, \"quoted\""),
+                ("11:22:33:44:55:06", None),
+            ],
+        )
+        conn.commit()
+        conn.close()
+
+        res = deck_server.do_action({"action": "export"}, auth_token=self.token)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["tables"], 7)
+
+        wifi_path = os.path.join(res["dir"], "wifi.csv")
+        with open(wifi_path, "r", encoding="utf-8", newline="") as fh:
+            wifi_rows = list(csv.reader(fh))
+        self.assertEqual(len(wifi_rows), 8)  # header + 1 default + 6 added
+        by_bssid = {r[0]: r[1] for r in wifi_rows[1:]}
+        self.assertEqual(by_bssid["aa:bb:cc:dd:ee:ff"], "ghost")
+        self.assertEqual(by_bssid["11:22:33:44:55:01"], '\'=HYPERLINK("http://evil")')
+        self.assertEqual(by_bssid["11:22:33:44:55:02"], "'+1+1")
+        self.assertEqual(by_bssid["11:22:33:44:55:03"], "'-cmd")
+        self.assertEqual(by_bssid["11:22:33:44:55:04"], "'@SUM(A1)")
+        self.assertEqual(by_bssid["11:22:33:44:55:05"], 'multi\nline, "quoted"')
+        self.assertEqual(by_bssid["11:22:33:44:55:06"], "")
+
+        # Negative numeric fields in phy and gnss remain unprefixed
+        with open(os.path.join(res["dir"], "phy.csv"), "r", encoding="utf-8", newline="") as fh:
+            phy_rows = list(csv.reader(fh))
+        self.assertEqual(phy_rows[1], ["2.0", "-72.5"])
+
+        with open(os.path.join(res["dir"], "gnss.csv"), "r", encoding="utf-8", newline="") as fh:
+            gnss_rows = list(csv.reader(fh))
+        self.assertEqual(gnss_rows[1], ["6.0", "37.7", "-122.4"])
+
+        # Manifest SHA-256 matches sanitized CSV files
+        with open(os.path.join(res["dir"], "manifest.json"), "r", encoding="utf-8") as fh:
+            manifest = json.load(fh)
+        with open(wifi_path, "rb") as fh:
+            expected_sha = hashlib.sha256(fh.read()).hexdigest()[:32]
+        self.assertEqual(manifest["wifi"], [7, expected_sha])
+
+    def test_csv_export_rejects_disallowed_tables_and_masks_http_500_errors(self):
+        for bad_table in ("sqlite_master", "phy", "wifi; DROP TABLE wifi--", "", None):
+            with mock.patch.object(deck_server, "s2_db") as m_db:
+                with self.assertRaises(ValueError):
+                    deck_server.iter_csv_export(bad_table)
+                with self.assertRaises(ValueError):
+                    deck_server.csv_export(bad_table)
+                self.assertEqual(m_db.call_count, 0)
+
+        # DB error in /api/export/wifi returns HTTP 500 with generic JSON error (no SQLite details leaked)
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            headers = {"Authorization": "Bearer " + self.token}
+            with mock.patch.object(
+                deck_server,
+                "s2_db",
+                side_effect=sqlite3.OperationalError("no such table: secret_internal_schema"),
+            ):
+                req = urllib.request.Request(f"http://127.0.0.1:{port}/api/export/wifi", headers=headers)
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req, timeout=5)
+                self.assertEqual(ctx.exception.code, 500)
+                err_body = ctx.exception.read().decode("utf-8")
+                self.assertEqual(json.loads(err_body), {"error": "internal server error"})
+                self.assertNotIn("secret_internal_schema", err_body)
+                self.assertNotIn("export unavailable", err_body)
         finally:
             httpd.shutdown()
             httpd.server_close()

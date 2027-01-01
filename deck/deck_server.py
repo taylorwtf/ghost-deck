@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, contextlib, datetime, errno, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, shutil, signal, socket, sqlite3, stat, subprocess, sys, tempfile, threading, time
+import base64, contextlib, csv, datetime, errno, glob, hashlib, hmac, html, io, ipaddress, json, logging, math, os, re, secrets, select, shutil, signal, socket, sqlite3, stat, subprocess, sys, tempfile, threading, time
 from collections import OrderedDict, deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -3771,7 +3771,10 @@ def do_action(p, auth_token=None):
                                 batch = cur.fetchmany(EXPORT_BATCH_ROWS)
                                 if not batch:
                                     break
-                                w.writerows(batch)
+                                w.writerows(
+                                    [_sanitize_csv_cell(cell) for cell in row]
+                                    for row in batch
+                                )
                                 row_count += len(batch)
                         hasher = hashlib.sha256()
                         with open(fp, "rb") as fh:
@@ -6404,8 +6407,30 @@ def get_s2_snapshot():
     finally:
         flight["event"].set()
 
-def iter_csv_export(table, batch_size=None, node_id=None):
-    limit = max(1, int(EXPORT_BATCH_ROWS if batch_size is None else batch_size))
+CSV_EXPORT_TABLES = ("wifi", "cells", "events", "gnss")
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _sanitize_csv_cell(value):
+    if not isinstance(value, str) or not value:
+        return value
+    if value[0] in _CSV_FORMULA_PREFIXES:
+        return "'" + value
+    stripped = value.lstrip()
+    if stripped and stripped[0] in ("=", "+", "-", "@"):
+        return "'" + value
+    return value
+
+
+def _format_csv_rows(rows):
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    for row in rows:
+        writer.writerow([_sanitize_csv_cell(cell) for cell in row])
+    return buf.getvalue()
+
+
+def _iter_csv_export_rows(table, limit, node_id=None):
     try:
         with contextlib.closing(s2_db()) as c:
             has_node = table_has_column(c, table, "node_id")
@@ -6416,17 +6441,24 @@ def iter_csv_export(table, batch_size=None, node_id=None):
             else:
                 cur = c.execute("select * from %s" % table)
             cols = [d[0] for d in cur.description]
-            yield ",".join(cols)
+            buf = io.StringIO()
+            csv.writer(buf).writerow(cols)
+            yield buf.getvalue()
             while True:
                 batch = cur.fetchmany(limit)
                 if not batch:
                     break
-                yield "".join(
-                    "\n" + ",".join(str(x).replace(",", ";") for x in r)
-                    for r in batch
-                )
-    except Exception as e:
-        yield "# export unavailable: %s" % e
+                yield _format_csv_rows(batch)
+    except Exception:
+        LOGGER.exception("CSV export failed for table %s", table)
+        raise
+
+
+def iter_csv_export(table, batch_size=None, node_id=None):
+    if table not in CSV_EXPORT_TABLES:
+        raise ValueError("unsupported export table")
+    limit = max(1, int(EXPORT_BATCH_ROWS if batch_size is None else batch_size))
+    return _iter_csv_export_rows(table, limit, node_id=node_id)
 
 
 def csv_export(table, node_id=None):
@@ -9271,8 +9303,29 @@ class H(BaseHTTPRequestHandler):
             kind = path_only.split("/")[-1]
             if kind == "geojson":
                 self._send_stream(200, iter_geojson_export(node_id=node_id), "application/geo+json")
-            elif kind in ("wifi", "cells", "events", "gnss"):
-                self._send_stream(200, iter_csv_export(kind, node_id=node_id), "text/csv")
+            elif kind in CSV_EXPORT_TABLES:
+                try:
+                    stream = iter_csv_export(kind, node_id=node_id)
+                    first_chunk = next(stream, None)
+                except Exception:
+                    LOGGER.exception("API error on %s", path_only)
+                    self._send_json_error(500, "internal server error")
+                    return
+
+                def _csv_stream(first=first_chunk, rest=stream):
+                    try:
+                        if first is not None:
+                            yield first
+                        yield from rest
+                    finally:
+                        rest.close()
+
+                self._send_stream(
+                    200,
+                    _csv_stream(),
+                    "text/csv; charset=utf-8",
+                    extra_headers={"Content-Disposition": 'attachment; filename="%s.csv"' % kind},
+                )
             else:
                 self._send(404, b"{}")
         elif path_only.startswith("/fonts/"):
