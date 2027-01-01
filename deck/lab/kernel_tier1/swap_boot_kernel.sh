@@ -1,11 +1,13 @@
 #!/bin/sh
-# swap_boot_kernel.sh - Offline magiskboot kernel-swap wrapper for TB-X704V.
+# swap_boot_kernel.sh - Offline Python boot.img repacker & magiskboot audit wrapper for TB-X704V.
 #
 # Archives the input stock boot.img with a verified SHA-256 manifest, verifies
 # the new Image.gz-dtb carries the exact 252,059-byte tbx704-msm8953-qrd.dtb,
-# unpacks boot.img via magiskboot, verifies ramdisk.cpio retains Magisk v27 and
+# audits ramdisk.cpio read-only via magiskboot to confirm Magisk v27 and
 # overlay.d ADB keys (boot/patch-boot-adb-keys.sh), swaps ONLY the kernel
-# payload, confirms ramdisk.cpio SHA-256 is byte-identical, and repacks.
+# payload via pure-Python bootimg_swap.py (preserving ramdisk, second stage,
+# and trailing AVB/signature metadata verbatim), and verifies post-swap
+# kernel and ramdisk SHA-256 identity before committing backup and output.
 #
 # Guardrails:
 # - Requires explicit opt-in: DECK_LAB_KERNEL_TIER1=1
@@ -18,6 +20,7 @@ set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 DTB_VERIFY_PY="$SCRIPT_DIR/dtb_verify.py"
+BOOTIMG_SWAP_PY="$SCRIPT_DIR/bootimg_swap.py"
 
 BOOT_IMG=""
 KERNEL_IMG=""
@@ -225,6 +228,9 @@ if [ -z "$MAGISKBOOT_ABS" ] || [ ! -f "$MAGISKBOOT_ABS" ] || [ ! -x "$MAGISKBOOT
   exit 2
 fi
 
+[ -f "$DTB_VERIFY_PY" ] || die "missing DTB verifier: $DTB_VERIFY_PY"
+[ -f "$BOOTIMG_SWAP_PY" ] || die "missing bootimg repacker: $BOOTIMG_SWAP_PY"
+
 BOOT_IMG_ABS=$(resolve_existing_path "$BOOT_IMG")
 KERNEL_IMG_ABS=$(resolve_existing_path "$KERNEL_IMG")
 
@@ -288,11 +294,10 @@ trap 'handle_signal 130' INT
 trap 'handle_signal 143' TERM
 
 INSPECT_DIR="$WORK_DIR/inspect"
-UNPACK_DIR="$WORK_DIR/unpack"
-mkdir -p "$INSPECT_DIR" "$UNPACK_DIR"
+mkdir -p "$INSPECT_DIR"
 
-# Unpack without -n in an isolated inspect directory so magiskboot cpio reads
-# an uncompressed ramdisk.cpio (matching boot/patch-boot-adb-keys.sh:L269-L297).
+# Read-only ramdisk audit: unpack without -n in an isolated inspect directory so
+# magiskboot cpio reads an uncompressed ramdisk.cpio (matching boot/patch-boot-adb-keys.sh:L269-L297).
 (
   cd "$INSPECT_DIR"
   "$MAGISKBOOT_ABS" unpack "$BOOT_IMG_ABS" >/dev/null
@@ -319,27 +324,19 @@ mkdir -p "$INSPECT_DIR" "$UNPACK_DIR"
   fi
 )
 
-# Unpack with -n in $UNPACK_DIR so ramdisk.cpio stays raw and byte-identical for repack -n.
-(
-  cd "$UNPACK_DIR"
-  "$MAGISKBOOT_ABS" unpack -n "$BOOT_IMG_ABS" >/dev/null
-  [ -f ramdisk.cpio ] || die "magiskboot unpack -n did not produce ramdisk.cpio"
-)
+# Validate ANDROID! v0/v1 boot header and simulate pure-Python kernel swap in memory
+DRY_SWAP_JSON=$("$PYTHON_BIN" "$BOOTIMG_SWAP_PY" \
+  --boot "$BOOT_IMG_ABS" --kernel "$KERNEL_IMG_ABS" --dry-run --compact) || \
+  die "bootimg_swap preflight validation failed for $BOOT_IMG_ABS"
 
-RAMDISK_SHA_BEFORE=$(sha256_file "$UNPACK_DIR/ramdisk.cpio")
-
-# Remove any split stock kernel_dtb so magiskboot repack never re-appends a stale DTB
-# on top of our verified appended-DTB Image.gz-dtb payload.
-if [ -e "$UNPACK_DIR/kernel_dtb" ] || [ -L "$UNPACK_DIR/kernel_dtb" ]; then
-  rm -f "$UNPACK_DIR/kernel_dtb"
-fi
-
-# Swap ONLY the kernel payload
-cp "$KERNEL_IMG_ABS" "$UNPACK_DIR/kernel"
-
-RAMDISK_SHA_AFTER=$(sha256_file "$UNPACK_DIR/ramdisk.cpio")
-[ "$RAMDISK_SHA_BEFORE" = "$RAMDISK_SHA_AFTER" ] || \
-  die "ramdisk.cpio SHA-256 changed unexpectedly during kernel swap"
+RAMDISK_SHA_BEFORE=$("$PYTHON_BIN" - "$DRY_SWAP_JSON" <<'PYEOF'
+import json, sys
+data = json.loads(sys.argv[1])
+if not data.get("ok") or not data.get("ramdisk_sha256"):
+    sys.exit(1)
+print(data["ramdisk_sha256"])
+PYEOF
+) || die "bootimg_swap preflight did not report ramdisk_sha256"
 
 if [ "$DRY_RUN" -eq 1 ]; then
   "$PYTHON_BIN" - "$BOOT_IMG_ABS" "$STOCK_SHA256" "$KERNEL_IMG_ABS" "$KERNEL_SHA256" \
@@ -427,36 +424,44 @@ PYEOF
   fi
 fi
 
-# Step 4: Repack boot image into a staged temp file and verify embedded kernel & ramdisk
+# Step 4: Repack boot image via pure-Python bootimg_swap.py into a staged temp file
+# and independently verify embedded kernel, ramdisk, tail, and header SHA-1 ID.
 OUT_TMP=$(mktemp "$OUT_DIR_PARENT_ABS/.$(basename -- "$OUT_IMG_ABS").tmp.XXXXXX")
-(
-  cd "$UNPACK_DIR"
-  "$MAGISKBOOT_ABS" repack -n "$BOOT_IMG_ABS" "$OUT_TMP" >/dev/null
+"$PYTHON_BIN" "$BOOTIMG_SWAP_PY" \
+  --boot "$BOOT_IMG_ABS" --kernel "$KERNEL_IMG_ABS" --out "$OUT_TMP" --compact >/dev/null || \
+  die "bootimg_swap failed to repack staged image $OUT_TMP"
+
+[ -f "$OUT_TMP" ] || die "bootimg_swap did not produce staged image $OUT_TMP"
+
+set +e
+VERIFY_JSON=$("$PYTHON_BIN" "$BOOTIMG_SWAP_PY" \
+  --boot "$BOOT_IMG_ABS" --kernel "$KERNEL_IMG_ABS" --verify "$OUT_TMP" --compact)
+VERIFY_RC=$?
+set -e
+
+if [ "$VERIFY_RC" -ne 0 ]; then
+  VERIFY_ERR=$("$PYTHON_BIN" - "$VERIFY_JSON" "$KERNEL_SHA256" "$RAMDISK_SHA_BEFORE" <<'PYEOF' || true
+import json, sys
+try:
+    data = json.loads(sys.argv[1])
+except Exception:
+    print("post-repack verification failed: unreadable verify output")
+    sys.exit(0)
+exp_k, exp_r = sys.argv[2], sys.argv[3]
+errs = data.get("errors") or []
+act_k = data.get("swapped_kernel_sha256")
+act_r = data.get("swapped_ramdisk_sha256")
+if "KERNEL_PAYLOAD_MISMATCH" in errs or "KERNEL_SIZE_MISMATCH" in " ".join(errs) or (act_k and act_k != exp_k):
+    print(f"post-repack verification failed: kernel SHA-256 mismatch ({act_k} != {exp_k})")
+elif "RAMDISK_PAYLOAD_MISMATCH" in errs or (act_r and act_r != exp_r):
+    print(f"post-repack verification failed: ramdisk.cpio SHA-256 mismatch ({act_r} != {exp_r})")
+else:
+    detail = data.get("error") or (errs[0] if errs else "unknown error")
+    print(f"post-repack verification failed: {detail}")
+PYEOF
 )
-
-[ -f "$OUT_TMP" ] || die "magiskboot repack did not produce staged image $OUT_TMP"
-
-VERIFY_DIR="$WORK_DIR/verify"
-mkdir -p "$VERIFY_DIR"
-(
-  cd "$VERIFY_DIR"
-  "$MAGISKBOOT_ABS" unpack -n "$OUT_TMP" >/dev/null
-  [ -f kernel ] || die "post-repack verification failed: unpacked image missing kernel"
-  [ -f ramdisk.cpio ] || die "post-repack verification failed: unpacked image missing ramdisk.cpio"
-)
-
-if [ -f "$VERIFY_DIR/kernel_dtb" ]; then
-  cat "$VERIFY_DIR/kernel" "$VERIFY_DIR/kernel_dtb" > "$VERIFY_DIR/kernel_reconstructed"
-  REPACKED_KERNEL_SHA=$(sha256_file "$VERIFY_DIR/kernel_reconstructed")
-else
-  REPACKED_KERNEL_SHA=$(sha256_file "$VERIFY_DIR/kernel")
+  die "${VERIFY_ERR:-post-repack verification failed}"
 fi
-[ "$REPACKED_KERNEL_SHA" = "$KERNEL_SHA256" ] || \
-  die "post-repack verification failed: kernel SHA-256 mismatch ($REPACKED_KERNEL_SHA != $KERNEL_SHA256)"
-
-REPACKED_RAMDISK_SHA=$(sha256_file "$VERIFY_DIR/ramdisk.cpio")
-[ "$REPACKED_RAMDISK_SHA" = "$RAMDISK_SHA_BEFORE" ] || \
-  die "post-repack verification failed: ramdisk.cpio SHA-256 mismatch ($REPACKED_RAMDISK_SHA != $RAMDISK_SHA_BEFORE)"
 
 # Step 5: Stage backup files and rollback manifest, then commit backup before --out
 mkdir -p "$BACKUP_DIR"
