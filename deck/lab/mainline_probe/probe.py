@@ -28,6 +28,7 @@ if __package__ in (None, ""):  # pragma: no cover - direct script execution
         DEFAULT_LOG_MAX_BYTES,
         ENV_OPT_IN,
         FAIL_ARTIFACT_VALIDATION,
+        FAIL_BUNDLE_WRITE_ERROR,
         FAIL_QMI_OBSERVATION_INVALID,
         LabInstanceLock,
         MODULE_NAME,
@@ -36,7 +37,9 @@ if __package__ in (None, ""):  # pragma: no cover - direct script execution
         STATUS_FAIL,
         STATUS_OK,
         STATUS_STANDBY,
+        UnsafeFilePathError,
         lab_runtime_dir,
+        write_json_atomic,
     )
     from deck.lab.mainline_probe.artifacts import validate_all_offline_artifacts
     from deck.lab.mainline_probe.feasibility_matrix import build_feasibility_matrix
@@ -44,7 +47,17 @@ if __package__ in (None, ""):  # pragma: no cover - direct script execution
         evaluate_lte_parity,
         load_qmi_observation_file,
     )
-    from deck.lab.mainline_probe.ram_boot import detect_fastboot_devices, run_ram_boot
+    from deck.lab.mainline_probe.ram_boot import (
+        DEFAULT_MAX_DMESG_BYTES,
+        DEFAULT_POLL_INTERVAL_S,
+        DEFAULT_STAGE1_TIMEOUT_S,
+        DEFAULT_STAGE2_TIMEOUT_S,
+        DEFAULT_STAGE3_TIMEOUT_S,
+        check_no_symlink_components,
+        detect_fastboot_devices,
+        run_ram_boot,
+        run_verify_mainline_pipeline,
+    )
     from deck.lab.runtime import ENV_RUNTIME_ROOT
 else:
     from . import (
@@ -52,6 +65,7 @@ else:
         DEFAULT_LOG_MAX_BYTES,
         ENV_OPT_IN,
         FAIL_ARTIFACT_VALIDATION,
+        FAIL_BUNDLE_WRITE_ERROR,
         FAIL_QMI_OBSERVATION_INVALID,
         LabInstanceLock,
         MODULE_NAME,
@@ -60,12 +74,24 @@ else:
         STATUS_FAIL,
         STATUS_OK,
         STATUS_STANDBY,
+        UnsafeFilePathError,
         lab_runtime_dir,
+        write_json_atomic,
     )
     from .artifacts import validate_all_offline_artifacts
     from .feasibility_matrix import build_feasibility_matrix
     from .lte_parity_gate import evaluate_lte_parity, load_qmi_observation_file
-    from .ram_boot import detect_fastboot_devices, run_ram_boot
+    from .ram_boot import (
+        DEFAULT_MAX_DMESG_BYTES,
+        DEFAULT_POLL_INTERVAL_S,
+        DEFAULT_STAGE1_TIMEOUT_S,
+        DEFAULT_STAGE2_TIMEOUT_S,
+        DEFAULT_STAGE3_TIMEOUT_S,
+        check_no_symlink_components,
+        detect_fastboot_devices,
+        run_ram_boot,
+        run_verify_mainline_pipeline,
+    )
     from ..runtime import ENV_RUNTIME_ROOT
 
 
@@ -144,14 +170,31 @@ def execute_probe(
     image_path: Optional[str] = None,
     expected_sha256: Optional[str] = None,
     sha256_manifest: Optional[str] = None,
+    lk2nd_image_path: Optional[str] = None,
+    lk2nd_expected_sha256: Optional[str] = None,
+    lk2nd_sha256_manifest: Optional[str] = None,
+    kernel_image_path: Optional[str] = None,
+    kernel_expected_sha256: Optional[str] = None,
+    kernel_sha256_manifest: Optional[str] = None,
     serial: Optional[str] = None,
     fastboot_bin: str = "fastboot",
+    adb_bin: str = "adb",
+    serial_console_path: Optional[str] = None,
+    bundle_out: Optional[Union[str, os.PathLike[str]]] = None,
+    stage1_timeout_s: float = DEFAULT_STAGE1_TIMEOUT_S,
+    stage2_timeout_s: float = DEFAULT_STAGE2_TIMEOUT_S,
+    stage3_timeout_s: float = DEFAULT_STAGE3_TIMEOUT_S,
+    poll_interval_s: float = DEFAULT_POLL_INTERVAL_S,
+    max_dmesg_bytes: int = DEFAULT_MAX_DMESG_BYTES,
     dry_run: bool = False,
     qmi_observation_path: Optional[str] = None,
     allow_qmi_only_waiver: bool = False,
     dts_path: Optional[str] = None,
     panel_manifest_path: Optional[str] = None,
     runner: Optional[Callable[..., Any]] = None,
+    serial_reader: Optional[Callable[[str, int], bytes]] = None,
+    clock: Optional[Callable[[], float]] = None,
+    sleep: Optional[Callable[[float], None]] = None,
 ) -> Dict[str, Any]:
     """Run one mainline_probe action with opt-in gating, flock, and bounded JSONL logging."""
     if not is_opt_in_enabled(env=env):
@@ -213,6 +256,56 @@ def execute_probe(
                 "reason": boot_res["reason"],
                 "ram_boot": boot_res,
             }
+        elif action == "verify-mainline":
+            bundle = run_verify_mainline_pipeline(
+                lk2nd_image_path=lk2nd_image_path,
+                lk2nd_expected_sha256=lk2nd_expected_sha256,
+                lk2nd_manifest_path=lk2nd_sha256_manifest,
+                kernel_image_path=kernel_image_path,
+                kernel_expected_sha256=kernel_expected_sha256,
+                kernel_manifest_path=kernel_sha256_manifest,
+                manifest_path=sha256_manifest,
+                serial=serial,
+                fastboot_bin=fastboot_bin,
+                adb_bin=adb_bin,
+                serial_console_path=serial_console_path,
+                dry_run=dry_run,
+                stage1_timeout_s=stage1_timeout_s,
+                stage2_timeout_s=stage2_timeout_s,
+                stage3_timeout_s=stage3_timeout_s,
+                poll_interval_s=poll_interval_s,
+                max_dmesg_bytes=max_dmesg_bytes,
+                runner=runner,
+                serial_reader=serial_reader,
+                clock=clock,
+                sleep=sleep,
+            )
+            bundle["timestamp"] = ts
+            target_bundle_path: Optional[Path] = None
+            if bundle_out is not None and os.fspath(bundle_out).strip():
+                target_bundle_path = Path(os.fspath(bundle_out).strip())
+            elif not dry_run:
+                target_bundle_path = resolved_runtime_dir / "verification_bundle.json"
+
+            payload = {
+                "module": MODULE_NAME,
+                "action": action,
+                "timestamp": ts,
+                "status": bundle["status"],
+                "reason": bundle["reason"],
+                "runtime_dir": str(resolved_runtime_dir),
+                "bundle_path": str(target_bundle_path) if target_bundle_path is not None else None,
+                "verification_bundle": bundle,
+            }
+            if target_bundle_path is not None:
+                try:
+                    check_no_symlink_components(target_bundle_path)
+                    write_json_atomic(target_bundle_path, bundle)
+                except (UnsafeFilePathError, OSError, ValueError) as exc:
+                    payload["status"] = STATUS_FAIL
+                    payload["reason"] = FAIL_BUNDLE_WRITE_ERROR
+                    payload["bundle_error"] = str(exc)
+                    payload["detail"] = f"Failed to write verification bundle {target_bundle_path}: {exc}"
         elif action == "parity":
             obs = None
             obs_error: Optional[str] = None
@@ -369,6 +462,83 @@ def build_parser() -> argparse.ArgumentParser:
     p_boot.add_argument("--fastboot-bin", default="fastboot")
     p_boot.add_argument("--dry-run", action="store_true", help="Verify offline without running fastboot.")
 
+    p_verify = sub.add_parser(
+        "verify-mainline",
+        help="Run stateful two-stage lk2nd + Linux 7.3.0 verification and LineageOS 18.1 rollback check.",
+    )
+    p_verify.add_argument("--runtime-dir", default=argparse.SUPPRESS, help=runtime_dir_help)
+    p_verify.add_argument("--lk2nd-image", default=None, help="Path to stage-1 lk2nd-msm8953.img.")
+    p_verify.add_argument("--lk2nd-sha256", default=None, help="Expected 64-hex SHA-256 for stage-1 lk2nd.")
+    p_verify.add_argument(
+        "--lk2nd-sha256-manifest",
+        default=None,
+        help="Local .sha256 manifest for stage-1 lk2nd image.",
+    )
+    p_verify.add_argument("--kernel-image", default=None, help="Path to stage-2 Linux 7.3.0 boot image.")
+    p_verify.add_argument(
+        "--kernel-sha256",
+        default=None,
+        help="Expected 64-hex SHA-256 for stage-2 Linux 7.3.0 image.",
+    )
+    p_verify.add_argument(
+        "--kernel-sha256-manifest",
+        default=None,
+        help="Local .sha256 manifest for stage-2 Linux 7.3.0 image.",
+    )
+    p_verify.add_argument(
+        "--sha256-manifest",
+        default=None,
+        help="Optional shared .sha256 manifest covering both stage-1 and stage-2 images.",
+    )
+    p_verify.add_argument("--serial", default=None, help="Target fastboot/adb device serial.")
+    p_verify.add_argument("--fastboot-bin", default="fastboot")
+    p_verify.add_argument("--adb-bin", default="adb")
+    p_verify.add_argument(
+        "--serial-console",
+        default=None,
+        help="Optional serial console device path for read-only stage-2 dmesg capture.",
+    )
+    p_verify.add_argument(
+        "--bundle-out",
+        default=None,
+        help="Optional output path for structured JSON verification bundle.",
+    )
+    p_verify.add_argument(
+        "--stage1-timeout",
+        type=float,
+        default=DEFAULT_STAGE1_TIMEOUT_S,
+        help="Timeout (seconds) waiting for stage-1 lk2nd fastboot re-enumeration.",
+    )
+    p_verify.add_argument(
+        "--stage2-timeout",
+        type=float,
+        default=DEFAULT_STAGE2_TIMEOUT_S,
+        help="Timeout (seconds) waiting for stage-2 adb or serial console log capture.",
+    )
+    p_verify.add_argument(
+        "--stage3-timeout",
+        type=float,
+        default=DEFAULT_STAGE3_TIMEOUT_S,
+        help="Timeout (seconds) waiting for cold-reboot recovery to LineageOS 18.1.",
+    )
+    p_verify.add_argument(
+        "--poll-interval",
+        type=float,
+        default=DEFAULT_POLL_INTERVAL_S,
+        help="Polling interval (seconds) for USB/adb/serial readiness checks.",
+    )
+    p_verify.add_argument(
+        "--max-dmesg-bytes",
+        type=int,
+        default=DEFAULT_MAX_DMESG_BYTES,
+        help="Maximum bytes retained from stage-2 dmesg capture.",
+    )
+    p_verify.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate both images, checksums, and fastboot commands without invoking subprocesses.",
+    )
+
     p_parity = sub.add_parser("parity", help="Evaluate mainline QMI vs /dev/diag LTE telemetry parity.")
     p_parity.add_argument("--runtime-dir", default=argparse.SUPPRESS, help=runtime_dir_help)
     p_parity.add_argument("--qmi-observation", default=None, help="Path to captured QMI/DIAG JSON.")
@@ -401,8 +571,22 @@ def main(
         image_path=getattr(args, "image", None),
         expected_sha256=getattr(args, "expected_sha256", None),
         sha256_manifest=getattr(args, "sha256_manifest", None),
+        lk2nd_image_path=getattr(args, "lk2nd_image", None),
+        lk2nd_expected_sha256=getattr(args, "lk2nd_sha256", None),
+        lk2nd_sha256_manifest=getattr(args, "lk2nd_sha256_manifest", None),
+        kernel_image_path=getattr(args, "kernel_image", None),
+        kernel_expected_sha256=getattr(args, "kernel_sha256", None),
+        kernel_sha256_manifest=getattr(args, "kernel_sha256_manifest", None),
         serial=getattr(args, "serial", None),
         fastboot_bin=getattr(args, "fastboot_bin", "fastboot"),
+        adb_bin=getattr(args, "adb_bin", "adb"),
+        serial_console_path=getattr(args, "serial_console", None),
+        bundle_out=getattr(args, "bundle_out", None),
+        stage1_timeout_s=getattr(args, "stage1_timeout", DEFAULT_STAGE1_TIMEOUT_S),
+        stage2_timeout_s=getattr(args, "stage2_timeout", DEFAULT_STAGE2_TIMEOUT_S),
+        stage3_timeout_s=getattr(args, "stage3_timeout", DEFAULT_STAGE3_TIMEOUT_S),
+        poll_interval_s=getattr(args, "poll_interval", DEFAULT_POLL_INTERVAL_S),
+        max_dmesg_bytes=getattr(args, "max_dmesg_bytes", DEFAULT_MAX_DMESG_BYTES),
         dry_run=bool(getattr(args, "dry_run", False)),
         qmi_observation_path=getattr(args, "qmi_observation", None),
         allow_qmi_only_waiver=bool(getattr(args, "allow_qmi_only_waiver", False)),
