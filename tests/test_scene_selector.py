@@ -639,6 +639,15 @@ class TestSleepSceneQuietingBrowser(unittest.TestCase):
         url = f"{self.base_url}?boot={boot_param}" if boot_param is not None else self.base_url
         page.goto(url, wait_until="domcontentloaded")
         page.wait_for_selector("#main", timeout=10000)
+        if boot_param == "0":
+            page.evaluate(
+                """() => {
+                    var bz = document.getElementById('bootz');
+                    if (bz && bz.parentNode) bz.parentNode.removeChild(bz);
+                    if (typeof scheduleHudScope === 'function') scheduleHudScope();
+                    if (typeof window._opSchedule === 'function') window._opSchedule();
+                }"""
+            )
         page.wait_for_timeout(250)
         return ctx, page, errors
 

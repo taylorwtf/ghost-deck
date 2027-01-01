@@ -226,6 +226,40 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
             """
         )
         page.goto(self.base_url, wait_until="load")
+        page.evaluate(
+            """() => {
+                if (typeof window.FRAME_SCHED !== 'undefined' && window.FRAME_SCHED) {
+                    var bootLp = window.FRAME_SCHED.getLoop('bootCanvas');
+                    if (bootLp && typeof bootLp.step === 'function') {
+                        var origBootStep = bootLp.step;
+                        bootLp.step = function(nowMs, dtSec) {
+                            if (window.__regStats.bootRec) {
+                                window.__regStats.curBootFills = 0;
+                                var r = origBootStep.apply(this, arguments);
+                                window.__regStats.bootFills.push(window.__regStats.curBootFills);
+                                return r;
+                            }
+                            return origBootStep.apply(this, arguments);
+                        };
+                    }
+                    var hudLp = window.FRAME_SCHED.getLoop('hudScope');
+                    if (hudLp && typeof hudLp.step === 'function') {
+                        var origHudStep = hudLp.step;
+                        hudLp.step = function(nowMs, dtSec) {
+                            if (window.__regStats.hudRec) {
+                                window.__regStats.curHudScopeFills = 0;
+                                window.__regStats.curHudPath2dAllocs = 0;
+                                var r = origHudStep.apply(this, arguments);
+                                window.__regStats.hudScopeFills.push(window.__regStats.curHudScopeFills);
+                                window.__regStats.hudPath2dAllocs.push(window.__regStats.curHudPath2dAllocs);
+                                return r;
+                            }
+                            return origHudStep.apply(this, arguments);
+                        };
+                    }
+                }
+            }"""
+        )
         page.evaluate("document.fonts ? document.fonts.ready : Promise.resolve()")
         return ctx, page, errors
 

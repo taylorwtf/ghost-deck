@@ -57,7 +57,7 @@ class TestOpRigStatic(unittest.TestCase):
         self.assertIn("OP_STATE.domAcc>=0.25", self.draw_body)
         self.assertIn("var shouldLoop=(!isSleep&&(opActive||OP_STATE.alertPulse>0))", self.draw_body)
         self.assertIn("!shouldLoop||OP_STATE.domAcc>=0.25", self.draw_body)
-        self.assertIn('shouldLoop&&VIEW==="hud"&&!document.hidden&&!OP_RAF', self.draw_body)
+        self.assertIn('shouldLoop&&VIEW==="hud"&&!document.hidden', self.draw_body)
         self.assertIn('"PAUSED"', self.draw_body)
         self.assertIn('"STALE"', self.draw_body)
         self.assertIn('"SLEEP"', self.draw_body)
@@ -125,6 +125,21 @@ class TestOpRigBrowser(unittest.TestCase):
         _install_api_stubs(page)
         page.goto(f"{self.base_url}?boot=0", wait_until="domcontentloaded")
         page.wait_for_timeout(300)
+        page.evaluate(
+            """() => {
+                var bz = document.getElementById("bootz");
+                if (bz && bz.parentNode) bz.parentNode.removeChild(bz);
+                if (typeof window.FRAME_SCHED !== "undefined" && window.FRAME_SCHED) {
+                    var lp = window.FRAME_SCHED.getLoop("opRig");
+                    if (lp && typeof lp.step === "function") {
+                        var origStep = lp.step;
+                        window.__opRigCb = function(ts) { return origStep(ts); };
+                    }
+                    window.FRAME_SCHED.unregister("opRig");
+                    window.FRAME_SCHED.unregister("bootCanvas");
+                }
+            }"""
+        )
         return ctx, page, errors
 
     def test_zero_pixel_changes_in_standby_stale_and_paused_states(self):
@@ -681,6 +696,27 @@ class TestOpRigBrowser(unittest.TestCase):
         page.wait_for_timeout(300)
         page.evaluate(
             """() => {
+                var bz = document.getElementById("bootz");
+                if (bz && bz.parentNode) bz.parentNode.removeChild(bz);
+                if (typeof window.FRAME_SCHED !== "undefined" && window.FRAME_SCHED) {
+                    window.FRAME_SCHED.unregister("bootCanvas");
+                    var lp = window.FRAME_SCHED.getLoop("opRig");
+                    if (lp && typeof lp.step === "function") {
+                        var origStep = lp.step;
+                        lp.step = function(nowMs, dtSec) {
+                            window.__opRigDraws++;
+                            return origStep.apply(this, arguments);
+                        };
+                    }
+                    var origWake = window.FRAME_SCHED.wake;
+                    window.FRAME_SCHED.wake = function(name) {
+                        if (name === "opRig") {
+                            window.__opRigSchedules++;
+                            window.__opRigStacks.push((new Error()).stack || "");
+                        }
+                        return origWake.apply(this, arguments);
+                    };
+                }
                 if (typeof _LAST_FETCH !== "undefined" && _LAST_FETCH) {
                     var now = Date.now();
                     _LAST_FETCH.hist = now;

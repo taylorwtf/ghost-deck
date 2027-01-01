@@ -179,6 +179,13 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
         )
         _install_api_stubs(page)
         page.goto(f"{self.base_url}?boot=0", wait_until="domcontentloaded")
+        page.evaluate(
+            """() => {
+                var bz = document.getElementById("bootz");
+                if (bz && bz.parentNode) bz.parentNode.removeChild(bz);
+                if (typeof window._opSchedule === "function") window._opSchedule();
+            }"""
+        )
         page.wait_for_timeout(350)
         return ctx, page, errors
 
