@@ -630,6 +630,7 @@ class TestRfCollectorWifiPoll(unittest.TestCase):
 class TestRfCollectorWifiscanPoll(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp(prefix="rf_wifiscan_test_")
+        os.chmod(self.tmpdir, 0o700)
         self.db_path = os.path.join(self.tmpdir, "rf.db")
         self.scan_path = os.path.join(self.tmpdir, "wifi_scan.json")
         self._orig_db = rf_collector.DB
@@ -649,9 +650,11 @@ class TestRfCollectorWifiscanPoll(unittest.TestCase):
         rf_collector.WIFISCAN_LAST.clear()
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
-    def _write_scan(self, payload):
-        with open(self.scan_path, "w", encoding="utf-8") as fh:
+    def _write_scan(self, payload, path=None, mode=0o600):
+        target = self.scan_path if path is None else path
+        with open(target, "w", encoding="utf-8") as fh:
             json.dump(payload, fh)
+        os.chmod(target, mode)
 
     def test_first_sighting_records_rssi_hist_and_uses_sample_ts(self):
         scan_ts = 1_750_000_000.0
@@ -1248,6 +1251,209 @@ class TestRfCollectorWifiscanPoll(unittest.TestCase):
                 }
             ],
         )
+
+    def test_read_trusted_json_with_stat_returns_payload_and_file_sig(self):
+        payload = {
+            "ts": 1_750_000_000.0,
+            "rows": [["StatAP", "aa:bb:cc:dd:ee:70", -55, 6, 2437, "[ESS]"]],
+        }
+        self._write_scan(payload, mode=0o600)
+        expected_st = os.stat(self.scan_path)
+
+        data, file_sig = rf_collector.trusted_io.read_trusted_json_with_stat(
+            self.scan_path,
+            max_bytes=rf_collector.WIFISCAN_MAX_BYTES,
+            require_root_owner=False,
+        )
+        self.assertEqual(data, payload)
+        self.assertEqual(file_sig, (expected_st.st_mtime_ns, expected_st.st_size))
+
+    def test_wifiscan_rejects_symlink_and_falls_back(self):
+        scan_ts = 1_750_000_000.0
+        target = os.path.join(self.tmpdir, "real_scan.json")
+        symlink = os.path.join(self.tmpdir, "wifi_scan_link.json")
+        self._write_scan(
+            {
+                "ts": scan_ts,
+                "rows": [["SymlinkAP", "aa:bb:cc:dd:ee:71", -52, 1, 2412, "[ESS]"]],
+            },
+            path=target,
+            mode=0o600,
+        )
+        os.symlink(target, symlink)
+
+        # Single symlink path is rejected and wifi_poll falls back to dumpsys
+        rf_collector.WIFISCAN_PATHS = (symlink,)
+        st = {}
+        with mock.patch.object(rf_collector.time, "time", return_value=scan_ts + 2.0):
+            self.assertFalse(rf_collector.wifiscan_poll(self.db, self.oui, st))
+        self.assertEqual(st, {})
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM wifi").fetchone()[0], 0)
+
+        st_fb = {}
+        with (
+            mock.patch.object(rf_collector.time, "time", return_value=scan_ts + 2.0),
+            mock.patch.object(rf_collector, "wpa", return_value="ERR No such file"),
+            mock.patch.object(
+                rf_collector,
+                "dumpsys_bss",
+                return_value=[("11:22:33:44:55:66", 2437, -64, "FallbackAP")],
+            ),
+        ):
+            rf_collector.wifi_poll(self.db, self.oui, st_fb)
+        self.assertEqual(st_fb["wifi"], "LIVE")
+        self.assertEqual(st_fb["wifi_src"], "dumpsys")
+
+        # When a second trusted path follows the symlink, wifiscan_poll skips to it
+        second_path = os.path.join(self.tmpdir, "fallback_wifi_scan.json")
+        self._write_scan(
+            {
+                "ts": scan_ts + 5.0,
+                "rows": [["SecondPathAP", "aa:bb:cc:dd:ee:72", -48, 36, 5180, "[ESS]"]],
+            },
+            path=second_path,
+            mode=0o600,
+        )
+        rf_collector.WIFISCAN_PATHS = (symlink, second_path)
+        st_second = {}
+        with mock.patch.object(rf_collector.time, "time", return_value=scan_ts + 6.0):
+            self.assertTrue(rf_collector.wifiscan_poll(self.db, self.oui, st_second))
+        self.assertEqual(st_second["wifi"], "LIVE")
+        self.assertEqual(st_second["wifi_src"], "wifiscan")
+        self.assertEqual(st_second["wifi_networks"], 1)
+        row = self.db.execute(
+            "SELECT ssid, rssi FROM wifi WHERE bssid=?", ("aa:bb:cc:dd:ee:72",)
+        ).fetchone()
+        self.assertEqual(row, ("SecondPathAP", -48))
+
+    def test_wifiscan_rejects_fifo_without_blocking(self):
+        fifo_path = os.path.join(self.tmpdir, "wifi_scan.fifo")
+        os.mkfifo(fifo_path, 0o600)
+        rf_collector.WIFISCAN_PATHS = (fifo_path,)
+
+        st = {}
+        with mock.patch.object(rf_collector.time, "time", return_value=1_750_000_000.0):
+            self.assertFalse(rf_collector.wifiscan_poll(self.db, self.oui, st))
+        self.assertEqual(st, {})
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM wifi").fetchone()[0], 0)
+
+    def test_wifiscan_rejects_oversized_file(self):
+        scan_ts = 1_750_000_000.0
+        self._write_scan(
+            {
+                "ts": scan_ts,
+                "rows": [["HugeAP", "aa:bb:cc:dd:ee:73", -55, 6, 2437, "[ESS]"]],
+                "pad": "A" * (rf_collector.WIFISCAN_MAX_BYTES + 1024),
+            },
+            mode=0o600,
+        )
+        st = {}
+        with mock.patch.object(rf_collector.time, "time", return_value=scan_ts + 2.0):
+            self.assertFalse(rf_collector.wifiscan_poll(self.db, self.oui, st))
+        self.assertEqual(st, {})
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM wifi").fetchone()[0], 0)
+
+    def test_wifiscan_rejects_group_and_world_writable_file(self):
+        scan_ts = 1_750_000_000.0
+        for mode in (0o666, 0o664, 0o620, 0o602):
+            path = os.path.join(self.tmpdir, "wifi_scan_%o.json" % mode)
+            self._write_scan(
+                {
+                    "ts": scan_ts,
+                    "rows": [["WritableAP", "aa:bb:cc:dd:ee:74", -55, 6, 2437, "[ESS]"]],
+                },
+                path=path,
+                mode=mode,
+            )
+            rf_collector.WIFISCAN_PATHS = (path,)
+            st = {}
+            with mock.patch.object(rf_collector.time, "time", return_value=scan_ts + 2.0):
+                self.assertFalse(
+                    rf_collector.wifiscan_poll(self.db, self.oui, st),
+                    msg="Expected rejection for mode %04o" % mode,
+                )
+            self.assertEqual(st, {}, msg="Expected empty status for mode %04o" % mode)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM wifi").fetchone()[0], 0)
+
+    def test_wifiscan_rejects_symlink_or_writable_parent_directory(self):
+        scan_ts = 1_750_000_000.0
+        real_dir = os.path.join(self.tmpdir, "real_scan_dir")
+        os.mkdir(real_dir, 0o700)
+        file_in_real = os.path.join(real_dir, "wifi_scan.json")
+        self._write_scan(
+            {
+                "ts": scan_ts,
+                "rows": [["DirAP", "aa:bb:cc:dd:ee:75", -55, 6, 2437, "[ESS]"]],
+            },
+            path=file_in_real,
+            mode=0o600,
+        )
+
+        # Symlinked parent directory
+        link_dir = os.path.join(self.tmpdir, "link_scan_dir")
+        os.symlink(real_dir, link_dir)
+        rf_collector.WIFISCAN_PATHS = (os.path.join(link_dir, "wifi_scan.json"),)
+        with mock.patch.object(rf_collector.time, "time", return_value=scan_ts + 2.0):
+            self.assertFalse(rf_collector.wifiscan_poll(self.db, self.oui, {}))
+
+        # Group-writable and world-writable parent directories
+        rf_collector.WIFISCAN_PATHS = (file_in_real,)
+        for dmode in (0o770, 0o775, 0o777):
+            os.chmod(real_dir, dmode)
+            with mock.patch.object(rf_collector.time, "time", return_value=scan_ts + 2.0):
+                self.assertFalse(
+                    rf_collector.wifiscan_poll(self.db, self.oui, {}),
+                    msg="Expected rejection for parent dir mode %04o" % dmode,
+                )
+        os.chmod(real_dir, 0o700)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM wifi").fetchone()[0], 0)
+
+    def test_wifiscan_accepts_non_root_owned_file_under_root_euid(self):
+        scan_ts = 1_750_000_000.0
+        self._write_scan(
+            {
+                "ts": scan_ts,
+                "rows": [["AppOwnedAP", "aa:bb:cc:dd:ee:76", -51, 36, 5180, "[WPA2-PSK-CCMP][ESS]"]],
+            },
+            mode=0o600,
+        )
+
+        real_lstat = os.lstat
+        real_fstat = os.fstat
+
+        def _app_stat_result(st_res):
+            return os.stat_result(
+                (
+                    st_res.st_mode,
+                    st_res.st_ino,
+                    st_res.st_dev,
+                    st_res.st_nlink,
+                    10154,  # non-root Android app UID
+                    10154,  # non-root Android app GID
+                    st_res.st_size,
+                    st_res.st_atime,
+                    st_res.st_mtime,
+                    st_res.st_ctime,
+                )
+            )
+
+        st = {}
+        with (
+            mock.patch("os.geteuid", return_value=0),
+            mock.patch("os.lstat", side_effect=lambda p: _app_stat_result(real_lstat(p))),
+            mock.patch("os.fstat", side_effect=lambda fd: _app_stat_result(real_fstat(fd))),
+            mock.patch.object(rf_collector.time, "time", return_value=scan_ts + 2.0),
+        ):
+            ok = rf_collector.wifiscan_poll(self.db, self.oui, st)
+
+        self.assertTrue(ok)
+        self.assertEqual(st["wifi"], "LIVE")
+        self.assertEqual(st["wifi_networks"], 1)
+        self.assertEqual(st["wifi_src"], "wifiscan")
+        row = self.db.execute(
+            "SELECT ssid, rssi FROM wifi WHERE bssid=?", ("aa:bb:cc:dd:ee:76",)
+        ).fetchone()
+        self.assertEqual(row, ("AppOwnedAP", -51))
 
 
 class TestRfCollectorWpaChunking(unittest.TestCase):

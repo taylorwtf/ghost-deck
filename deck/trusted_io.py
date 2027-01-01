@@ -43,7 +43,7 @@ def _validate_parent_dir(path, require_root_owner):
         )
 
 
-def read_trusted_json(path, max_bytes=DEFAULT_MAX_BYTES, require_root_owner=None):
+def read_trusted_json_with_stat(path, max_bytes=DEFAULT_MAX_BYTES, require_root_owner=None):
     """Open and parse a trusted local JSON file without following symlinks.
 
     Validates parent directory (via lstat) and opened file descriptor (via fstat):
@@ -52,6 +52,8 @@ def read_trusted_json(path, max_bytes=DEFAULT_MAX_BYTES, require_root_owner=None
     - Target file is opened with O_RDONLY | O_NOFOLLOW (and O_NONBLOCK/O_CLOEXEC),
       must be a regular file, must not be group/world-writable, must be owned by root
       when require_root_owner is enabled, and must not exceed max_bytes.
+
+    Returns (data, (st.st_mtime_ns, st.st_size)) from the single opened file descriptor.
     """
     if max_bytes <= 0:
         raise ValueError("max_bytes must be positive")
@@ -104,10 +106,19 @@ def read_trusted_json(path, max_bytes=DEFAULT_MAX_BYTES, require_root_owner=None
                 "Refusing oversized file stream: %s (> %d bytes)" % (path_str, max_bytes)
             )
         raw = b"".join(chunks)
+        file_sig = (st.st_mtime_ns, st.st_size)
     finally:
         os.close(fd)
 
-    return json.loads(raw.decode("utf-8"))
+    return json.loads(raw.decode("utf-8")), file_sig
+
+
+def read_trusted_json(path, max_bytes=DEFAULT_MAX_BYTES, require_root_owner=None):
+    """Open and parse a trusted local JSON file without following symlinks."""
+    data, _ = read_trusted_json_with_stat(
+        path, max_bytes=max_bytes, require_root_owner=require_root_owner
+    )
+    return data
 
 
 def parse_sim_state(data, default="ABSENT"):
