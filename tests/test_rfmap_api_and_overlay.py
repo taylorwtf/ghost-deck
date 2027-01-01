@@ -487,6 +487,198 @@ class TestRfmapOverlayBrowser(unittest.TestCase):
         self.assertEqual(console_errors, [], f"Unexpected console errors: {console_errors}")
         self.assertEqual(page_errors, [], f"Unexpected page errors: {page_errors}")
 
+    def _write_occupied_fixture(self) -> None:
+        now = time.time()
+        fp, cal, bssids = _build_5room_fixture()
+        write_json_atomic(self.tmpdir / "room_calibration.json", cal)
+        scorer = RoomOccupancyScorer(floorplan=fp, calibration=cal)
+        obs = {b: {"rssi_dbm": -60.0, "variance_dbm2": 0.02} for b in bssids}
+        obs[bssids[4]] = {"rssi_dbm": -52.5, "variance_dbm2": 32.0}
+        state = scorer.score(obs, sample_ts=now - 1.2, now=now)
+        write_json_atomic(self.tmpdir / "occupancy_state.json", state)
+        write_json_atomic(
+            self.tmpdir / "latest_soak.json",
+            {
+                "status": "PASS",
+                "duration_nominal_sec": 1200.0,
+                "elapsed_sec": 1205.0,
+                "peak_total_rss_mb": 195.0,
+                "new_oom_events": [],
+                "production_restarts": 0,
+            },
+        )
+        deck_server.invalidate_rfmap_cache()
+
+    def _assert_standby_poll_error(self, page, expected_err_substr: str) -> None:
+        panel_txt = page.text_content("#rfmapPanel")
+        self.assertIn("STANDBY (POLL_ERROR)", panel_txt)
+        self.assertIn("0/8 ROOMS CALIBRATED", panel_txt)
+        self.assertIn("G4 BLOCKED", panel_txt)
+        self.assertIn(expected_err_substr, panel_txt)
+        self.assertNotIn("OCCUPIED", panel_txt)
+        self.assertNotIn("G4 READY", panel_txt)
+        self.assertNotIn("AGE ", panel_txt)
+        age_el = page.locator("#rfmapPanel .rfmap-age.stale")
+        self.assertEqual(age_el.count(), 1)
+        self.assertEqual(age_el.text_content(), "ERR")
+        self.assertEqual(page.locator("#gRfmap polygon.rfmap-poly.st-occupied").count(), 0)
+        self.assertEqual(page.locator("#gRfmap polygon.rfmap-poly.st-quiet").count(), 0)
+        self.assertEqual(page.locator("#gRfmap polygon.rfmap-poly.st-standby").count(), 8)
+
+    def test_kiosk_rfmap_http_503_clears_occupied_to_standby(self) -> None:
+        self._write_occupied_fixture()
+        page_errors = []
+        fail_next = {"enabled": False}
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            context = browser.new_context(viewport={"width": 1280, "height": 800})
+            page = context.new_page()
+            page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+            def _route_rfmap(route):
+                if fail_next["enabled"]:
+                    route.fulfill(status=503, body="service unavailable", content_type="text/plain")
+                else:
+                    route.continue_()
+
+            page.route("**/api/rfmap", _route_rfmap)
+            page.goto(f"http://127.0.0.1:{self.port}/map/?kiosk=1", wait_until="domcontentloaded")
+            page.wait_for_selector("#bRfmap", timeout=10000)
+
+            page.click("#bRfmap")
+            page.wait_for_function(
+                "() => { var el = document.querySelector('#rfmapPanel'); return el && el.textContent.indexOf('OCCUPIED') !== -1; }",
+                timeout=10000,
+            )
+            self.assertEqual(page.locator("#gRfmap polygon.rfmap-poly.st-occupied").count(), 1)
+
+            # Subsequent poll returns HTTP 503 -> must clear cached OCCUPIED to STANDBY
+            fail_next["enabled"] = True
+            page.wait_for_function(
+                "() => { var el = document.querySelector('#rfmapPanel'); return el && el.textContent.indexOf('STANDBY (POLL_ERROR)') !== -1; }",
+                timeout=12000,
+            )
+            self._assert_standby_poll_error(page, "HTTP 503")
+
+            page.unroute("**/api/rfmap")
+            browser.close()
+
+        self.assertEqual(page_errors, [], f"Unexpected page errors: {page_errors}")
+
+    def test_kiosk_rfmap_offline_toggle_clears_cached_state(self) -> None:
+        self._write_occupied_fixture()
+        page_errors = []
+        offline = {"enabled": False}
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            context = browser.new_context(viewport={"width": 1280, "height": 800})
+            page = context.new_page()
+            page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+            def _route_rfmap(route):
+                if offline["enabled"]:
+                    route.abort("failed")
+                else:
+                    route.continue_()
+
+            page.route("**/api/rfmap", _route_rfmap)
+            page.goto(f"http://127.0.0.1:{self.port}/map/?kiosk=1", wait_until="domcontentloaded")
+            page.wait_for_selector("#bRfmap", timeout=10000)
+
+            page.click("#bRfmap")
+            page.wait_for_function(
+                "() => { var el = document.querySelector('#rfmapPanel'); return el && el.textContent.indexOf('OCCUPIED') !== -1; }",
+                timeout=10000,
+            )
+            self.assertEqual(page.locator("#gRfmap polygon.rfmap-poly.st-occupied").count(), 1)
+
+            # Go offline, toggle OFF then ON -> must not render stale OCCUPIED data
+            offline["enabled"] = True
+            page.click("#bRfmap")  # OFF
+            self.assertTrue(page.eval_on_selector("#rfmapPanel", "el => el.classList.contains('hide')"))
+            page.click("#bRfmap")  # ON while offline
+            page.wait_for_function(
+                "() => { var el = document.querySelector('#rfmapPanel'); return el && el.textContent.indexOf('STANDBY (POLL_ERROR)') !== -1; }",
+                timeout=10000,
+            )
+            self._assert_standby_poll_error(page, "RFMap poll error")
+
+            page.unroute("**/api/rfmap")
+            browser.close()
+
+        self.assertEqual(page_errors, [], f"Unexpected page errors: {page_errors}")
+
+    def test_kiosk_rfmap_hung_request_watchdog_timeout_and_recovery(self) -> None:
+        self._write_occupied_fixture()
+        page_errors = []
+        mode = {"state": "live"}
+        hung_routes = []
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            context = browser.new_context(viewport={"width": 1280, "height": 800})
+            page = context.new_page()
+            page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+            def _route_rfmap(route):
+                if mode["state"] == "hang_once":
+                    mode["state"] = "live"
+                    hung_routes.append(route)
+                    return
+                route.continue_()
+
+            page.route("**/api/rfmap", _route_rfmap)
+            page.goto(f"http://127.0.0.1:{self.port}/map/?kiosk=1", wait_until="domcontentloaded")
+            page.wait_for_selector("#bRfmap", timeout=10000)
+
+            page.click("#bRfmap")
+            page.wait_for_function(
+                "() => { var el = document.querySelector('#rfmapPanel'); return el && el.textContent.indexOf('OCCUPIED') !== -1; }",
+                timeout=10000,
+            )
+            self.assertEqual(page.locator("#gRfmap polygon.rfmap-poly.st-occupied").count(), 1)
+
+            # Hang the next scheduled poll past the 5s ES5 watchdog
+            mode["state"] = "hang_once"
+            page.wait_for_function(
+                "() => { var el = document.querySelector('#rfmapPanel'); return el && el.textContent.indexOf('RFMap poll error (timeout)') !== -1; }",
+                timeout=15000,
+            )
+            self.assertEqual(len(hung_routes), 1)
+            self._assert_standby_poll_error(page, "timeout")
+
+            # Resolve the stale hung request with an old payload; generation check must discard it
+            hung_routes[0].fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({
+                    "overall_state": "OCCUPIED",
+                    "active_room": "kitchen",
+                    "calibrated_rooms": 5,
+                    "total_rooms": 8,
+                    "sample_age_s": 0.5,
+                    "rooms": [{"room_id": "kitchen", "state": "OCCUPIED", "probability": 0.99}],
+                }),
+            )
+            page.wait_for_timeout(150)
+            self._assert_standby_poll_error(page, "timeout")
+
+            # Next scheduled poll should recover cleanly to live OCCUPIED · LIVING ROOM
+            page.wait_for_function(
+                "() => { var el = document.querySelector('#rfmapPanel'); return el && el.textContent.indexOf('OCCUPIED \u00b7 LIVING ROOM') !== -1; }",
+                timeout=12000,
+            )
+            self.assertEqual(page.locator("#gRfmap polygon.rfmap-poly.st-occupied").count(), 1)
+            self.assertEqual(page.locator("#gRfmap polygon.rfmap-poly.st-quiet").count(), 4)
+            self.assertEqual(page.locator("#gRfmap polygon.rfmap-poly.st-standby").count(), 3)
+
+            page.unroute("**/api/rfmap")
+            browser.close()
+
+        self.assertEqual(page_errors, [], f"Unexpected page errors: {page_errors}")
+
 
 if __name__ == "__main__":
     unittest.main()
