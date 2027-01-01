@@ -22,6 +22,7 @@ import select
 import sqlite3
 import stat
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
@@ -78,6 +79,46 @@ CHECKPOINT_CORE_FIELDS = (
     "hwrng_nonce",
     "key_id",
     "algorithm",
+)
+SQLITE_LEDGER_TABLE = "vault_ledger"
+SQLITE_LEDGER_COLUMNS: Tuple[str, ...] = SEGMENT_CORE_FIELDS + (
+    "chain_hash",
+    "signature",
+)
+SQLITE_LEDGER_TRIGGERS: Tuple[str, ...] = (
+    "vault_ledger_no_update",
+    "vault_ledger_no_delete",
+)
+_SQLITE_LEDGER_DDL_STATEMENTS: Tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS vault_ledger (
+        seq INTEGER PRIMARY KEY,
+        file_name TEXT UNIQUE NOT NULL,
+        size INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        prev_chain_hash TEXT NOT NULL,
+        ts TEXT NOT NULL,
+        hwrng_nonce TEXT NOT NULL,
+        key_id TEXT NOT NULL,
+        algorithm TEXT NOT NULL,
+        chain_hash TEXT NOT NULL,
+        signature TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS vault_ledger_no_update
+    BEFORE UPDATE ON vault_ledger
+    BEGIN
+        SELECT RAISE(ABORT, 'vault_ledger is append-only: UPDATE forbidden');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS vault_ledger_no_delete
+    BEFORE DELETE ON vault_ledger
+    BEGIN
+        SELECT RAISE(ABORT, 'vault_ledger is append-only: DELETE forbidden');
+    END
+    """,
 )
 
 
@@ -1227,6 +1268,272 @@ def _recover_incomplete_rollover(
     return ckpt_seq, ckpt_chain_hash
 
 
+def sqlite_ledger_sidecar_paths(ledger_path: Union[str, Path]) -> Tuple[Path, Path]:
+    """Return ``(wal_path, shm_path)`` sibling paths for a SQLite WAL ledger."""
+    base = os.fspath(ledger_path)
+    return Path(f"{base}-wal"), Path(f"{base}-shm")
+
+
+def validate_sqlite_ledger_paths(
+    ledger_path: Union[str, Path],
+    *,
+    allow_missing: bool = False,
+) -> None:
+    """Validate SQLite ledger DB and WAL/SHM sidecars are regular files (no symlinks/FIFOs)."""
+    db_path = Path(ledger_path)
+    wal_path, shm_path = sqlite_ledger_sidecar_paths(db_path)
+
+    for idx, candidate in enumerate((db_path, wal_path, shm_path)):
+        try:
+            st = os.lstat(candidate)
+        except FileNotFoundError:
+            if idx == 0 and not allow_missing:
+                raise LedgerCorruptionError(
+                    f"missing SQLite ledger at {candidate}",
+                    err="ledger_missing",
+                    file_name=candidate.name,
+                    line=0,
+                )
+            continue
+        except OSError as exc:
+            raise LedgerCorruptionError(
+                f"unreadable SQLite ledger artifact {candidate.name}: {exc}",
+                err="invalid_ledger_file",
+                file_name=candidate.name,
+                line=0,
+            ) from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise LedgerCorruptionError(
+                f"refusing symlink SQLite ledger artifact: {candidate}",
+                err="symlink_rejected",
+                file_name=candidate.name,
+                line=0,
+            )
+        if not stat.S_ISREG(st.st_mode):
+            raise LedgerCorruptionError(
+                f"refusing non-regular SQLite ledger artifact: {candidate}",
+                err="invalid_ledger_file",
+                file_name=candidate.name,
+                line=0,
+            )
+
+
+def _sqlite_readonly_uri(ledger_path: Union[str, Path]) -> str:
+    quoted = urllib.parse.quote(os.fspath(ledger_path), safe="/")
+    return f"file:{quoted}?mode=ro"
+
+
+def open_sqlite_ledger_readonly(ledger_path: Union[str, Path]) -> sqlite3.Connection:
+    """Open an existing SQLite vault ledger strictly in read-only URI mode (``?mode=ro``)."""
+    db_path = Path(ledger_path)
+    validate_sqlite_ledger_paths(db_path, allow_missing=False)
+    return sqlite3.connect(_sqlite_readonly_uri(db_path), uri=True, timeout=5)
+
+
+def validate_sqlite_ledger_schema(
+    conn: sqlite3.Connection,
+    ledger_name: str,
+    *,
+    require_triggers: bool = False,
+) -> None:
+    """Verify ``vault_ledger`` table exists with exact columns (and optional immutability triggers)."""
+    row = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+        (SQLITE_LEDGER_TABLE,),
+    ).fetchone()
+    if row is None:
+        raise LedgerCorruptionError(
+            f"SQLite ledger {ledger_name} missing required table {SQLITE_LEDGER_TABLE}",
+            err="missing_table",
+            file_name=ledger_name,
+            line=0,
+        )
+
+    cols = [
+        str(r[1])
+        for r in conn.execute(f"PRAGMA table_info({SQLITE_LEDGER_TABLE})").fetchall()
+    ]
+    missing = [c for c in SQLITE_LEDGER_COLUMNS if c not in cols]
+    if missing:
+        raise LedgerCorruptionError(
+            f"SQLite ledger {ledger_name} missing required columns: {','.join(missing)}",
+            err="missing_columns",
+            file_name=ledger_name,
+            line=0,
+        )
+    unexpected = sorted(set(cols) - set(SQLITE_LEDGER_COLUMNS))
+    if unexpected:
+        raise LedgerCorruptionError(
+            f"SQLite ledger {ledger_name} has unexpected columns: {','.join(unexpected)}",
+            err="unexpected_columns",
+            file_name=ledger_name,
+            line=0,
+        )
+
+    if require_triggers:
+        triggers = {
+            str(r[0])
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name=?",
+                (SQLITE_LEDGER_TABLE,),
+            ).fetchall()
+        }
+        missing_triggers = [t for t in SQLITE_LEDGER_TRIGGERS if t not in triggers]
+        if missing_triggers:
+            raise LedgerCorruptionError(
+                f"SQLite ledger {ledger_name} missing immutability triggers: {','.join(missing_triggers)}",
+                err="missing_triggers",
+                file_name=ledger_name,
+                line=0,
+            )
+
+
+def _open_sqlite_ledger_rw(ledger_path: Path) -> sqlite3.Connection:
+    """Open or initialize ``vault_ledger.db`` with WAL mode, FULL sync, schema, and triggers."""
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    validate_sqlite_ledger_paths(ledger_path, allow_missing=True)
+    conn = sqlite3.connect(str(ledger_path), timeout=5)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=FULL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        for stmt in _SQLITE_LEDGER_DDL_STATEMENTS:
+            conn.execute(stmt)
+        conn.commit()
+        validate_sqlite_ledger_schema(conn, ledger_path.name, require_triggers=True)
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+def _inspect_existing_sqlite_ledger(
+    ledger_path: Path,
+) -> Tuple[bool, int, Set[str], Optional[Dict[str, Any]], int, str]:
+    """Inspect an existing SQLite ledger using indexed queries only.
+
+    Returns ``(db_exists, existing_count, already_sealed, head_row, last_seq, prev_chain_hash)``.
+    """
+    validate_sqlite_ledger_paths(ledger_path, allow_missing=True)
+    if not ledger_path.exists():
+        return False, 0, set(), None, 0, LEDGER_GENESIS_HASH
+
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        conn = open_sqlite_ledger_readonly(ledger_path)
+        validate_sqlite_ledger_schema(conn, ledger_path.name, require_triggers=True)
+        count_row = conn.execute(
+            f"SELECT COUNT(*) FROM {SQLITE_LEDGER_TABLE}"
+        ).fetchone()
+        existing_count = int(count_row[0]) if count_row else 0
+        already_sealed = {
+            str(r[0])
+            for r in conn.execute(
+                f"SELECT file_name FROM {SQLITE_LEDGER_TABLE}"
+            ).fetchall()
+            if isinstance(r[0], str)
+        }
+        cols_sql = ", ".join(SQLITE_LEDGER_COLUMNS)
+        head_tuple = conn.execute(
+            f"SELECT {cols_sql} FROM {SQLITE_LEDGER_TABLE} ORDER BY seq DESC LIMIT 1"
+        ).fetchone()
+    except LedgerCorruptionError:
+        raise
+    except sqlite3.Error as exc:
+        raise LedgerCorruptionError(
+            f"corrupt SQLite ledger {ledger_path.name}: {exc}",
+            err="sqlite_error",
+            file_name=ledger_path.name,
+            line=0,
+        ) from exc
+    finally:
+        if conn is not None:
+            conn.close()
+
+    if head_tuple is None:
+        return True, 0, already_sealed, None, 0, LEDGER_GENESIS_HASH
+
+    head_row = dict(zip(SQLITE_LEDGER_COLUMNS, head_tuple))
+    head_seq = head_row["seq"]
+    if isinstance(head_seq, bool) or not isinstance(head_seq, int) or head_seq != existing_count:
+        raise LedgerCorruptionError(
+            f"expected head seq={existing_count}, got {head_seq}",
+            err="sequence_gap",
+            file_name=ledger_path.name,
+            line=int(head_seq) if isinstance(head_seq, int) and not isinstance(head_seq, bool) else 0,
+        )
+    head_hash = head_row["chain_hash"]
+    if not isinstance(head_hash, str) or not head_hash:
+        raise LedgerCorruptionError(
+            f"SQLite ledger {ledger_path.name} head row has invalid chain_hash",
+            err="malformed_row",
+            file_name=ledger_path.name,
+            line=head_seq,
+        )
+    return True, existing_count, already_sealed, head_row, head_seq, head_hash
+
+
+def _verify_sqlite_head_row(
+    head_row: Dict[str, Any],
+    *,
+    ledger_name: str,
+    key_bytes: bytes,
+    key_id: str,
+) -> None:
+    """Validate cryptographic integrity of the latest SQLite ledger row in O(1)."""
+    line_no = int(head_row["seq"])
+    if head_row["key_id"] != key_id:
+        raise LedgerCorruptionError(
+            f"expected key_id={key_id}, got {head_row['key_id']}",
+            err="key_id_mismatch",
+            file_name=ledger_name,
+            line=line_no,
+        )
+    if head_row["algorithm"] != KEY_ALGORITHM:
+        raise LedgerCorruptionError(
+            f"expected algorithm={KEY_ALGORITHM}, got {head_row['algorithm']}",
+            err="invalid_algorithm",
+            file_name=ledger_name,
+            line=line_no,
+        )
+    nonce_hex = head_row["hwrng_nonce"]
+    if not isinstance(nonce_hex, str) or len(nonce_hex) < 16:
+        raise LedgerCorruptionError(
+            f"ledger {ledger_name} row {line_no} has missing/short hwrng_nonce",
+            err="invalid_nonce",
+            file_name=ledger_name,
+            line=line_no,
+        )
+    try:
+        bytes.fromhex(nonce_hex)
+    except ValueError as exc:
+        raise LedgerCorruptionError(
+            f"ledger {ledger_name} row {line_no} has non-hex hwrng_nonce",
+            err="invalid_nonce",
+            file_name=ledger_name,
+            line=line_no,
+        ) from exc
+
+    entry_core = {k: head_row[k] for k in SEGMENT_CORE_FIELDS}
+    recomputed_chain = compute_chain_hash(entry_core)
+    row_chain_hash = head_row["chain_hash"]
+    if not _safe_compare_ascii_digest(recomputed_chain, row_chain_hash):
+        raise LedgerCorruptionError(
+            f"chain_hash mismatch in {ledger_name} row {line_no}",
+            err="chain_hash_mismatch",
+            file_name=ledger_name,
+            line=line_no,
+        )
+    recomputed_sig = compute_entry_signature(key_bytes, entry_core, row_chain_hash)
+    if not _safe_compare_ascii_digest(recomputed_sig, head_row["signature"]):
+        raise LedgerCorruptionError(
+            f"signature mismatch in {ledger_name} row {line_no}",
+            err="signature_mismatch",
+            file_name=ledger_name,
+            line=line_no,
+        )
+
+
 def seal_ring_manifest(
     out_dir: Union[str, Path] = DEFAULT_OUT_DIR,
     rfdb_path: Union[str, Path] = DEFAULT_RFDB_PATH,
@@ -1238,11 +1545,14 @@ def seal_ring_manifest(
     lock_path: Optional[Union[str, Path]] = None,
     lock_held: bool = False,
 ) -> Dict[str, Any]:
-    """Seal newly completed ``ring_manifest`` segments into the signed hash-chained ledger.
+    """Seal newly completed ``ring_manifest`` segments into the SQLite WAL hash-chained ledger.
 
     ZERO-MOCK: if ``/dev/hwrng`` is unavailable when anchoring a key or sealing a
     segment, returns ``STANDBY_NO_HWRNG`` and writes zero synthetic entries.
+    ``max_epoch_bytes`` is accepted for backward compatibility and ignored because
+    the SQLite WAL ledger never rotates.
     """
+    _ = max_epoch_bytes
     out_path = Path(out_dir)
     ledger_path = out_path / DEFAULT_LEDGER_PATH.name
     key_path = out_path / DEFAULT_KEY_PATH.name
@@ -1266,12 +1576,18 @@ def seal_ring_manifest(
                 "synthetic_records": 0,
             }
 
+    conn: Optional[sqlite3.Connection] = None
     try:
         manifest_rows = read_ring_manifest_rows(rfdb_path=rfdb_path)
         try:
-            loaded_epochs, existing_rows, last_seq, prev_chain_hash = (
-                _load_existing_ledger_epochs(ledger_path)
-            )
+            (
+                db_exists,
+                existing_sealed_count,
+                already_sealed,
+                head_row,
+                last_seq,
+                prev_chain_hash,
+            ) = _inspect_existing_sqlite_ledger(ledger_path)
         except LedgerCorruptionError as exc:
             return {
                 "ts": utc_iso(),
@@ -1291,15 +1607,7 @@ def seal_ring_manifest(
                 "synthetic_records": 0,
             }
 
-        existing_segment_rows = [
-            r for r in existing_rows if r.get("row_type") != CHECKPOINT_ROW_TYPE
-        ]
-        existing_sealed_count = len(existing_segment_rows)
-        already_sealed = {
-            str(r["file_name"]) for r in existing_segment_rows if "file_name" in r
-        }
-
-        if existing_sealed_count == 0 and not existing_rows and not manifest_rows:
+        if existing_sealed_count == 0 and not db_exists and not manifest_rows:
             return {
                 "ts": utc_iso(),
                 "state": STATE_PREFLIGHT_DEGRADED,
@@ -1314,7 +1622,7 @@ def seal_ring_manifest(
 
         key_bytes: Optional[bytes] = None
         key_id: Optional[str] = None
-        if existing_rows or key_path.exists() or key_path.is_symlink():
+        if existing_sealed_count > 0 or key_path.exists() or key_path.is_symlink():
             try:
                 key_bytes, key_meta = anchor_or_load_signing_key(
                     key_path=key_path,
@@ -1355,52 +1663,32 @@ def seal_ring_manifest(
 
             key_id = str(key_meta["key_id"])
 
-            try:
-                _verify_loaded_ledger_epochs(
-                    loaded_epochs,
-                    ledger_path=ledger_path,
-                    key_bytes=key_bytes,
-                    key_id=key_id,
-                )
-                last_seq, prev_chain_hash = _recover_incomplete_rollover(
-                    ledger_path=ledger_path,
-                    last_seq=last_seq,
-                    prev_chain_hash=prev_chain_hash,
-                    key_bytes=key_bytes,
-                    key_id=key_id,
-                    hwrng_path=hwrng_path,
-                    hwrng_timeout_sec=hwrng_timeout_sec,
-                )
-            except HwrngUnavailableError as exc:
-                return {
-                    "ts": utc_iso(),
-                    "state": STATE_STANDBY_NO_HWRNG,
-                    "reason": str(exc),
-                    "sealed_new": 0,
-                    "total_sealed": existing_sealed_count,
-                    "skipped": [],
-                    "key_id": key_id,
-                    "ledger_path": str(ledger_path),
-                    "synthetic_records": 0,
-                }
-            except LedgerCorruptionError as exc:
-                return {
-                    "ts": utc_iso(),
-                    "state": STATE_DEGRADED_LEDGER_CORRUPT,
-                    "reason": str(exc),
-                    "error": {
-                        "err": exc.err,
-                        "file": exc.file_name,
-                        "line": exc.line,
-                        "detail": str(exc),
-                    },
-                    "sealed_new": 0,
-                    "total_sealed": existing_sealed_count,
-                    "skipped": [],
-                    "key_id": key_id,
-                    "ledger_path": str(ledger_path),
-                    "synthetic_records": 0,
-                }
+            if head_row is not None:
+                try:
+                    _verify_sqlite_head_row(
+                        head_row,
+                        ledger_name=ledger_path.name,
+                        key_bytes=key_bytes,
+                        key_id=key_id,
+                    )
+                except LedgerCorruptionError as exc:
+                    return {
+                        "ts": utc_iso(),
+                        "state": STATE_DEGRADED_LEDGER_CORRUPT,
+                        "reason": str(exc),
+                        "error": {
+                            "err": exc.err,
+                            "file": exc.file_name,
+                            "line": exc.line,
+                            "detail": str(exc),
+                        },
+                        "sealed_new": 0,
+                        "total_sealed": existing_sealed_count,
+                        "skipped": [],
+                        "key_id": key_id,
+                        "ledger_path": str(ledger_path),
+                        "synthetic_records": 0,
+                    }
 
         already_sealed_paths: Set[str] = set()
         already_sealed_file_ids: Set[Tuple[int, int]] = set()
@@ -1519,6 +1807,30 @@ def seal_ring_manifest(
                     }
                 key_id = str(key_meta["key_id"])
 
+            if conn is None:
+                try:
+                    conn = _open_sqlite_ledger_rw(ledger_path)
+                except (LedgerCorruptionError, sqlite3.Error) as exc:
+                    err_code = exc.err if isinstance(exc, LedgerCorruptionError) else "sqlite_error"
+                    err_file = exc.file_name if isinstance(exc, LedgerCorruptionError) else ledger_path.name
+                    return {
+                        "ts": utc_iso(),
+                        "state": STATE_DEGRADED_LEDGER_CORRUPT,
+                        "reason": str(exc),
+                        "error": {
+                            "err": err_code,
+                            "file": err_file,
+                            "line": 0,
+                            "detail": str(exc),
+                        },
+                        "sealed_new": sealed_new,
+                        "total_sealed": existing_sealed_count + sealed_new,
+                        "skipped": skipped,
+                        "key_id": key_id,
+                        "ledger_path": str(ledger_path),
+                        "synthetic_records": 0,
+                    }
+
             ts_now = utc_iso()
             seq = last_seq + 1
             entry_core: Dict[str, Any] = {
@@ -1534,89 +1846,27 @@ def seal_ring_manifest(
             }
             chain_hash = compute_chain_hash(entry_core)
             signature = compute_entry_signature(key_bytes, entry_core, chain_hash)
-            full_entry = dict(entry_core)
-            full_entry["chain_hash"] = chain_hash
-            full_entry["signature"] = signature
 
-            if max_epoch_bytes is not None and max_epoch_bytes > 0 and ledger_path.is_file():
-                try:
-                    cur_size = ledger_path.stat().st_size
-                except OSError:
-                    cur_size = 0
-                probe_len = len(
-                    (
-                        json.dumps(full_entry, sort_keys=True, separators=(",", ":"))
-                        + "\n"
-                    ).encode("utf-8")
-                )
-                if cur_size > 0 and (cur_size + probe_len) > max_epoch_bytes:
-                    archive_path = _next_epoch_archive_path(ledger_path)
-                    staging_path = _rollover_staging_path(ledger_path)
-                    try:
-                        ckpt_entry, ckpt_seq, ckpt_chain_hash = _build_checkpoint_entry(
-                            prev_epoch_file=archive_path.name,
-                            prev_epoch_seq=last_seq,
-                            prev_chain_hash=prev_chain_hash,
-                            key_bytes=key_bytes,
-                            key_id=key_id,
-                            hwrng_path=hwrng_path,
-                            hwrng_timeout_sec=hwrng_timeout_sec,
-                        )
-                    except HwrngUnavailableError as exc:
-                        return {
-                            "ts": utc_iso(),
-                            "state": STATE_STANDBY_NO_HWRNG,
-                            "reason": str(exc),
-                            "sealed_new": sealed_new,
-                            "total_sealed": existing_sealed_count + sealed_new,
-                            "skipped": skipped,
-                            "key_id": key_id,
-                            "ledger_path": str(ledger_path),
-                            "synthetic_records": 0,
-                        }
-
-                    # Stage and fsync the signed checkpoint BEFORE archiving active ledger
-                    try:
-                        write_jsonl_durable_new(staging_path, ckpt_entry)
-                        _fsync_dir(ledger_path.parent)
-                    except OSError:
-                        try:
-                            staging_path.unlink()
-                        except OSError:
-                            pass
-                        raise
-
-                    # Archive active ledger, then atomically promote staged checkpoint
-                    os.replace(str(ledger_path), str(archive_path))
-                    _fsync_dir(ledger_path.parent)
-                    os.replace(str(staging_path), str(ledger_path))
-                    _fsync_dir(ledger_path.parent)
-
-                    last_seq = ckpt_seq
-                    prev_chain_hash = ckpt_chain_hash
-
-                    # Recompute segment row linked to the new checkpoint
-                    seq = last_seq + 1
-                    entry_core = {
-                        "seq": seq,
-                        "file_name": fname,
-                        "size": int(hashed["size"]),
-                        "sha256": str(hashed["sha256"]),
-                        "prev_chain_hash": prev_chain_hash,
-                        "ts": ts_now,
-                        "hwrng_nonce": nonce.hex(),
-                        "key_id": key_id,
-                        "algorithm": KEY_ALGORITHM,
-                    }
-                    chain_hash = compute_chain_hash(entry_core)
-                    signature = compute_entry_signature(
-                        key_bytes, entry_core, chain_hash
-                    )
-                    full_entry = dict(entry_core)
-                    full_entry["chain_hash"] = chain_hash
-                    full_entry["signature"] = signature
-
-            append_jsonl_durable(ledger_path, full_entry)
+            conn.execute(
+                f"INSERT INTO {SQLITE_LEDGER_TABLE} ("
+                "seq, file_name, size, sha256, prev_chain_hash, ts, "
+                "hwrng_nonce, key_id, algorithm, chain_hash, signature"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    seq,
+                    fname,
+                    int(hashed["size"]),
+                    str(hashed["sha256"]),
+                    prev_chain_hash,
+                    ts_now,
+                    nonce.hex(),
+                    key_id,
+                    KEY_ALGORITHM,
+                    chain_hash,
+                    signature,
+                ),
+            )
+            conn.commit()
             already_sealed.add(fname)
             if isinstance(resolved_path, str):
                 already_sealed_paths.add(resolved_path)
@@ -1652,4 +1902,6 @@ def seal_ring_manifest(
             "synthetic_records": 0,
         }
     finally:
+        if conn is not None:
+            conn.close()
         release_exclusive_lock(acquired_fd)

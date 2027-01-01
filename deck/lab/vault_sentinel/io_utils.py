@@ -66,6 +66,10 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
 # by rotating log caps.
 PROTECTED_OUT_FILES = frozenset(
     {
+        "vault_ledger.db",
+        "vault_ledger.db-wal",
+        "vault_ledger.db-shm",
+        "vault_ledger.db-journal",
         "vault_ledger.jsonl",
         "vault_ledger.rollover.staging.jsonl",
         "vault_key.json",

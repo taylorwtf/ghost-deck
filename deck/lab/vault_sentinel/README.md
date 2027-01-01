@@ -11,7 +11,7 @@ Isolated Python 3 standard-library R&D spike for validating two Lane E moonshots
    - Captures `cpufreq`, `devfreq`, and combined pipeline RSS (`< 350 MB`).
 2. **Signed RF Archaeology Vault (`vault_ledger.py` + `verify.py`)**:
    - Anchors an offline 256-bit HMAC-SHA256 signing key (`out/vault_key.json`, mode `0o600`) seeded strictly from `/dev/hwrng`.
-   - Seals newly completed `ring_manifest` segments into an append-only hash-chained ledger (`out/vault_ledger.jsonl`) recording `seq`, `file_name`, `size`, streaming `sha256`, `prev_chain_hash`, `ts`, `hwrng_nonce`, `chain_hash`, and HMAC-SHA256 `signature`.
+   - Seals newly completed `ring_manifest` segments into an append-only SQLite WAL hash-chained ledger (`out/vault_ledger.db`) recording `seq`, `file_name`, `size`, streaming `sha256`, `prev_chain_hash`, `ts`, `hwrng_nonce`, `chain_hash`, and HMAC-SHA256 `signature`.
    - Enforces strict path confinement (rejecting `..`, path separators, NUL bytes, symlinks via `O_NOFOLLOW`, non-regular files, and files above 256 MiB).
    - Standalone offline verifier (`verify.py`) checks chain continuity, signatures, and ring file digests, and supports non-destructive 1-byte tamper self-checks (`--tamper-check`).
 3. **Bounded Tracepoint Sentinel (`sentinel.py`)**:
