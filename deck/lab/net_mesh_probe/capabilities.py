@@ -469,14 +469,17 @@ def parse_ip_rules(stdout: str) -> List[Dict[str, Any]]:
             except ValueError:
                 pass
         table: Optional[str] = None
+        to_dest: Optional[str] = None
         tokens = body.split()
         for idx, tok in enumerate(tokens):
             if tok == "lookup" and idx + 1 < len(tokens):
                 table = tokens[idx + 1]
-                break
+            elif tok == "to" and idx + 1 < len(tokens):
+                to_dest = tokens[idx + 1]
         rules.append(
             {
                 "priority": priority,
+                "to": to_dest,
                 "table": table,
                 "raw": line,
             }

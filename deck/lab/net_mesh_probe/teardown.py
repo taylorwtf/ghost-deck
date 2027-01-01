@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import dataclasses
+import ipaddress
 import json
 import os
 import signal
@@ -30,6 +31,9 @@ if __package__ in (None, ""):  # pragma: no cover - direct watchdog invocation
     _pkg_parent = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
     if _pkg_parent not in sys.path:
         sys.path.insert(0, _pkg_parent)
+    from deck.lab.net_mesh_probe.capabilities import parse_ip_rules
+else:
+    from .capabilities import parse_ip_rules
 
 CommandRunner = Callable[[Sequence[str], float], Tuple[int, str, str]]
 
@@ -52,12 +56,53 @@ def _default_run(cmd: Sequence[str], timeout: float = 5.0) -> Tuple[int, str, st
         return 126, "", str(exc)
 
 
+def _normalize_ip_rule(rule: Any) -> Optional[Dict[str, Any]]:
+    """Normalize a tracked policy rule dict for serialization and teardown."""
+    if not isinstance(rule, dict):
+        return None
+    raw_to = rule.get("to")
+    raw_table = rule.get("table")
+    if not raw_to or raw_table is None or str(raw_table).strip() == "":
+        return None
+    raw_prio = rule.get("priority")
+    priority: Optional[int] = None
+    if raw_prio is not None:
+        try:
+            priority = int(raw_prio)
+        except (TypeError, ValueError):
+            return None
+    table_str = str(raw_table).strip()
+    try:
+        table_val: Any = int(table_str)
+    except ValueError:
+        table_val = table_str
+    return {
+        "priority": priority,
+        "to": str(raw_to).strip(),
+        "table": table_val,
+    }
+
+
+def _normalize_route_tables(tables: Any) -> List[int]:
+    result: List[int] = []
+    for raw_t in tables or []:
+        try:
+            t_id = int(raw_t)
+        except (TypeError, ValueError):
+            continue
+        if t_id > 0 and t_id not in result:
+            result.append(t_id)
+    return result
+
+
 @dataclasses.dataclass
 class TeardownPlan:
     """Ordered cleanup plan serialized for both in-process and watchdog teardown."""
 
     wg_interfaces: List[str] = dataclasses.field(default_factory=list)
     wg_netns: List[str] = dataclasses.field(default_factory=list)
+    ip_rules: List[Dict[str, Any]] = dataclasses.field(default_factory=list)
+    route_tables: List[int] = dataclasses.field(default_factory=list)
     htb_interface: Optional[str] = None
     htb_restore_kind: Optional[str] = None
     ephemeral_pids: List[int] = dataclasses.field(default_factory=list)
@@ -68,9 +113,14 @@ class TeardownPlan:
     trigger_log_path: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
+        norm_rules = [
+            nr for r in self.ip_rules if (nr := _normalize_ip_rule(r)) is not None
+        ]
         return {
             "wg_interfaces": list(self.wg_interfaces),
             "wg_netns": list(self.wg_netns),
+            "ip_rules": norm_rules,
+            "route_tables": _normalize_route_tables(self.route_tables),
             "htb_interface": self.htb_interface,
             "htb_restore_kind": self.htb_restore_kind,
             "ephemeral_pids": [int(p) for p in self.ephemeral_pids if int(p) > 0],
@@ -83,9 +133,16 @@ class TeardownPlan:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "TeardownPlan":
+        norm_rules = [
+            nr
+            for r in (data.get("ip_rules") or [])
+            if (nr := _normalize_ip_rule(r)) is not None
+        ]
         return cls(
             wg_interfaces=list(data.get("wg_interfaces") or []),
             wg_netns=list(data.get("wg_netns") or []),
+            ip_rules=norm_rules,
+            route_tables=_normalize_route_tables(data.get("route_tables") or []),
             htb_interface=data.get("htb_interface"),
             htb_restore_kind=data.get("htb_restore_kind"),
             ephemeral_pids=[int(p) for p in (data.get("ephemeral_pids") or []) if int(p) > 0],
@@ -102,7 +159,7 @@ _RESTORABLE_QDISC_KINDS = frozenset({"pfifo_fast", "fq_codel", "noqueue", "mq"})
 
 
 def build_teardown_commands(plan: TeardownPlan) -> List[List[str]]:
-    """Build deterministic teardown command list: HTB qdisc, then WG netns, then WG links."""
+    """Build deterministic teardown command list: HTB qdisc, policy rules, route tables, WG netns, WG links."""
     commands: List[List[str]] = []
 
     if plan.htb_interface:
@@ -124,6 +181,19 @@ def build_teardown_commands(plan: TeardownPlan) -> List[List[str]]:
                     plan.htb_restore_kind,
                 ]
             )
+
+    for raw_rule in plan.ip_rules:
+        rule = _normalize_ip_rule(raw_rule)
+        if rule is None:
+            continue
+        cmd = [plan.ip_path, "rule", "del"]
+        if rule["priority"] is not None:
+            cmd.extend(["pref", str(rule["priority"])])
+        cmd.extend(["to", str(rule["to"]), "lookup", str(rule["table"])])
+        commands.append(cmd)
+
+    for table_id in _normalize_route_tables(plan.route_tables):
+        commands.append([plan.ip_path, "route", "flush", "table", str(table_id)])
 
     for ns in plan.wg_netns:
         if ns:
@@ -257,12 +327,35 @@ def execute_teardown(
     }
 
 
+def _prefixes_match(observed: Optional[str], expected: Optional[str]) -> bool:
+    if not expected:
+        return True
+    if not observed:
+        return False
+    if observed.strip() == expected.strip():
+        return True
+    try:
+        return ipaddress.ip_network(observed.strip(), strict=False) == ipaddress.ip_network(
+            expected.strip(), strict=False
+        )
+    except ValueError:
+        return False
+
+
+def _rule_matches_tracked(entry: Dict[str, Any], tracked: Dict[str, Any]) -> bool:
+    if str(entry.get("table") or "") != str(tracked["table"]):
+        return False
+    if tracked.get("priority") is not None and entry.get("priority") != tracked["priority"]:
+        return False
+    return _prefixes_match(entry.get("to"), tracked.get("to"))
+
+
 def verify_clean_teardown(
     plan: TeardownPlan,
     *,
     run_cmd: CommandRunner = _default_run,
 ) -> Dict[str, Any]:
-    """Verify zero stale ephemeral processes, interfaces, namespaces, or leftover HTB qdiscs remain."""
+    """Verify zero stale ephemeral processes, interfaces, namespaces, policy rules, or leftover HTB qdiscs remain."""
     stale_pids: List[int] = []
     seen_pids: set[int] = set()
     for raw_pid in plan.ephemeral_pids:
@@ -293,6 +386,18 @@ def verify_clean_teardown(
                 if ns in existing_netns:
                     stale_netns.append(ns)
 
+    stale_ip_rules: List[Dict[str, Any]] = []
+    planned_rules = [
+        nr for r in plan.ip_rules if (nr := _normalize_ip_rule(r)) is not None
+    ]
+    if planned_rules:
+        rc, out, _ = run_cmd([plan.ip_path, "rule", "show"], 5.0)
+        if rc == 0:
+            parsed_rules = parse_ip_rules(out)
+            for entry in parsed_rules:
+                if any(_rule_matches_tracked(entry, tracked) for tracked in planned_rules):
+                    stale_ip_rules.append(entry)
+
     stale_htb = False
     if plan.htb_interface and plan.htb_interface not in plan.wg_interfaces:
         rc, out, _ = run_cmd([plan.tc_path, "qdisc", "show", "dev", plan.htb_interface], 5.0)
@@ -304,6 +409,7 @@ def verify_clean_teardown(
         (not stale_pids)
         and (not stale_interfaces)
         and (not stale_netns)
+        and (not stale_ip_rules)
         and (not stale_htb)
         and (not remaining_files)
     )
@@ -312,6 +418,7 @@ def verify_clean_teardown(
         "stale_pids": stale_pids,
         "stale_interfaces": stale_interfaces,
         "stale_netns": stale_netns,
+        "stale_ip_rules": stale_ip_rules,
         "stale_htb_qdisc": stale_htb,
         "remaining_ephemeral_files": remaining_files,
     }
