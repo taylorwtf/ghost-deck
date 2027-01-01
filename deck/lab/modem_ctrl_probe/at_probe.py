@@ -34,7 +34,19 @@ from . import (
 
 _CSQ_RE = re.compile(r"\+CSQ:\s*(\d+)\s*,\s*(\d+)")
 _CFUN_RE = re.compile(r"\+CFUN:\s*(\d+)")
-_AT_ERROR_EXACT = frozenset({"ERROR", "+CME ERROR", "+CMS ERROR"})
+_AT_URC_PREFIX_RE = re.compile(r"^[+^][A-Z0-9_]+\s*:")
+_CGMR_PREFIX_RE = re.compile(r"^\+CGMR\s*:")
+_AT_ERROR_EXACT = frozenset(
+    {
+        "ERROR",
+        "+CME ERROR",
+        "+CMS ERROR",
+        "NO CARRIER",
+        "BUSY",
+        "NO DIALTONE",
+        "NO ANSWER",
+    }
+)
 _AT_ERROR_PREFIXES = ("+CME ERROR:", "+CMS ERROR:")
 
 
@@ -182,9 +194,40 @@ def send_at_command_fd(
             return bytes(buf), False
 
 
+def _is_unsolicited_result_code(line: str, command: str) -> bool:
+    """Return True if a firmware response line is an unsolicited status prefix."""
+    normalized = line.strip().upper()
+    if not _AT_URC_PREFIX_RE.match(normalized):
+        return False
+    if command.upper() == "AT+CGMR" and _CGMR_PREFIX_RE.match(normalized):
+        return False
+    return True
+
+
+def _extract_ok_payload_lines(text: str, command: str) -> Optional[List[str]]:
+    """Return payload lines preceding ``OK`` only when ``OK`` appears with no prior error."""
+    if not text:
+        return None
+    cmd_upper = command.strip().upper()
+    payload: List[str] = []
+    for raw_line in text.replace("\r", "\n").split("\n"):
+        line = raw_line.strip()
+        if not line:
+            continue
+        normalized = line.upper()
+        if _is_at_error_line(normalized):
+            return None
+        if normalized == "OK":
+            return payload
+        if normalized == cmd_upper:
+            continue
+        payload.append(line)
+    return None
+
+
 def parse_at_responses(responses: Dict[str, str]) -> Dict[str, object]:
     """Parse verified telemetry from raw AT command responses (ZERO-MOCK)."""
-    at_ok = False
+    at_ok = _extract_ok_payload_lines(responses.get("AT", ""), "AT") is not None
     firmware_lines: List[str] = []
     msm8953_present = False
     mpss_present = False
@@ -193,45 +236,47 @@ def parse_at_responses(responses: Dict[str, str]) -> Dict[str, object]:
     csq_rssi_dbm: Optional[int] = None
     cfun_mode: Optional[int] = None
 
-    at_resp = responses.get("AT", "")
-    if re.search(r"(^|\n)\s*OK\s*($|\n)", at_resp.replace("\r", "\n")):
-        at_ok = True
-
     for key in ("ATI", "AT+CGMR"):
-        text = responses.get(key, "")
-        if not text:
+        payload_lines = _extract_ok_payload_lines(responses.get(key, ""), key)
+        if payload_lines is None:
             continue
-        for raw_line in text.replace("\r", "\n").split("\n"):
-            line = raw_line.strip()
-            normalized = line.upper()
-            if not line or normalized in ("OK", key) or _is_at_error_line(normalized):
+        for line in payload_lines:
+            if _is_unsolicited_result_code(line, key):
                 continue
+            normalized = line.upper()
             firmware_lines.append(line)
             if "MSM8953" in normalized:
                 msm8953_present = True
             if "MPSS" in normalized:
                 mpss_present = True
 
-    csq_text = responses.get("AT+CSQ", "")
-    csq_match = _CSQ_RE.search(csq_text)
-    if csq_match:
-        rssi_val = int(csq_match.group(1))
-        ber_val = int(csq_match.group(2))
-        csq_rssi_raw = rssi_val
-        csq_ber_raw = ber_val
-        # 3GPP TS 27.007: 0..31 maps to -113..-51 dBm; 99 means unknown/unmeasurable.
-        if 0 <= rssi_val <= 31:
-            csq_rssi_dbm = -113 + (2 * rssi_val)
+    csq_lines = _extract_ok_payload_lines(responses.get("AT+CSQ", ""), "AT+CSQ")
+    if csq_lines is not None:
+        csq_match = _CSQ_RE.search("\n".join(csq_lines))
+        if csq_match:
+            rssi_val = int(csq_match.group(1))
+            ber_val = int(csq_match.group(2))
+            csq_rssi_raw = rssi_val
+            csq_ber_raw = ber_val
+            # 3GPP TS 27.007: 0..31 maps to -113..-51 dBm; 99 means unknown/unmeasurable.
+            if 0 <= rssi_val <= 31:
+                csq_rssi_dbm = -113 + (2 * rssi_val)
 
-    cfun_text = responses.get("AT+CFUN?", "")
-    cfun_match = _CFUN_RE.search(cfun_text)
-    if cfun_match:
-        cfun_mode = int(cfun_match.group(1))
+    cfun_lines = _extract_ok_payload_lines(responses.get("AT+CFUN?", ""), "AT+CFUN?")
+    if cfun_lines is not None:
+        cfun_match = _CFUN_RE.search("\n".join(cfun_lines))
+        if cfun_match:
+            cfun_mode = int(cfun_match.group(1))
 
     verified = bool(
-        msm8953_present
-        or mpss_present
-        or (at_ok and (firmware_lines or csq_rssi_dbm is not None or cfun_mode is not None))
+        at_ok
+        and (
+            msm8953_present
+            or mpss_present
+            or firmware_lines
+            or csq_rssi_dbm is not None
+            or cfun_mode is not None
+        )
     )
 
     return {

@@ -566,7 +566,7 @@ class TestModemCtrlProbe(unittest.TestCase):
         self.assertFalse(parsed_variants["msm8953_present"])
         self.assertFalse(parsed_variants["mpss_present"])
 
-        # Trailing error line after valid firmware text keeps valid line and drops error line
+        # Error-terminated firmware response without OK must not verify or emit firmware_lines
         parsed_trailing = at_probe.parse_at_responses(
             {
                 "AT": "OK",
@@ -574,13 +574,10 @@ class TestModemCtrlProbe(unittest.TestCase):
                 "AT+CGMR": "MPSS.TA.2.3\r\n+CMS ERROR: 500\r\n",
             }
         )
-        self.assertTrue(parsed_trailing["verified"])
-        self.assertTrue(parsed_trailing["msm8953_present"])
-        self.assertTrue(parsed_trailing["mpss_present"])
-        self.assertEqual(
-            parsed_trailing["firmware_lines"],
-            ["Manufacturer: QUALCOMM MSM8953", "MPSS.TA.2.3"],
-        )
+        self.assertFalse(parsed_trailing["verified"])
+        self.assertFalse(parsed_trailing["msm8953_present"])
+        self.assertFalse(parsed_trailing["mpss_present"])
+        self.assertEqual(parsed_trailing["firmware_lines"], [])
 
         # ATI/AT+CGMR error with valid AT+CSQ or AT+CFUN? telemetry still verifies
         parsed_csq_valid = at_probe.parse_at_responses(
@@ -1450,6 +1447,177 @@ class TestModemCtrlProbe(unittest.TestCase):
         )
         with self.assertRaises(TimeoutError):
             timeout_session.query_dms_operating_mode(active_cid)
+
+    # 18. AT parser requires terminal OK, filters URCs, and recognizes non-OK terminators
+    def test_at_parser_requires_terminal_ok_filters_urcs_and_handles_non_ok_terminators(self):
+        # A. Standard non-OK terminators are recognized immediately by _is_terminal_at_response
+        for terminator in ("NO CARRIER", "BUSY", "NO DIALTONE", "NO ANSWER"):
+            self.assertTrue(
+                at_probe._is_terminal_at_response(f"\r\n{terminator}\r\n".encode("ascii"))
+            )
+            self.assertTrue(
+                at_probe._is_terminal_at_response(
+                    f"\r\n{terminator.lower()}\r\n".encode("ascii")
+                )
+            )
+            parsed_term = at_probe.parse_at_responses(
+                {
+                    "AT": "OK",
+                    "ATI": f"Manufacturer: QUALCOMM MSM8953\r\n{terminator}\r\n",
+                    "AT+CGMR": f"{terminator}\r\n",
+                    "AT+CSQ": f"+CSQ: 20,0\r\n{terminator}\r\n",
+                    "AT+CFUN?": f"+CFUN: 1\r\n{terminator}\r\n",
+                }
+            )
+            self.assertFalse(parsed_term["verified"])
+            self.assertEqual(parsed_term["firmware_lines"], [])
+            self.assertFalse(parsed_term["msm8953_present"])
+            self.assertIsNone(parsed_term["csq_rssi_raw"])
+            self.assertIsNone(parsed_term["csq_rssi_dbm"])
+            self.assertIsNone(parsed_term["cfun_mode"])
+
+        # B. send_at_command_fd stops immediately on NO CARRIER without waiting for timeout
+        sock_a, sock_b = socket.socketpair()
+        sock_a.setblocking(False)
+
+        def _respond_no_carrier() -> None:
+            sock_b.settimeout(1.0)
+            try:
+                data = sock_b.recv(256)
+                if b"AT\r\n" in data:
+                    sock_b.sendall(b"\r\nNO CARRIER\r\n")
+            except OSError:
+                pass
+
+        t = threading.Thread(target=_respond_no_carrier, daemon=True)
+        t.start()
+        try:
+            start = time.monotonic()
+            raw, timed_out = at_probe.send_at_command_fd(
+                sock_a.fileno(), "AT", timeout=1.0
+            )
+            elapsed = time.monotonic() - start
+        finally:
+            sock_a.close()
+            sock_b.close()
+            t.join(timeout=1.0)
+
+        self.assertFalse(timed_out)
+        self.assertIn(b"NO CARRIER", raw)
+        self.assertLess(elapsed, 0.5)
+
+        # C. Unsolicited result codes (+CREG:, +CGREG:, +CEREG:, ^RSSI:, ^MODE:) are filtered
+        parsed_urcs_only = at_probe.parse_at_responses(
+            {
+                "AT": "OK",
+                "ATI": "+CREG: 0\r\n+CGREG: 1\r\n+CEREG: 2\r\n^RSSI: 18\r\nOK\r\n",
+                "AT+CGMR": "+CREG: 1\r\n^MODE: 5,4\r\nOK\r\n",
+            }
+        )
+        self.assertFalse(parsed_urcs_only["verified"])
+        self.assertEqual(parsed_urcs_only["firmware_lines"], [])
+
+        # Unacknowledged URC without OK also fails verification
+        parsed_urc_no_ok = at_probe.parse_at_responses(
+            {
+                "AT": "OK",
+                "ATI": "+CREG: 0",
+                "AT+CGMR": "+CEREG: 1",
+            }
+        )
+        self.assertFalse(parsed_urc_no_ok["verified"])
+        self.assertEqual(parsed_urc_no_ok["firmware_lines"], [])
+
+        # D. Valid +CGMR: prefixed revision output is preserved and verified
+        parsed_cgmr_prefix = at_probe.parse_at_responses(
+            {
+                "AT": "OK",
+                "ATI": "+CREG: 1\r\nManufacturer: QUALCOMM\r\nOK\r\n",
+                "AT+CGMR": "+CGREG: 1\r\n+CGMR: MPSS.TA.2.3\r\nOK\r\n",
+            }
+        )
+        self.assertTrue(parsed_cgmr_prefix["verified"])
+        self.assertTrue(parsed_cgmr_prefix["mpss_present"])
+        self.assertEqual(
+            parsed_cgmr_prefix["firmware_lines"],
+            ["Manufacturer: QUALCOMM", "+CGMR: MPSS.TA.2.3"],
+        )
+
+        # E. Partial timeout without OK (e.g. unacknowledged MPSS or CSQ/CFUN) does not verify
+        parsed_partial = at_probe.parse_at_responses(
+            {
+                "AT": "OK",
+                "ATI": "Manufacturer: QUALCOMM MSM8953",
+                "AT+CGMR": "MPSS.TA.2.3",
+                "AT+CSQ": "+CSQ: 20,0",
+                "AT+CFUN?": "+CFUN: 1",
+            }
+        )
+        self.assertFalse(parsed_partial["verified"])
+        self.assertEqual(parsed_partial["firmware_lines"], [])
+        self.assertFalse(parsed_partial["msm8953_present"])
+        self.assertFalse(parsed_partial["mpss_present"])
+        self.assertIsNone(parsed_partial["csq_rssi_raw"])
+        self.assertIsNone(parsed_partial["csq_rssi_dbm"])
+        self.assertIsNone(parsed_partial["cfun_mode"])
+
+        # F. ERROR-terminated +CSQ and +CFUN? do not verify or populate telemetry
+        parsed_err_csq_cfun = at_probe.parse_at_responses(
+            {
+                "AT": "OK",
+                "AT+CSQ": "+CSQ: 15,0\r\nERROR\r\n",
+                "AT+CFUN?": "+CFUN: 1\r\nERROR\r\n",
+            }
+        )
+        self.assertFalse(parsed_err_csq_cfun["verified"])
+        self.assertIsNone(parsed_err_csq_cfun["csq_rssi_raw"])
+        self.assertIsNone(parsed_err_csq_cfun["csq_ber_raw"])
+        self.assertIsNone(parsed_err_csq_cfun["csq_rssi_dbm"])
+        self.assertIsNone(parsed_err_csq_cfun["cfun_mode"])
+
+        # G. Failed AT handshake prevents verification even if other commands returned OK
+        parsed_at_failed = at_probe.parse_at_responses(
+            {
+                "AT": "ERROR\r\nOK\r\n",
+                "ATI": "Manufacturer: QUALCOMM MSM8953\r\nOK\r\n",
+                "AT+CGMR": "MPSS.TA.2.3\r\nOK\r\n",
+                "AT+CSQ": "+CSQ: 20,0\r\nOK\r\n",
+                "AT+CFUN?": "+CFUN: 1\r\nOK\r\n",
+            }
+        )
+        self.assertFalse(parsed_at_failed["at_ok"])
+        self.assertFalse(parsed_at_failed["verified"])
+
+        # H. Trailing URCs/noise after OK are dropped while valid OK-terminated payload succeeds
+        parsed_trailing_urc = at_probe.parse_at_responses(
+            {
+                "AT": "AT\r\nOK\r\n+CREG: 1\r\n",
+                "ATI": "Manufacturer: QUALCOMM MSM8953\r\nOK\r\n+CREG: 1\r\nTRAILING_NOISE\r\n",
+                "AT+CGMR": "MPSS.TA.2.3\r\nOK\r\n^RSSI: 18\r\n",
+                "AT+CSQ": "+CSQ: 20,0\r\nOK\r\n+CREG: 2\r\n",
+                "AT+CFUN?": "+CFUN: 1\r\nOK\r\n+CEREG: 1\r\n",
+            }
+        )
+        self.assertTrue(parsed_trailing_urc["at_ok"])
+        self.assertTrue(parsed_trailing_urc["verified"])
+        self.assertEqual(
+            parsed_trailing_urc["firmware_lines"],
+            ["Manufacturer: QUALCOMM MSM8953", "MPSS.TA.2.3"],
+        )
+        self.assertEqual(parsed_trailing_urc["csq_rssi_dbm"], -73)
+        self.assertEqual(parsed_trailing_urc["cfun_mode"], 1)
+
+        # I. AT+CSQ 99,99 with OK preserves csq_rssi_dbm=None and does not falsely verify
+        parsed_csq_99 = at_probe.parse_at_responses(
+            {
+                "AT": "OK",
+                "AT+CSQ": "+CSQ: 99,99\r\nOK\r\n",
+            }
+        )
+        self.assertTrue(parsed_csq_99["at_ok"])
+        self.assertEqual(parsed_csq_99["csq_rssi_raw"], 99)
+        self.assertIsNone(parsed_csq_99["csq_rssi_dbm"])
+        self.assertFalse(parsed_csq_99["verified"])
 
 
 if __name__ == "__main__":
