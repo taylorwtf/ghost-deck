@@ -194,7 +194,8 @@ for _lab_dep in \
   "$LAB_DIR/validation.py" \
   "$LAB_DIR/terminal_layout.py" \
   "$LAB_DIR/wifi_sockets.py" \
-  "$GOOD_DIR/terminal_layout.py"
+  "$GOOD_DIR/terminal_layout.py" \
+  "$GOOD_DIR/wifi_sockets.py"
 do
   printf 'TRUSTED = True\n' > "$_lab_dep"
   chmod 600 "$_lab_dep"
@@ -250,7 +251,8 @@ for _lab_dep in \
   "$UNTRUSTED_REPO_ROOT/deck/lab/validation.py" \
   "$UNTRUSTED_REPO_ROOT/deck/lab/terminal_layout.py" \
   "$UNTRUSTED_REPO_ROOT/deck/lab/wifi_sockets.py" \
-  "$UNTRUSTED_REPO_ROOT/deck/terminal_layout.py"
+  "$UNTRUSTED_REPO_ROOT/deck/terminal_layout.py" \
+  "$UNTRUSTED_REPO_ROOT/deck/wifi_sockets.py"
 do
   printf 'TRUSTED = True\n' > "$_lab_dep"
   chmod 600 "$_lab_dep"
@@ -297,6 +299,16 @@ mv "$GOOD_DIR/terminal_layout.py" "$TMPDIR_ROOT/deck_terminal_layout.py.bak"
 assert_fail "missing deck/terminal_layout.py is rejected by check_wifi_motion_lab_target" \
   check_wifi_motion_lab_target "$LAB_SCRIPT" "$CURRENT_UID"
 mv "$TMPDIR_ROOT/deck_terminal_layout.py.bak" "$GOOD_DIR/terminal_layout.py"
+
+chmod 666 "$GOOD_DIR/wifi_sockets.py"
+assert_fail "world-writable deck/wifi_sockets.py is rejected by check_wifi_motion_lab_target" \
+  check_wifi_motion_lab_target "$LAB_SCRIPT" "$CURRENT_UID"
+chmod 600 "$GOOD_DIR/wifi_sockets.py"
+
+mv "$GOOD_DIR/wifi_sockets.py" "$TMPDIR_ROOT/deck_wifi_sockets.py.bak"
+assert_fail "missing deck/wifi_sockets.py is rejected by check_wifi_motion_lab_target" \
+  check_wifi_motion_lab_target "$LAB_SCRIPT" "$CURRENT_UID"
+mv "$TMPDIR_ROOT/deck_wifi_sockets.py.bak" "$GOOD_DIR/wifi_sockets.py"
 
 printf '# trusted init\n' > "$LAB_DIR/__init__.py"
 chmod 600 "$LAB_DIR/__init__.py"

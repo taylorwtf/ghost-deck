@@ -48,6 +48,7 @@ def _make_trusted_wifi_motion_lab(deck_dir):
         os.path.join(lab_dir, "terminal_layout.py"),
         os.path.join(lab_dir, "wifi_sockets.py"),
         os.path.join(deck_dir, "terminal_layout.py"),
+        os.path.join(deck_dir, "wifi_sockets.py"),
     ):
         _make_script(mod_path, 0o600, content="TRUSTED = True\n")
     return lab_script
@@ -236,6 +237,7 @@ class TestDeckSupervisorTrustChecks(unittest.TestCase):
             os.path.join(lab_dir, "terminal_layout.py"),
             os.path.join(lab_dir, "wifi_sockets.py"),
             os.path.join(deck_dir, "terminal_layout.py"),
+            os.path.join(deck_dir, "wifi_sockets.py"),
         ):
             os.chmod(mod_path, 0o666)
             ok, err = deck_supervisor.check_wifi_motion_lab_target(
