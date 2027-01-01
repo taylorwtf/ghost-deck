@@ -18,7 +18,7 @@ import os
 import signal
 import sys
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))))
@@ -26,6 +26,7 @@ if __package__ in (None, ""):
 from deck.lab.sensor_probe import (
     DEFAULT_BRIDGE_COORDINATE_FRAME,
     DEFAULT_BRIDGE_STALE_SEC,
+    DEFAULT_DUMPSYS_TIMEOUT_SEC,
     DEFAULT_JSONL_BACKUPS,
     DEFAULT_JSONL_FILE,
     DEFAULT_JSONL_MAX_BYTES,
@@ -43,6 +44,7 @@ from deck.lab.sensor_probe import (
     STATUS_STANDBY_NO_DATA,
     STATUS_STANDBY_NO_HARDWARE,
     STATUS_STANDBY_READ_ERROR,
+    STATUS_STANDBY_SENSOR_BRIDGE_REQUIRED,
     STATUS_STANDBY_SYSFS_UNAVAILABLE,
     STATUS_STOPPED,
     VALID_MOUNT_ORIENTATIONS,
@@ -174,6 +176,8 @@ class LabFusionDaemon:
         bridge_stale_sec: float = DEFAULT_BRIDGE_STALE_SEC,
         backend_mode: str = "auto",
         mount_orientation: Optional[str] = None,
+        dumpsys_timeout_s: float = DEFAULT_DUMPSYS_TIMEOUT_SEC,
+        dumpsys_runner: Optional[Callable[[List[str], float], Tuple[int, str, str]]] = None,
     ) -> None:
         mode = (backend_mode or "auto").strip().lower()
         if mode not in ("auto", "sysfs", "bridge"):
@@ -191,6 +195,10 @@ class LabFusionDaemon:
         self.bridge_stale_sec = require_bounded_float(
             bridge_stale_sec, "bridge_stale_sec", min_value=0.1, clamp=True
         )
+        self.dumpsys_timeout_s = require_bounded_float(
+            dumpsys_timeout_s, "dumpsys_timeout_s", min_value=0.1, clamp=True
+        )
+        self._dumpsys_runner = dumpsys_runner
         self.backend_mode = mode
         self.poll_interval_s = require_bounded_float(
             poll_interval_s, "poll_interval_s", min_value=0.005, clamp=True
@@ -295,6 +303,8 @@ class LabFusionDaemon:
                 handle.last_error = (
                     reading.error if reading is not None else inventory.bridge.error
                 )
+            elif desc.status == STATUS_STANDBY_SENSOR_BRIDGE_REQUIRED:
+                handle.last_error = "dumpsys_inventory_only_bridge_required"
             self.handles[stype] = handle
 
     def rescan(self) -> HardwareInventory:
@@ -309,6 +319,8 @@ class LabFusionDaemon:
             bridge_dir=self.bridge_dir,
             bridge_stale_sec=self.bridge_stale_sec,
             backend_mode=self.backend_mode,
+            dumpsys_timeout_s=self.dumpsys_timeout_s,
+            dumpsys_runner=self._dumpsys_runner,
         )
         self._attach_inventory(inv)
         return inv
@@ -550,6 +562,17 @@ class LabFusionDaemon:
                 "error": self.last_bridge_snapshot.error,
             }
 
+        dumpsys_summary: Optional[Dict[str, Any]] = None
+        if self.inventory is not None and self.inventory.dumpsys is not None:
+            ds = self.inventory.dumpsys
+            dumpsys_summary = {
+                "available": ds.available,
+                "returncode": ds.returncode,
+                "error": ds.error,
+                "sensor_count": len(ds.sensors),
+                "active_sensor_names": list(ds.active_sensor_names),
+            }
+
         return {
             "ts": now,
             "pid": os.getpid(),
@@ -562,6 +585,7 @@ class LabFusionDaemon:
                 self.inventory.sysfs.reason if self.inventory else "not_probed"
             ),
             "android_bridge": bridge_summary,
+            "dumpsys_sensorservice": dumpsys_summary,
             "orientation": {
                 "pitch_deg": fused.pitch_deg,
                 "roll_deg": fused.roll_deg,
