@@ -85,6 +85,100 @@ def _build_5room_fixture():
     return fp_with_aps, cal, bssids
 
 
+def _build_custom_floorplan_fixture(room_specs, active_idx=0):
+    """Build deterministic calibrated floorplan, state, and soak fixture for custom rooms."""
+    raw_fp = {
+        "meta": {
+            "name": f"Custom {len(room_specs)}-Room",
+            "planRev": 20261201,
+            "grid": 25,
+            "units_per_meter": 100.0,
+            "ceiling_z_m": 2.6,
+        },
+        "tablet_anchor": {"x": 4.0, "y": 3.0, "z": 0.9},
+        "rooms": [
+            {"id": rid, "name": name, "p": poly}
+            for rid, name, poly in room_specs
+        ],
+    }
+    base_fp = FloorplanConfig.from_dict(raw_fp)
+    bssids = [f"10:20:30:40:50:{i + 1:02x}" for i in range(len(room_specs))]
+    quiet_frames = [
+        {"bssids": {b: -62.0 + ((s % 3) - 1) * 0.15 for b in bssids}}
+        for s in range(6)
+    ]
+    quiet = build_quiet_baseline(quiet_frames)
+    ap_anchors = {}
+    rooms_cal = {}
+    for idx, (rid, _name, _poly) in enumerate(room_specs):
+        room = base_fp.get_room(rid)
+        assert room is not None
+        c = room.centroid_m
+        ap_anchors[bssids[idx]] = APAnchor(
+            bssid=bssids[idx],
+            position=Point3D(x=c.x, y=c.y, z=2.2),
+            freq_mhz=2437.0,
+            label=rid,
+        )
+        room_frames = []
+        for s in range(6):
+            row = {b: -62.0 for b in bssids}
+            row[bssids[idx]] = -62.0 + (7.5 if s % 2 == 0 else -7.5)
+            room_frames.append({"bssids": row})
+        rooms_cal[rid] = build_room_profile(
+            rid,
+            room_frames,
+            quiet,
+            tablet_anchor=base_fp.tablet_anchor.to_dict(),
+            ceiling_z_m=base_fp.ceiling_z_m,
+        )
+    raw_fp["ap_anchors"] = {
+        bssid: ap.to_dict() for bssid, ap in ap_anchors.items()
+    }
+    fp_with_aps = FloorplanConfig.from_dict(raw_fp)
+    cal = {
+        "schema_version": 1,
+        "floorplan": fp_with_aps.to_dict(),
+        "quiet_baseline": quiet,
+        "rooms": rooms_cal,
+    }
+    obs = {b: {"rssi_dbm": -62.0, "variance_dbm2": 0.02} for b in bssids}
+    obs[bssids[active_idx]] = {"rssi_dbm": -54.5, "variance_dbm2": 32.0}
+    soak = {
+        "status": "PASS",
+        "duration_nominal_sec": 1200.0,
+        "elapsed_sec": 1205.0,
+        "peak_total_rss_mb": 195.0,
+        "new_oom_events": [],
+        "production_restarts": 0,
+    }
+    return fp_with_aps, cal, bssids, obs, soak
+
+
+def _two_room_specs():
+    return [
+        ("studio", "Studio", [[50, 50], [650, 50], [650, 700], [50, 700]]),
+        ("office", "Office", [[650, 50], [1300, 50], [1300, 700], [650, 700]]),
+    ]
+
+
+def _ten_room_specs():
+    specs = []
+    for idx in range(10):
+        col = idx % 5
+        row = idx // 5
+        x0 = 50 + col * 250
+        y0 = 50 + row * 350
+        specs.append(
+            (
+                f"zone_{idx + 1}",
+                f"Zone {idx + 1}",
+                [[x0, y0], [x0 + 250, y0], [x0 + 250, y0 + 350], [x0, y0 + 350]],
+            )
+        )
+    return specs
+
+
 class _MockHAHandler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -264,6 +358,159 @@ class TestRfmapApiContract(unittest.TestCase):
             deck_server.get_rfmap_snapshot(now=now)
             deck_server.get_rfmap_snapshot(now=now + 1.0)
             self.assertEqual(eval_spy.call_count, 1)
+
+    def test_custom_2room_and_10room_calibrated_floorplans_return_live_occupancy_and_polygons(self) -> None:
+        now = 1_750_000_000.0
+        for specs, expected_active in (
+            (_two_room_specs(), "studio"),
+            (_ten_room_specs(), "zone_1"),
+        ):
+            with self.subTest(room_count=len(specs)):
+                out_dir = self.tmpdir / f"custom_{len(specs)}"
+                out_dir.mkdir(parents=True, exist_ok=True)
+                fp, cal, _bssids, obs, soak = _build_custom_floorplan_fixture(specs, active_idx=0)
+                write_json_atomic(out_dir / "room_calibration.json", cal)
+                scorer = RoomOccupancyScorer(floorplan=fp, calibration=cal)
+                state = scorer.score(obs, sample_ts=now - 1.2, now=now)
+                write_json_atomic(out_dir / "occupancy_state.json", state)
+                write_json_atomic(out_dir / "latest_soak.json", soak)
+                deck_server.invalidate_rfmap_cache()
+
+                snap = deck_server.get_rfmap_snapshot(now=now, out_dir=out_dir)
+                self.assertTrue(snap["graduation_ready"])
+                self.assertEqual(snap["overall_state"], "OCCUPIED")
+                self.assertEqual(snap["reason"], "OK")
+                self.assertEqual(snap["active_room"], expected_active)
+                self.assertEqual(snap["calibrated_rooms"], len(specs))
+                self.assertEqual(snap["total_rooms"], len(specs))
+                self.assertEqual([r["room_id"] for r in snap["rooms"]], [s[0] for s in specs])
+                by_id = {r["room_id"]: r for r in snap["rooms"]}
+                self.assertEqual(by_id[expected_active]["state"], "OCCUPIED")
+                self.assertIsNotNone(by_id[expected_active]["probability"])
+                for rid, name, expected_poly in specs:
+                    room = by_id[rid]
+                    self.assertEqual(room["name"], name)
+                    self.assertIn(room["state"], ("OCCUPIED", "QUIET"))
+                    self.assertIn("p", room)
+                    self.assertEqual(
+                        room["p"],
+                        [[float(pt[0]), float(pt[1])] for pt in expected_poly],
+                    )
+
+    def test_standby_fallback_never_copies_ok_reason(self) -> None:
+        now = 1_750_000_000.0
+        specs = _two_room_specs()
+        fp, cal, _bssids, _obs, soak = _build_custom_floorplan_fixture(specs, active_idx=0)
+        write_json_atomic(self.tmpdir / "room_calibration.json", cal)
+        write_json_atomic(self.tmpdir / "latest_soak.json", soak)
+        # Craft a state file that claims reason="OK" while rooms are all STANDBY
+        bad_state = {
+            "schema_version": 1,
+            "sample_ts": now - 1.0,
+            "overall_state": "STANDBY",
+            "reason": "OK",
+            "active_room": None,
+            "rooms": [
+                {
+                    "room_id": "studio",
+                    "state": "STANDBY",
+                    "reason": "OK",
+                    "probability": None,
+                    "volume_confidence": None,
+                },
+                {
+                    "room_id": "office",
+                    "state": "STANDBY",
+                    "reason": "OK",
+                    "probability": None,
+                    "volume_confidence": None,
+                },
+            ],
+        }
+        write_json_atomic(self.tmpdir / "occupancy_state.json", bad_state)
+        # Force graduation_ready=True to exercise the final STANDBY fallback branch directly
+        fake_gate_report = {
+            "graduation_ready": True,
+            "gates": [
+                {"gate": 1, "name": "offline_model_standby_and_isolation", "status": "PASS", "reason": "ok"},
+                {"gate": 2, "name": "on_device_calibration_and_zero_mock", "status": "PASS", "reason": "ok", "calibrated_rooms": 2},
+                {"gate": 3, "name": "soak_20m_rss_under_350mb", "status": "PASS", "reason": "ok"},
+                {"gate": 4, "name": "production_promotion", "status": "READY", "reason": "ok"},
+            ],
+        }
+        deck_server.invalidate_rfmap_cache()
+        with mock.patch.object(rfmap_gates, "evaluate_all_gates", return_value=fake_gate_report):
+            snap = deck_server.get_rfmap_snapshot(now=now)
+        self.assertEqual(snap["overall_state"], "STANDBY")
+        self.assertNotEqual(snap["reason"].upper(), "OK")
+        self.assertIsNone(snap["active_room"])
+        for room in snap["rooms"]:
+            self.assertEqual(room["state"], "STANDBY")
+            self.assertNotEqual(room["reason"].upper(), "OK")
+            self.assertIsNone(room["probability"])
+            self.assertIsNone(room["volume_confidence"])
+            self.assertTrue(isinstance(room["p"], list) and len(room["p"]) >= 3)
+
+    def test_invalid_or_oversized_calibration_falls_back_to_default_8_rooms(self) -> None:
+        now = 1_750_000_000.0
+        # 1. Invalid floorplan inside room_calibration.json
+        write_json_atomic(
+            self.tmpdir / "room_calibration.json",
+            {"schema_version": 1, "floorplan": {"rooms": []}, "quiet_baseline": {}, "rooms": {}},
+        )
+        deck_server.invalidate_rfmap_cache()
+        snap_invalid = deck_server.get_rfmap_snapshot(now=now)
+        self.assertEqual(snap_invalid["overall_state"], "STANDBY")
+        self.assertNotEqual(snap_invalid["reason"], "OK")
+        self.assertEqual(snap_invalid["total_rooms"], 8)
+        self.assertEqual([r["room_id"] for r in snap_invalid["rooms"]], list(ROOM_IDS))
+        for r in snap_invalid["rooms"]:
+            self.assertTrue(isinstance(r["p"], list) and len(r["p"]) >= 3)
+
+        # 2. Oversized room_calibration.json (> RFMAP_MAX_STATE_BYTES)
+        oversized = "{" + (" " * (deck_server.RFMAP_MAX_STATE_BYTES + 16)) + "}"
+        (self.tmpdir / "room_calibration.json").write_text(oversized, encoding="utf-8")
+        deck_server.invalidate_rfmap_cache()
+        snap_big = deck_server.get_rfmap_snapshot(now=now)
+        self.assertEqual(snap_big["overall_state"], "STANDBY")
+        self.assertNotEqual(snap_big["reason"], "OK")
+        self.assertEqual(snap_big["total_rooms"], 8)
+        self.assertEqual([r["room_id"] for r in snap_big["rooms"]], list(ROOM_IDS))
+
+    def test_custom_floorplan_cache_hit_and_invalidation_on_calibration_change(self) -> None:
+        now = 1_750_000_000.0
+        specs2 = _two_room_specs()
+        fp2, cal2, _b2, obs2, soak2 = _build_custom_floorplan_fixture(specs2, active_idx=0)
+        write_json_atomic(self.tmpdir / "room_calibration.json", cal2)
+        state2 = RoomOccupancyScorer(floorplan=fp2, calibration=cal2).score(obs2, sample_ts=now - 1.0, now=now)
+        write_json_atomic(self.tmpdir / "occupancy_state.json", state2)
+        write_json_atomic(self.tmpdir / "latest_soak.json", soak2)
+        deck_server.invalidate_rfmap_cache()
+
+        with mock.patch.object(
+            rfmap_gates, "evaluate_all_gates", wraps=rfmap_gates.evaluate_all_gates
+        ) as eval_spy:
+            first = deck_server.get_rfmap_snapshot(now=now)
+            second = deck_server.get_rfmap_snapshot(now=now + 1.0)
+            self.assertEqual(eval_spy.call_count, 1)
+            self.assertEqual(first["total_rooms"], 2)
+            self.assertEqual(second["total_rooms"], 2)
+            self.assertEqual([r["room_id"] for r in second["rooms"]], ["studio", "office"])
+            self.assertEqual(second["rooms"][0]["p"], first["rooms"][0]["p"])
+
+            # Modify room_calibration.json to a 10-room floorplan -> immediate cache invalidation
+            specs10 = _ten_room_specs()
+            fp10, cal10, _b10, obs10, _soak10 = _build_custom_floorplan_fixture(specs10, active_idx=0)
+            write_json_atomic(self.tmpdir / "room_calibration.json", cal10)
+            state10 = RoomOccupancyScorer(floorplan=fp10, calibration=cal10).score(obs10, sample_ts=now, now=now + 1.5)
+            write_json_atomic(self.tmpdir / "occupancy_state.json", state10)
+
+            third = deck_server.get_rfmap_snapshot(now=now + 1.5)
+            self.assertEqual(eval_spy.call_count, 2)
+            self.assertEqual(third["total_rooms"], 10)
+            self.assertEqual(third["calibrated_rooms"], 10)
+            self.assertEqual(third["active_room"], "zone_1")
+            self.assertEqual([r["room_id"] for r in third["rooms"]], [s[0] for s in specs10])
 
 
 class TestRfmapHttpAndIsolation(unittest.TestCase):
@@ -482,6 +729,91 @@ class TestRfmapOverlayBrowser(unittest.TestCase):
             self.assertTrue(page.eval_on_selector("#rfmapPanel", "el => el.classList.contains('hide')"))
             self.assertEqual(page.get_attribute("#gRfmap", "display"), "none")
 
+            browser.close()
+
+        self.assertEqual(console_errors, [], f"Unexpected console errors: {console_errors}")
+        self.assertEqual(page_errors, [], f"Unexpected page errors: {page_errors}")
+
+    def test_kiosk_rfmap_custom_floorplan_overlay_mismatched_and_matched_layouts(self) -> None:
+        console_errors = []
+        page_errors = []
+
+        # 1. Calibrated 2-room floorplan while browser still holds default 8-room layout
+        now = time.time()
+        specs2 = _two_room_specs()
+        fp2, cal2, _b2, obs2, soak2 = _build_custom_floorplan_fixture(specs2, active_idx=0)
+        write_json_atomic(self.tmpdir / "room_calibration.json", cal2)
+        state2 = RoomOccupancyScorer(floorplan=fp2, calibration=cal2).score(obs2, sample_ts=now - 1.0, now=now)
+        write_json_atomic(self.tmpdir / "occupancy_state.json", state2)
+        write_json_atomic(self.tmpdir / "latest_soak.json", soak2)
+        deck_server.invalidate_rfmap_cache()
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            context = browser.new_context(viewport={"width": 1280, "height": 800})
+            page = context.new_page()
+            page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+            page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+            page.goto(f"http://127.0.0.1:{self.port}/map/?kiosk=1", wait_until="domcontentloaded")
+            page.wait_for_selector("#bRfmap", timeout=10000)
+            page.click("#bRfmap")
+            page.wait_for_function(
+                "() => { var el = document.querySelector('#rfmapPanel'); return el && el.textContent.indexOf('OCCUPIED') !== -1; }",
+                timeout=10000,
+            )
+            panel_txt = page.text_content("#rfmapPanel")
+            self.assertIn("OCCUPIED · STUDIO", panel_txt)
+            self.assertIn("2/2 ROOMS CALIBRATED", panel_txt)
+            self.assertIn("differs from loaded map layout", panel_txt)
+            self.assertEqual(page.locator("#gRfmap polygon.rfmap-poly").count(), 2)
+            self.assertEqual(page.locator("#gRfmap polygon[data-rf-room='studio'].st-occupied").count(), 1)
+            self.assertEqual(page.locator("#gRfmap polygon[data-rf-room='office'].st-quiet").count(), 1)
+            self.assertEqual(page.locator("#gRfmap text[data-rf-name='studio']").count(), 1)
+            # Non-goal guardrail: never overwrite user's localStorage layout from /api/rfmap
+            self.assertIsNone(page.evaluate("() => localStorage.getItem('amap_layout')"))
+            context.close()
+
+            # 2. Calibrated 10-room floorplan when browser layout matches custom rooms
+            now = time.time()
+            specs10 = _ten_room_specs()
+            fp10, cal10, _b10, obs10, soak10 = _build_custom_floorplan_fixture(specs10, active_idx=0)
+            write_json_atomic(self.tmpdir / "room_calibration.json", cal10)
+            state10 = RoomOccupancyScorer(floorplan=fp10, calibration=cal10).score(obs10, sample_ts=now - 1.0, now=now)
+            write_json_atomic(self.tmpdir / "occupancy_state.json", state10)
+            write_json_atomic(self.tmpdir / "latest_soak.json", soak10)
+            deck_server.invalidate_rfmap_cache()
+
+            custom_layout = {
+                "meta": {"name": "Custom 10-Room", "grid": 25, "planRev": 20261201},
+                "rooms": [
+                    {"id": rid, "name": name, "p": poly}
+                    for rid, name, poly in specs10
+                ],
+                "lights": [],
+            }
+            context2 = browser.new_context(viewport={"width": 1280, "height": 800})
+            page2 = context2.new_page()
+            page2.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+            page2.on("pageerror", lambda err: page_errors.append(str(err)))
+            page2.add_init_script(
+                "localStorage.setItem('amap_layout', " + json.dumps(json.dumps(custom_layout)) + ");"
+            )
+            page2.goto(f"http://127.0.0.1:{self.port}/map/?kiosk=1", wait_until="domcontentloaded")
+            page2.wait_for_selector("#bRfmap", timeout=10000)
+            page2.click("#bRfmap")
+            page2.wait_for_function(
+                "() => { var el = document.querySelector('#rfmapPanel'); return el && el.textContent.indexOf('OCCUPIED') !== -1; }",
+                timeout=10000,
+            )
+            panel_txt2 = page2.text_content("#rfmapPanel")
+            self.assertIn("OCCUPIED · ZONE 1", panel_txt2)
+            self.assertIn("10/10 ROOMS CALIBRATED", panel_txt2)
+            self.assertNotIn("differs from loaded map layout", panel_txt2)
+            self.assertEqual(page2.locator("#gRfmap polygon.rfmap-poly").count(), 10)
+            self.assertEqual(page2.locator("#gRfmap polygon[data-rf-room='zone_1'].st-occupied").count(), 1)
+            self.assertEqual(page2.locator("#gRfmap polygon.rfmap-poly.st-quiet").count(), 9)
+            context2.close()
             browser.close()
 
         self.assertEqual(console_errors, [], f"Unexpected console errors: {console_errors}")
