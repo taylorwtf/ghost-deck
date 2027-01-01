@@ -4035,7 +4035,7 @@ def wifi_rows(n=24, conn=None, node_id=None):
                 pass
 
 USB_FRESH_WINDOW = 900.0
-CAPTURE_EXTS = (".pcap", ".dlf")
+CAPTURE_EXTS = (".pcap", ".dlf", ".dlf.active")
 
 
 def _scan_dir_entries(d):

@@ -5,7 +5,7 @@
 # an opt-in read-only loopback fanout tap (LTE_DIAG_TAP_PORT), runs qcsuper --tcp
 # unix:... into a size-capped ring, and publishes lte_state.json for the deck.
 # No simulated data: state reflects reality.
-import collections, contextlib, fcntl, json, os, queue, re, select, signal, socket, struct, subprocess, sys, threading, time
+import collections, contextlib, fcntl, json, os, queue, re, select, signal, socket, stat, struct, subprocess, sys, threading, time
 
 _DECK_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _DECK_DIR not in sys.path:
@@ -22,6 +22,7 @@ SIDE = "/data/adb/edge-core/rf_state.json"   # root-only telephony sidecar (abse
 QCS = "/root/deck/lte/qcsuper"
 CAP_BYTES = 250 * 1024 * 1024    # no microSD => 250 MB hard cap (rf_capabilities)
 ROTATE_S = 600
+ACTIVE_DLF_SUFFIX = ".dlf.active"
 SOCK_DIR = "/run/lte_watch"
 SOCK_PATH = os.path.join(SOCK_DIR, "diag.sock")
 ALLOWED_UID = 0
@@ -617,12 +618,57 @@ def ring_bytes():
             pass
     return tot
 
+def _finalize_active_dlf(active_path, final_path=None):
+    if final_path is None:
+        if not active_path.endswith(ACTIVE_DLF_SUFFIX):
+            return False
+        final_path = active_path[:-len(".active")]
+    try:
+        os.replace(active_path, final_path)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError as e:
+        log("failed to finalize active DLF %s -> %s: %s" % (active_path, final_path, e))
+        return False
+
+def promote_orphan_active_dlfs(ring_dir=None):
+    target_dir = RING if ring_dir is None else ring_dir
+    promoted = []
+    try:
+        names = sorted(os.listdir(target_dir))
+    except OSError:
+        return promoted
+    for name in names:
+        if not name.endswith(ACTIVE_DLF_SUFFIX):
+            continue
+        src = os.path.join(target_dir, name)
+        dst = os.path.join(target_dir, name[:-len(".active")])
+        try:
+            st_l = os.lstat(src)
+            if not stat.S_ISREG(st_l.st_mode):
+                continue
+        except OSError:
+            continue
+        if _finalize_active_dlf(src, dst):
+            promoted.append(dst)
+    if promoted:
+        log("promoted %d orphaned active DLF file(s)" % len(promoted))
+    return promoted
+
 def trim_ring(st, state_lock=None):
     while ring_bytes() > CAP_BYTES:
         files = sorted(os.listdir(RING))
         if not files:
             break
-        os.unlink(os.path.join(RING, files[0]))
+        finalized = [f for f in files if not f.endswith(ACTIVE_DLF_SUFFIX)]
+        victim = finalized[0] if finalized else files[0]
+        try:
+            os.unlink(os.path.join(RING, victim))
+        except FileNotFoundError:
+            continue
+        except OSError:
+            break
         with _lock_ctx(state_lock):
             st["ring_trimmed"] = st.get("ring_trimmed", 0) + 1
 
@@ -667,20 +713,26 @@ def _run_capture_window(cmd, timeout_s, cwd=None, stop_event=None):
 
 def capture_loop(fd, st, stop_event=None, state_lock=None):
     os.makedirs(RING, exist_ok=True)
+    promote_orphan_active_dlfs()
     seq = 0
     while stop_event is None or not stop_event.is_set():
         seq += 1
         ts = time.strftime("%Y%m%d_%H%M%S")
         pcap = os.path.join(RING, "cap_%s.pcap" % ts)
+        dlf_final = pcap + ".dlf"
+        dlf_active = dlf_final + ".active"
         cmd = [sys.executable, "qcsuper.py", "--tcp", "unix:" + SOCK_PATH,
-               "--pcap-dump", pcap, "--dlf-dump", pcap + ".dlf"]
+               "--pcap-dump", pcap, "--dlf-dump", dlf_active]
         with _lock_ctx(state_lock):
             st["capture_cmd"] = " ".join(cmd)
         t0 = time.time()
         try:
-            rotated = _run_capture_window(cmd, ROTATE_S, stop_event=stop_event)
-            with _lock_ctx(state_lock):
-                st["last_rotation"] = ts + " (rotated)" if rotated else ts
+            try:
+                rotated = _run_capture_window(cmd, ROTATE_S, stop_event=stop_event)
+                with _lock_ctx(state_lock):
+                    st["last_rotation"] = ts + " (rotated)" if rotated else ts
+            finally:
+                _finalize_active_dlf(dlf_active, dlf_final)
         except Exception as e:
             with _lock_ctx(state_lock):
                 st["capture_error"] = str(e)
@@ -706,6 +758,7 @@ def capture_loop(fd, st, stop_event=None, state_lock=None):
 
 def main():
     os.makedirs(RING, exist_ok=True)
+    promote_orphan_active_dlfs()
     state_lock = threading.Lock()
     st = {"started": time.strftime("%FT%T%z"), "status": "INIT", "bytes": 0,
           "sim": sim_state(), "diag_open": False}
