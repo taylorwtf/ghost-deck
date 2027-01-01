@@ -104,8 +104,8 @@ things — never bare `kill` / `pgrep`.
 | `rndis_keep.py` / `rndis_keep.sh` | USB RNDIS (`rndis0`) link and IPv4 (`10.77.77.2/24`) keepalive across USB re-enumeration storms (`flock`-guarded). |
 | `talk_ptt.py` | Push-to-talk. |
 | `usb_pull.py` | Pulls ring captures off a tethered host into the deck. |
-| `deck_supervisor.py` / `deck_cycle.py` | Lifecycle management and tiered battery load shedding (`<15%` sleeps screen & force-stops `com.local.deckkiosk`; `<8%` stops `lte_decode.py`, `modem_log.py`, `gnss_log.py`, `talk_ptt.py`; `>=22%` restores both). Shed state lives strictly in memory so reboots re-evaluate live battery capacity from `/sys/class/power_supply/battery/capacity` (bind-mounted by `boot/99-deck.sh`, configurable via `DECK_BATTERY_CAPACITY_PATH`). |
-| `deck_watchdog.sh` | Emergency shell fallback supervisor — relaunches missing daemons and kiosk every 20 s. Note: tiered battery load shedding requires `deck_supervisor.py`. |
+| `deck_supervisor.py` / `deck_cycle.py` | Lifecycle management and tiered battery load shedding (`<15%` sleeps screen & force-stops `com.local.deckkiosk`; `<8%` stops `lte_decode.py`, `modem_log.py`, `gnss_log.py`, `talk_ptt.py`; `>=22%` restores both). Honors host-side `boot/power-governor.sh` trusted `shed_ui` and `shed_daemons` flags from `/data/adb/edge-core/power-state` (bind-mounted read-only into the chroot by `boot/99-deck.sh`, configurable via `DECK_POWER_STATE_DIR`) as well as live battery capacity from `/sys/class/power_supply/battery/capacity` (`DECK_BATTERY_CAPACITY_PATH`). |
+| `deck_watchdog.sh` | Emergency shell fallback supervisor — relaunches missing daemons and kiosk every 20 s while honoring trusted `shed_ui` and `shed_daemons` flags from `/data/adb/edge-core/power-state` (`POWER_STATE_DIR`). |
 | `rfdb_fleet.py` | Multi-node `rf.db` provenance schema migration and fleet helpers (`tb-x704v`, `i9-com3`, etc.). |
 | `state_io.py` | Stdlib-only atomic JSON state writer (PID-qualified temp + `fsync` + `os.replace`) and size-bounded rotating JSONL writer. |
 | `trusted_io.py` | Shell-to-root trust-boundary validator for root-owned `rf_state.json` sidecar reads. |
@@ -191,6 +191,8 @@ boot/99-deck.sh          ->  /data/adb/service.d/99-deck.sh
                              (chmod 755)
 boot/bcb_hygiene.sh      ->  /data/adb/bcb_hygiene.sh
                              (chown 0:0, chmod 700)
+boot/power-governor.sh   ->  /data/adb/edge-core/power-governor.sh
+                             (chown 0:0, chmod 700)
 boot/stage2-service.sh   ->  stage2 module service.sh
 ```
 
@@ -268,6 +270,7 @@ ls -la /root/deck/logs/pstore/
 │   ├── bcb_hygiene.sh                # one-shot BCB inspection + clear
 │   ├── flash-modem.sh                # host fastboot modem wrapper + verifier
 │   ├── 99-deck.sh                    # service.d hook: mounts + PIL + watchdog
+│   ├── power-governor.sh             # host battery governor + shed flags
 │   ├── stage2-service.sh             # stage2 module: waits for deck + capture
 │   ├── restore-adb-keys.sh           # overlay.d post-fs-data: restores keys
 │   ├── patch-boot-adb-keys.sh        # host magiskboot helper for adbkey.pub

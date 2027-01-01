@@ -887,12 +887,17 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
             boot_99 = fh.read()
         self.assertNotIn("/data/adb/sentinel-core/power-governor.sh", boot_99)
         self.assertNotIn("/data/adb/sentinel-core/power-governor.log", boot_99)
-        self.assertNotIn("power-governor.sh", boot_99)
         self.assertNotIn("sentinel-core", boot_99)
-        self.assertFalse(
-            os.path.exists(os.path.join(REPO_ROOT, "boot", "power-governor.sh")),
-            "boot/power-governor.sh should be retired",
+        gov_path = os.path.join(REPO_ROOT, "boot", "power-governor.sh")
+        self.assertTrue(
+            os.path.exists(gov_path),
+            "hardened boot/power-governor.sh should exist",
         )
+        with open(gov_path, "r", encoding="utf-8") as fh:
+            gov_src = fh.read()
+        self.assertNotIn("sentinel-core", gov_src)
+        self.assertNotIn("kiosk-watch.sh", gov_src)
+        self.assertIn("/data/adb/edge-core", gov_src)
 
     def test_read_battery_capacity_valid_and_invalid(self):
         self._set_capacity("73\n")
@@ -1968,6 +1973,205 @@ class TestDeckSupervisorSensorDaemon(unittest.TestCase):
 
         self.assertFalse(shed_state["shed_daemons"])
         self.assertIn(["/usr/bin/python3", "-u", self.sensor_script], spawned)
+
+
+class TestTrustedPowerStateShedFlags(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.uid = os.getuid()
+        self.deck = os.path.join(self.tmpdir.name, "deck")
+        self.log_dir = os.path.join(self.deck, "logs")
+        self.log_path = os.path.join(self.log_dir, "deck.log")
+        self.kmsg_path = os.path.join(self.tmpdir.name, "kmsg")
+        with open(self.kmsg_path, "w", encoding="utf-8"):
+            pass
+        self.proc_root = os.path.join(self.tmpdir.name, "proc")
+        self.cap_path = os.path.join(self.tmpdir.name, "battery_capacity")
+        with open(self.cap_path, "w", encoding="utf-8") as fh:
+            fh.write("80\n")
+        self.power_state_dir = os.path.join(self.tmpdir.name, "power-state")
+        os.makedirs(self.log_dir, mode=0o700)
+        os.chmod(self.deck, 0o700)
+        os.chmod(self.log_dir, 0o700)
+        os.makedirs(self.proc_root, mode=0o700)
+        os.makedirs(self.power_state_dir, mode=0o700)
+        os.chmod(self.power_state_dir, 0o700)
+
+        for rel in deck_supervisor.CORE_DAEMON_REL:
+            _make_script(
+                os.path.join(self.deck, rel),
+                0o700,
+                content="#!/usr/bin/env python3\n",
+            )
+
+    def _populate_procs(self, exclude_rels=(), include_kiosk=True):
+        for entry in list(os.listdir(self.proc_root)):
+            pdir = os.path.join(self.proc_root, entry)
+            for fn in os.listdir(pdir):
+                os.unlink(os.path.join(pdir, fn))
+            os.rmdir(pdir)
+        procs = {}
+        for idx, rel in enumerate(deck_supervisor.CORE_DAEMON_REL, start=100):
+            if rel in exclude_rels:
+                continue
+            procs[str(idx)] = ["/usr/bin/python3", "-u", os.path.join(self.deck, rel)]
+        if include_kiosk:
+            procs["500"] = [deck_supervisor.KIOSK_PKG]
+        _make_fake_proc(self.proc_root, procs)
+
+    def _run_once(self, refusal_state, power_state_dir=None, expected_uid=None):
+        deck_supervisor.run_cycle(
+            deck_dir=self.deck,
+            log_path=self.log_path,
+            kmsg_path=self.kmsg_path,
+            proc_root=self.proc_root,
+            expected_uid=self.uid if expected_uid is None else expected_uid,
+            legacy_ble=os.path.join(self.tmpdir.name, "no_legacy.sh"),
+            refusal_state=refusal_state,
+            run_periodic=False,
+            kiosk_wait=0,
+            enable_wifi_motion_lab=False,
+            enable_sensor_daemon=False,
+            battery_capacity_path=self.cap_path,
+            shed_state={},
+            power_state_dir=self.power_state_dir if power_state_dir is None else power_state_dir,
+        )
+
+    def test_trusted_shed_ui_skips_kiosk_but_supervises_core_daemons(self):
+        flag = os.path.join(self.power_state_dir, "shed_ui")
+        _make_script(flag, 0o600, content="cap=12\n")
+        self._populate_procs(exclude_rels=("deck_server.py",), include_kiosk=False)
+
+        spawned = []
+        calls = []
+
+        def fake_popen(cmd, **kwargs):
+            spawned.append(cmd)
+            m = mock.MagicMock()
+            m.pid = 7000 + len(spawned)
+            return m
+
+        with mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen), \
+             mock.patch.object(deck_supervisor.subprocess, "call", side_effect=lambda cmd, **kw: calls.append(cmd) or 0):
+            self._run_once({})
+
+        self.assertEqual(calls, [], "trusted shed_ui must suppress kiosk relaunch")
+        self.assertEqual(
+            spawned,
+            [["/usr/bin/python3", "-u", os.path.join(self.deck, "deck_server.py")]],
+        )
+
+    def test_trusted_shed_daemons_skips_four_daemons_and_keeps_core_supervised(self):
+        flag = os.path.join(self.power_state_dir, "shed_daemons")
+        _make_script(flag, 0o600, content="cap=6\n")
+        dead = list(deck_supervisor.HOST_SHED_DAEMON_REL) + ["deck_server.py", "rf_collector.py"]
+        self._populate_procs(exclude_rels=dead, include_kiosk=True)
+
+        spawned = []
+
+        def fake_popen(cmd, **kwargs):
+            spawned.append(cmd)
+            m = mock.MagicMock()
+            m.pid = 7100 + len(spawned)
+            return m
+
+        with mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen), \
+             mock.patch.object(deck_supervisor.subprocess, "call", return_value=0):
+            self._run_once({})
+
+        spawned_paths = {cmd[2] for cmd in spawned}
+        self.assertIn(os.path.join(self.deck, "deck_server.py"), spawned_paths)
+        self.assertIn(os.path.join(self.deck, "rf_collector.py"), spawned_paths)
+        for rel in deck_supervisor.HOST_SHED_DAEMON_REL:
+            self.assertNotIn(
+                os.path.join(self.deck, rel),
+                spawned_paths,
+                "trusted shed_daemons must skip %s" % rel,
+            )
+
+    def test_untrusted_symlinked_and_writable_flags_ignored_and_logged_once(self):
+        real_target = os.path.join(self.tmpdir.name, "real_flag")
+        _make_script(real_target, 0o600, content="cap=5\n")
+        sym_ui = os.path.join(self.power_state_dir, "shed_ui")
+        os.symlink(real_target, sym_ui)
+        writable_daemons = os.path.join(self.power_state_dir, "shed_daemons")
+        _make_script(writable_daemons, 0o666, content="cap=5\n")
+
+        self._populate_procs(exclude_rels=("lte_decode.py",), include_kiosk=False)
+        refusal_state = {}
+
+        spawned = []
+        calls = []
+
+        def fake_popen(cmd, **kwargs):
+            spawned.append(cmd)
+            m = mock.MagicMock()
+            m.pid = 7200 + len(spawned)
+            return m
+
+        with mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen), \
+             mock.patch.object(deck_supervisor.subprocess, "call", side_effect=lambda cmd, **kw: calls.append(cmd) or 0):
+            self._run_once(refusal_state)
+            self._run_once(refusal_state)
+
+        self.assertTrue(
+            any("am" in c[0] and "start" in c for c in calls),
+            "symlinked shed_ui must be ignored so kiosk still relaunches",
+        )
+        self.assertTrue(
+            any(cmd[2].endswith("lte_decode.py") for cmd in spawned),
+            "world-writable shed_daemons must be ignored so lte_decode.py still relaunches",
+        )
+        with open(self.log_path, "r", encoding="utf-8") as fh:
+            log_text = fh.read()
+        self.assertEqual(
+            log_text.count("REFUSED %s:" % sym_ui),
+            1,
+            "symlinked shed_ui refusal should be logged once",
+        )
+        self.assertEqual(
+            log_text.count("REFUSED %s:" % writable_daemons),
+            1,
+            "world-writable shed_daemons refusal should be logged once",
+        )
+
+    def test_symlinked_or_wrong_uid_power_state_dir_ignored_and_logged_once(self):
+        sym_dir = os.path.join(self.tmpdir.name, "sym_power_state")
+        os.symlink(self.power_state_dir, sym_dir)
+        _make_script(os.path.join(self.power_state_dir, "shed_ui"), 0o600, content="cap=10\n")
+
+        refusal_state = {}
+        logs = []
+        ui1, dm1 = deck_supervisor.read_trusted_shed_flags(
+            power_state_dir=sym_dir,
+            expected_uid=self.uid,
+            refusal_state=refusal_state,
+            log_fn=logs.append,
+        )
+        ui2, dm2 = deck_supervisor.read_trusted_shed_flags(
+            power_state_dir=sym_dir,
+            expected_uid=self.uid,
+            refusal_state=refusal_state,
+            log_fn=logs.append,
+        )
+        self.assertEqual((ui1, dm1), (False, False))
+        self.assertEqual((ui2, dm2), (False, False))
+        self.assertEqual(len(logs), 1)
+        self.assertIn("symlink", logs[0])
+
+        if self.uid != 0:
+            refusal_uid = {}
+            uid_logs = []
+            ui3, dm3 = deck_supervisor.read_trusted_shed_flags(
+                power_state_dir=self.power_state_dir,
+                expected_uid=0,
+                refusal_state=refusal_uid,
+                log_fn=uid_logs.append,
+            )
+            self.assertEqual((ui3, dm3), (False, False))
+            self.assertEqual(len(uid_logs), 1)
+            self.assertIn("expected 0", uid_logs[0])
 
 
 if __name__ == "__main__":

@@ -35,6 +35,11 @@ USB_PULL_AUTH_DIR="${USB_PULL_AUTH_DIR:-}"
 USB_PULL_TOKEN_FILE="${USB_PULL_TOKEN_FILE:-}"
 USB_PULL_LEGACY_TOKEN_FILE="${USB_PULL_LEGACY_TOKEN_FILE:-}"
 USB_PULL_AUTH_DST="${USB_PULL_AUTH_DST:-}"
+POWER_GOVERNOR_SCRIPT="${POWER_GOVERNOR_SCRIPT:-}"
+POWER_GOVERNOR_LOG="${POWER_GOVERNOR_LOG:-}"
+POWER_GOVERNOR_EXPECTED_UID="${POWER_GOVERNOR_EXPECTED_UID:-0}"
+POWER_STATE_DIR="${POWER_STATE_DIR:-}"
+POWER_STATE_DST="${POWER_STATE_DST:-}"
 BCB_HELPER="${BCB_HELPER:-/data/adb/bcb_hygiene.sh}"
 BCB_EXPECTED_UID="${BCB_EXPECTED_UID:-0}"
 WIFI_SOCKETS_VENDOR_SRC="${WIFI_SOCKETS_VENDOR_SRC:-/data/vendor/wifi/wpa/sockets}"
@@ -1487,6 +1492,100 @@ mount_usb_pull_auth_ro() {
   return 0
 }
 
+mount_power_state_ro() {
+  _mps_uid="${1:-${POWER_GOVERNOR_EXPECTED_UID:-0}}"
+  _mps_edge="${EDGE_CORE_DIR:-/data/adb/edge-core}"
+  _mps_src="${POWER_STATE_DIR:-$_mps_edge/power-state}"
+  _mps_dst="${POWER_STATE_DST:-$CH/data/adb/edge-core/power-state}"
+  MOUNT_ERR=""
+
+  if [ -L "$_mps_src" ]; then
+    TRUST_ERR="power-state source $_mps_src is a symlink"
+    boot_log "[BOOT] WARN optional mount refused: $TRUST_ERR"
+    return 1
+  fi
+
+  _mps_src_parent=$(dirname "$_mps_src")
+  if [ -L "$_mps_src_parent" ]; then
+    TRUST_ERR="power-state source parent $_mps_src_parent is a symlink"
+    boot_log "[BOOT] WARN optional mount refused: $TRUST_ERR"
+    return 1
+  fi
+
+  if [ ! -e "$_mps_src" ]; then
+    if [ -e "$_mps_src_parent" ]; then
+      if ! verify_trusted_dir "$_mps_src_parent" "$_mps_uid"; then
+        boot_log "[BOOT] WARN optional mount refused: power-state source parent $_mps_src_parent ($TRUST_ERR)"
+        return 1
+      fi
+    fi
+    (
+      umask 077
+      mkdir -p "$_mps_src" && chmod 700 "$_mps_src"
+    ) 2>/dev/null || true
+    if [ "$(id -u 2>/dev/null || echo 1)" = "0" ] && [ -d "$_mps_src" ] && [ ! -L "$_mps_src" ]; then
+      chown 0:0 "$_mps_src" 2>/dev/null || true
+    fi
+  fi
+
+  if ! verify_trusted_dir "$_mps_src" "$_mps_uid"; then
+    boot_log "[BOOT] WARN optional mount refused: power-state source $_mps_src ($TRUST_ERR)"
+    return 1
+  fi
+
+  if ! _check_mount_target_not_symlink "$CH" "$_mps_dst"; then
+    boot_log "[BOOT] WARN optional mount refused: power-state target $_mps_dst ($TRUST_ERR)"
+    return 1
+  fi
+
+  if [ -e "$_mps_dst" ]; then
+    if ! verify_trusted_dir "$_mps_dst" "$_mps_uid"; then
+      boot_log "[BOOT] WARN optional mount refused: power-state target $_mps_dst ($TRUST_ERR)"
+      return 1
+    fi
+  else
+    _prep_mkdir_err=$(
+      umask 077
+      mkdir -p "$_mps_dst" 2>&1
+    )
+    _prep_mkdir_rc=$?
+    if [ "$_prep_mkdir_rc" -ne 0 ]; then
+      _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
+      MOUNT_ERR="failed to create $_mps_dst (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+      boot_log "[BOOT] WARN optional mount degraded: $MOUNT_ERR"
+      return 1
+    fi
+    chmod 700 "$_mps_dst" 2>/dev/null || true
+    if [ "$(id -u 2>/dev/null || echo 1)" = "0" ]; then
+      chown 0:0 "$_mps_dst" 2>/dev/null || true
+    fi
+    if ! verify_trusted_dir "$_mps_dst" "$_mps_uid"; then
+      boot_log "[BOOT] WARN optional mount refused: power-state target $_mps_dst ($TRUST_ERR)"
+      return 1
+    fi
+  fi
+
+  if is_mounted "$_mps_dst" && _is_mounted_ro "$_mps_dst"; then
+    return 0
+  fi
+
+  if ! is_mounted "$_mps_dst"; then
+    mount_with_retry "$_mps_dst" optional -o bind "$_mps_src" "$_mps_dst" || return 1
+  fi
+
+  _mps_ro_err=$(mount -o remount,ro,bind "$_mps_dst" 2>&1)
+  _mps_ro_rc=$?
+  if [ "$_mps_ro_rc" -ne 0 ] || { [ -r "${PROC_MOUNTS:-/proc/mounts}" ] && ! _is_mounted_ro "$_mps_dst"; }; then
+    _mps_ro_err=$(printf '%s' "$_mps_ro_err" | tr '\r\n' '  ')
+    MOUNT_ERR="failed to remount $_mps_dst read-only (rc=$_mps_ro_rc: ${_mps_ro_err:-mount not read-only in ${PROC_MOUNTS:-/proc/mounts}})"
+    boot_log "[BOOT] WARN optional mount refused: $MOUNT_ERR; unmounting fail-closed"
+    umount "$_mps_dst" 2>/dev/null || true
+    return 1
+  fi
+
+  return 0
+}
+
 # Mount with bounded exponential backoff, stderr capture, boot_log diagnostics,
 # and post-mount /proc/mounts verification.
 # Usage: mount_with_retry <target> <required|optional> <mount-args...>
@@ -1813,6 +1912,9 @@ prep() {
   # 9. Dedicated USB pull auth token directory bind mount (optional, read-only in chroot)
   mount_usb_pull_auth_ro "${BOOT_HEALTH_EXPECTED_UID:-0}" || true
 
+  # 10. Host power-governor shared shed-state directory bind mount (optional, read-only in chroot)
+  mount_power_state_ro "${POWER_GOVERNOR_EXPECTED_UID:-0}" || true
+
   MOUNT_ERR=""
   return 0
 }
@@ -1833,6 +1935,55 @@ run_bcb_hygiene_once() {
     boot_log "[BOOT] bcb_hygiene.sh exited with rc=$_rc"
   fi
   return "$_rc"
+}
+
+# --- host-side battery power governor (trust-gated, rotated log, /dev/kmsg refusal) ---
+launch_power_governor() {
+  _lpg_uid="${1:-${POWER_GOVERNOR_EXPECTED_UID:-0}}"
+  _lpg_edge="${EDGE_CORE_DIR:-/data/adb/edge-core}"
+  _lpg_script="${POWER_GOVERNOR_SCRIPT:-$_lpg_edge/power-governor.sh}"
+  _lpg_log="${POWER_GOVERNOR_LOG:-$_lpg_edge/power-governor.log}"
+  _lpg_state="${POWER_STATE_DIR:-$_lpg_edge/power-state}"
+
+  if ! verify_trusted_script "$_lpg_script" "$_lpg_uid"; then
+    boot_log "[BOOT] REFUSED power-governor.sh: $TRUST_ERR"
+    return 1
+  fi
+
+  if ! verify_trusted_log "$_lpg_log" "$_lpg_uid"; then
+    boot_log "[BOOT] REFUSED power-governor.sh log: $TRUST_ERR"
+    return 1
+  fi
+
+  rotate_log "$_lpg_log" "$LOG_MAX_BYTES" "$LOG_MAX_BACKUPS"
+
+  if pgrep -f "$_lpg_script" >/dev/null 2>&1; then
+    return 0
+  fi
+
+  _lpg_sh="${POWER_GOVERNOR_SHELL:-/system/bin/sh}"
+  if [ ! -x "$_lpg_sh" ]; then
+    _lpg_sh="sh"
+  fi
+
+  if [ ! -e "$_lpg_log" ]; then
+    ( umask 077 && : >> "$_lpg_log" ) 2>/dev/null || {
+      boot_log "[BOOT] REFUSED power-governor.sh: failed to create log $_lpg_log"
+      return 1
+    }
+  fi
+
+  EDGE_CORE_DIR="$_lpg_edge" \
+    POWER_STATE_DIR="$_lpg_state" \
+    LOG="$_lpg_log" \
+    CH="$CH" \
+    KMSG="$KMSG" \
+    EXPECTED_UID="$_lpg_uid" \
+    LOG_MAX_BYTES="$LOG_MAX_BYTES" \
+    LOG_MAX_BACKUPS="$LOG_MAX_BACKUPS" \
+    setsid "$_lpg_sh" "$_lpg_script" >> "$_lpg_log" 2>&1 </dev/null &
+  boot_log "[BOOT] power-governor.sh launched ($_lpg_script)"
+  return 0
 }
 
 stop_chroot_daemons() {
@@ -1963,6 +2114,9 @@ main_loop() {
   # Run BCB inspection/clearing once per boot in the background so waiting for
   # sys.boot_completed=1 never delays chroot mounts, deck_supervisor.py, or sshd.
   run_bcb_hygiene_once >/dev/null </dev/null &
+
+  # Start host-side battery power governor (trust-gated; continues working even if chroot fails).
+  launch_power_governor "${POWER_GOVERNOR_EXPECTED_UID:-0}" || true
 
   sync 2>/dev/null || true
 
