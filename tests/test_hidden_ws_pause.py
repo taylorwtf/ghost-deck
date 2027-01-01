@@ -864,7 +864,7 @@ class TestHiddenWsPauseE2E(unittest.TestCase):
                 }
                 """
             )
-            self.assertEqual(poll1["linkText"], "HTTP POLL")
+            self.assertEqual(poll1["linkText"], "POLL LIVE")
             self.assertEqual(poll1["renderCount"], 1)
             self.assertEqual(poll1["saveCacheCount"], 1)
             self.assertEqual(poll1["fleetDiag"], "DIAG_LIVE_VIA_USB")
@@ -1177,7 +1177,7 @@ class TestHiddenWsPauseE2E(unittest.TestCase):
                 }
                 """
             )
-            self.assertEqual(ribbon_after_boot, "HTTP POLL")
+            self.assertEqual(ribbon_after_boot, "POLL LIVE")
             page.screenshot(path="/tmp/ghost_deck_ws_timeout_fallback.png")
 
             # 2. Stalled 10th-tick /ws upgrade probe during active polling -> recovers directly to poll()
