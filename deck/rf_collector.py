@@ -44,6 +44,14 @@ SIDE = "/data/adb/edge-core/rf_state.json"
 OUT = "/data/adb/edge-core/deck_state.json"
 OUI = "/root/deck/oui.txt"
 SCAN_S, POLL_S = 15, 5
+PASSIVE_SCAN_S = 120
+BATTERY_CAPACITY_PATH = os.environ.get(
+    "DECK_BATTERY_CAPACITY_PATH", "/sys/class/power_supply/battery/capacity"
+)
+BATTERY_PASSIVE_ENTER_PCT = 15
+BATTERY_PASSIVE_EXIT_PCT = 22
+WIFI_SCAN_MODE_ACTIVE = "active"
+WIFI_SCAN_MODE_PASSIVE = "passive_low_battery"
 PRUNE_INTERVAL_S = 3600
 RETENTION_S = 7 * 86400
 PRUNE_BATCH = 10000
@@ -97,6 +105,43 @@ TABLE_MIN_RECENCY_S = {
 LAZY_LTE_TABLES = ("phy", "sib1", "mib", "paging", "ring_manifest")
 
 def log(*a): print("[collector]", *a, flush=True)
+
+
+def read_battery_capacity(path=None):
+    """Read battery capacity percentage (0-100) from sysfs; return None on missing/invalid input."""
+    target = (
+        os.environ.get("DECK_BATTERY_CAPACITY_PATH", BATTERY_CAPACITY_PATH)
+        if path is None
+        else path
+    )
+    if not target:
+        return None
+    try:
+        with open(target, "r", encoding="utf-8") as fh:
+            raw = fh.read().strip()
+    except OSError:
+        return None
+    if not raw or not raw.isascii() or not raw.isdigit():
+        return None
+    cap = int(raw)
+    if cap < 0 or cap > 100:
+        return None
+    return cap
+
+
+def evaluate_low_battery_passive(is_passive, path=None):
+    """Evaluate low-battery passive Wi-Fi mode with in-memory hysteresis (<15% enter, >=22% exit).
+
+    Fails safe to False (active 15s scan mode) when battery capacity is missing or invalid.
+    """
+    cap = read_battery_capacity(path=path)
+    if cap is None:
+        return False
+    if cap < BATTERY_PASSIVE_ENTER_PCT:
+        return True
+    if cap >= BATTERY_PASSIVE_EXIT_PCT:
+        return False
+    return bool(is_passive)
 
 def _table_has_key_pk(conn, table):
     rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
@@ -507,12 +552,17 @@ def wifiscan_poll(db, oui, st):
             return True
     return False
 
-def wifi_poll(db, oui, st):
+def wifi_poll(db, oui, st, passive=None):
     global _LAST_DUMPSYS_DISCONNECTED
+    if passive is None:
+        passive = st.get("wifi_scan_mode") == WIFI_SCAN_MODE_PASSIVE
     if wifiscan_poll(db, oui, st):
         return
     r = wpa("SCAN_RESULTS")
     if r.startswith("ERR") or "FAIL" in r or not r.strip():
+        if passive:
+            st["wifi"] = "STANDBY_CTRL_" + r[:20]
+            return
         _LAST_DUMPSYS_DISCONNECTED = False
         raw_rows = dumpsys_bss()
         rows = [
@@ -804,12 +854,20 @@ def main():
     db = db_init()
     oui = load_oui()
     st = {"ts": None, "sources": {}}
-    threading.Thread(target=lambda: wpa("SCAN"), daemon=True).start()
+    low_battery_passive = evaluate_low_battery_passive(False)
+    if not low_battery_passive:
+        threading.Thread(target=lambda: wpa("SCAN"), daemon=True).start()
     last_prune = None
     while True:
         t0 = time.monotonic()
+        low_battery_passive = evaluate_low_battery_passive(low_battery_passive)
         try:
-            st = {"ts": time.strftime("%FT%T%z")}
+            st = {
+                "ts": time.strftime("%FT%T%z"),
+                "wifi_scan_mode": (
+                    WIFI_SCAN_MODE_PASSIVE if low_battery_passive else WIFI_SCAN_MODE_ACTIVE
+                ),
+            }
             wifi_poll(db, oui, st)
             usb_poll(db, st)
             lte_poll(db, st)
@@ -823,7 +881,8 @@ def main():
             with open(tmp, "w") as f:
                 json.dump(st, f)
             os.replace(tmp, OUT)
-            wpa("SCAN")
+            if not low_battery_passive:
+                wpa("SCAN")
         except Exception as e:
             try:
                 db.rollback()
@@ -831,8 +890,9 @@ def main():
                 pass
             log("loop error:", e)
         finally:
+            interval_s = PASSIVE_SCAN_S if low_battery_passive else SCAN_S
             elapsed = time.monotonic() - t0
-            time.sleep(min(SCAN_S, max(1, SCAN_S - elapsed)))
+            time.sleep(min(interval_s, max(1, interval_s - elapsed)))
 
 if __name__ == "__main__":
     main()
