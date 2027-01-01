@@ -732,13 +732,14 @@ class TestHudWaterfallBrowser(unittest.TestCase):
             boxes_a = res["scenA"]["boxes"]
             self.assertEqual(len(tags_a), 6, f"Expected 6 callouts, got {tags_a}")
             self.assertIn("[LOCK] WATCHED_AP", tags_a)
-            self.assertIn("[LOCK] HOVERED_AP", tags_a)
-            # Non-hot callouts must paint before hot [LOCK] callouts
-            hot_flags_a = [t.startswith("[LOCK]") for t in tags_a]
+            self.assertIn("HOVERED_AP", tags_a)
+            self.assertNotIn("[LOCK] HOVERED_AP", tags_a)
+            # Non-hot callouts must paint before hot (hovered / watched [LOCK]) callouts
+            hot_flags_a = [t.startswith("[LOCK]") or t == "HOVERED_AP" for t in tags_a]
             first_hot_idx = hot_flags_a.index(True)
             self.assertTrue(
                 all(hot_flags_a[first_hot_idx:]),
-                f"Expected all [LOCK] callouts painted after non-hot callouts, got {tags_a}",
+                f"Expected all hot callouts painted after non-hot callouts, got {tags_a}",
             )
             self.assertEqual(len(boxes_a), 6)
             self.assertEqual(
@@ -747,17 +748,18 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                 "HUD_PEAKS must remain strictly sorted by descending sig",
             )
 
-            # Scenario B assertions: HUD_HOVER takes slot 1, 5 strongest watched take slots 2..6
+            # Scenario B assertions: HUD_HOVER takes slot 1 (plain label, no [LOCK]), 5 strongest watched take slots 2..6
             tags_b = res["scenB"]["tags"]
             self.assertEqual(len(tags_b), 6, f"Expected 6 callouts, got {tags_b}")
-            self.assertIn("[LOCK] HOVER_WIN", tags_b)
+            self.assertIn("HOVER_WIN", tags_b)
+            self.assertNotIn("[LOCK] HOVER_WIN", tags_b)
             for idx in range(1, 6):
                 self.assertIn(f"[LOCK] W_{idx}", tags_b)
             self.assertNotIn("[LOCK] W_6", tags_b)
             self.assertNotIn("[LOCK] W_7", tags_b)
             self.assertEqual(
                 tags_b[0],
-                "[LOCK] HOVER_WIN",
+                "HOVER_WIN",
                 f"Hovered target should take first hot slot in priority order, got {tags_b}",
             )
 
@@ -765,7 +767,8 @@ class TestHudWaterfallBrowser(unittest.TestCase):
             tags_c = res["scenC"]["tags"]
             self.assertEqual(len(tags_c), 6)
             self.assertIn("[LOCK] <hidden>", tags_c)
-            self.assertIn("[LOCK] ", tags_c)
+            self.assertIn("", tags_c)
+            self.assertNotIn("[LOCK] ", tags_c)
 
             # Scenario D assertions: adjacent hot boxes separate via altFlip without overlap
             boxes_d = res["scenD"]["boxes"]
