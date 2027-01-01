@@ -11,6 +11,10 @@ LOG_ROTATE_LOCK_STALE_SECS="${LOG_ROTATE_LOCK_STALE_SECS:-30}"
 LOG_ROTATE_LOCK_WAIT_SECS="${LOG_ROTATE_LOCK_WAIT_SECS:-5}"
 INPUT_DEVICES="${INPUT_DEVICES:-/proc/bus/input/devices}"
 INPUT_DEV_DIR="${INPUT_DEV_DIR:-/dev/input}"
+ANDROID_SYSTEM_BIN="${ANDROID_SYSTEM_BIN:-/system/bin}"
+AM_BIN="${AM_BIN:-/system/bin/am}"
+KIOSK_PKG="${KIOSK_PKG:-com.local.deckkiosk}"
+KIOSK_ACTIVITY="${KIOSK_ACTIVITY:-com.local.deckkiosk/.MainActivity}"
 FILES="deck_server rf_collector rf_watchdog lte/lte_watch lte_decode usb_pull modem_log gnss_log talk_ptt"
 TRUST_ERR=""
 
@@ -633,6 +637,32 @@ sensor_daemon_enabled() {
   has_evdev_sensors "$_devfile" "$_devdir"
 }
 
+launch_kiosk() {
+  _lk_uid="${1:-0}"
+  _lk_wait="${2:-2}"
+  case ":${PATH:-}:" in
+    *":${ANDROID_SYSTEM_BIN}:"*) _lk_path="$PATH" ;;
+    *) _lk_path="${ANDROID_SYSTEM_BIN}${PATH:+:$PATH}" ;;
+  esac
+  _lk_err=$(PATH="$_lk_path" "$AM_BIN" start -n "$KIOSK_ACTIVITY" 2>&1 >/dev/null)
+  _lk_rc=$?
+  if [ "$_lk_rc" -ne 0 ]; then
+    _lk_err=$(printf '%s' "$_lk_err" | tr '\r\n\t' '   ' | sed 's/  */ /g; s/^ //; s/ $//' | cut -c1-240)
+    if [ -n "$_lk_err" ]; then
+      log_msg "[SUP] REFUSED $AM_BIN: kiosk launch failed: exit $_lk_rc: $_lk_err" "$_lk_uid"
+    else
+      log_msg "[SUP] REFUSED $AM_BIN: kiosk launch failed: exit $_lk_rc" "$_lk_uid"
+    fi
+    return "$_lk_rc"
+  fi
+  if [ -n "$_lk_wait" ] && [ "$_lk_wait" != "0" ]; then
+    sleep "$_lk_wait"
+  fi
+  _lk_pid=$(pgrep -f "$KIOSK_PKG" 2>/dev/null | head -1)
+  log_msg "[SUP] kiosk check relaunch pid=$_lk_pid" "$_lk_uid"
+  return 0
+}
+
 main_loop() {
   if ! prepare_log_dir; then
     kmsg_log "[SUP] WARNING: log dir $LOG_DIR untrusted: $TRUST_ERR"
@@ -689,10 +719,8 @@ main_loop() {
       fi
     fi
 
-    if ! pgrep -f com.local.deckkiosk >/dev/null 2>&1; then
-      /system/bin/am start -n com.local.deckkiosk/.MainActivity >/dev/null 2>&1
-      sleep 2
-      log_msg "[SUP] kiosk check relaunch pid=$(pgrep -f com.local.deckkiosk | head -1)"
+    if ! pgrep -f "$KIOSK_PKG" >/dev/null 2>&1; then
+      launch_kiosk 0 2 || true
     fi
     sleep 20
   done
