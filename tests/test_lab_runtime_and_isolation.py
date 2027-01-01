@@ -28,6 +28,7 @@ from deck.lab import (
     acoustic_probe,
     gates as lab_gates,
     gnss_probe,
+    graduation_runner,
     lte_phy_tap,
     modem_ctrl_probe,
     rtl_sdr,
@@ -1848,6 +1849,7 @@ class TestLabPathAuditAndDirectExecution(unittest.TestCase):
             REPO_ROOT / "deck" / "lab" / "sensor_probe" / "fusion_daemon.py",
             REPO_ROOT / "deck" / "lab" / "rtl_sdr" / "capture.py",
             REPO_ROOT / "deck" / "lab" / "gnss_probe" / "gates.py",
+            REPO_ROOT / "deck" / "lab" / "graduation_runner.py",
             REPO_ROOT / "deck" / "lab" / "rtl_sdr" / "gates.py",
             REPO_ROOT / "deck" / "lab" / "vault_sentinel" / "gates.py",
         ]
@@ -3052,6 +3054,319 @@ class TestLabStructuralDriftGuard(unittest.TestCase):
         )
         self.assertEqual(len(jsonl_violations), 1)
         self.assertIn("unbounded open", jsonl_violations[0])
+
+
+class TestGraduationRunnerCLI(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="lab_graduation_runner_test_")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    @staticmethod
+    def _passing_soak_payload() -> dict:
+        return {
+            "status": "PASS",
+            "elapsed_sec": 1205.0,
+            "duration_nominal_sec": 1200.0,
+            "peak_total_rss_mb": 195.0,
+            "new_oom_events": [],
+            "production_restarts": 0,
+        }
+
+    @staticmethod
+    def _populate_rtl_sdr_passing(out_dir: Path) -> None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        runtime.write_json_atomic(
+            out_dir / "latest_probe.json",
+            {
+                "overall_status": "PASS",
+                "power_mode": "powered_hub",
+                "checks": {
+                    "dev_bus_usb_permissions": {"status": "PASS"},
+                    "rtl_test": {
+                        "status": "PASS",
+                        "elapsed_sec": 62.0,
+                        "early_exit": False,
+                        "metrics": {
+                            "total_lost_bytes": 0,
+                            "sample_loss_pct": 0.0,
+                            "tuner": "R820T",
+                            "ppm_offset": 1.0,
+                        },
+                    },
+                    "otg_vbus": {
+                        "status": "PASS",
+                        "usb_reset_detected": False,
+                        "dmesg_accessible": True,
+                        "new_dmesg_usb_warning_count": 0,
+                        "new_dmesg_usb_warnings": [],
+                    },
+                    "rss_budget": {
+                        "status": "PASS",
+                        "peak_total_rss_mb": 140.0,
+                        "budget_mb": 350.0,
+                    },
+                },
+            },
+        )
+        (out_dir / "capture_01.jsonl").write_text(
+            json.dumps(
+                {
+                    "mode": "ism433",
+                    "source": "rtl_433",
+                    "frame": {"model": "Acurite-Tower", "temperature_C": 21.5},
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        runtime.write_json_atomic(
+            out_dir / "latest_soak.json",
+            TestGraduationRunnerCLI._passing_soak_payload(),
+        )
+
+    def _populate_five_registry_modules_passing(self, root: Path) -> None:
+        soak = self._passing_soak_payload()
+
+        # 1. acoustic_probe
+        ap_dir = root / "acoustic_probe"
+        ap_dir.mkdir(parents=True, exist_ok=True)
+        runtime.write_json_atomic(ap_dir / "lab_acoustic.json", {"status": "OK"})
+        runtime.write_json_atomic(
+            ap_dir / "verification_report.json",
+            {"status": "PASS", "passed": True, "synthetic_records": 0},
+        )
+        runtime.write_json_atomic(ap_dir / "latest_soak.json", soak)
+
+        # 2. chronometer
+        ch_dir = root / "chronometer"
+        ch_dir.mkdir(parents=True, exist_ok=True)
+        runtime.write_json_atomic(
+            ch_dir / "capabilities.json",
+            {"can_discipline": True, "can_bind_privileged_ntp": False},
+        )
+        runtime.write_json_atomic(
+            ch_dir / "verification_report.json",
+            {"status": "PASS", "passed": True},
+        )
+        runtime.write_json_atomic(ch_dir / "latest_soak.json", soak)
+
+        # 3. optical_probe
+        op_dir = root / "optical_probe"
+        op_dir.mkdir(parents=True, exist_ok=True)
+        runtime.write_json_atomic(
+            op_dir / "capability_report.json",
+            {"stage": "A", "status": "READY", "reason": "DIRECT_V4L2_AVAILABLE"},
+        )
+        runtime.write_json_atomic(
+            op_dir / "verification_report.json",
+            {"status": "PASS", "passed": True},
+        )
+        runtime.write_json_atomic(op_dir / "latest_soak.json", soak)
+
+        # 4. sensor_probe
+        sp_dir = root / "sensor_probe"
+        sp_dir.mkdir(parents=True, exist_ok=True)
+        runtime.write_json_atomic(
+            sp_dir / "probe_report.json",
+            {
+                "sensors": {
+                    "accel": {"status": "READY"},
+                    "gyro": {"status": "READY"},
+                    "mag": {"status": "READY"},
+                    "baro": {"status": "STANDBY_NO_HARDWARE"},
+                }
+            },
+        )
+        runtime.write_json_atomic(
+            sp_dir / "verification_report.json",
+            {"passed": True, "tick_count": 120},
+        )
+        runtime.write_json_atomic(sp_dir / "latest_soak.json", soak)
+
+        # 5. ultrasonic_modem
+        um_dir = root / "ultrasonic_modem"
+        um_dir.mkdir(parents=True, exist_ok=True)
+        runtime.write_json_atomic(
+            um_dir / "hf_sweep_report.json",
+            {
+                "status": "OK",
+                "stage1_graduation_gates": {
+                    "stage_1_passband_above_18khz": {"status": "PASS"},
+                    "stage_1_duplex_characterization": {"status": "PASS"},
+                },
+            },
+        )
+        runtime.write_json_atomic(
+            um_dir / "verification_report.json",
+            {"status": "PASS", "passed": True},
+        )
+        runtime.write_json_atomic(um_dir / "latest_soak.json", soak)
+
+    def test_registry_declares_all_seven_moonshot_modules(self) -> None:
+        expected = {
+            "acoustic_probe",
+            "chronometer",
+            "optical_probe",
+            "rtl_sdr",
+            "sensor_probe",
+            "ultrasonic_modem",
+            "vault_sentinel",
+        }
+        self.assertEqual(set(graduation_runner.MODULE_REGISTRY.keys()), expected)
+        self.assertEqual(len(graduation_runner.MOONSHOT_MODULES), 7)
+
+        for name, spec in graduation_runner.MODULE_REGISTRY.items():
+            self.assertEqual(spec.name, name)
+            self.assertTrue(spec.preflight_report)
+            self.assertTrue(spec.verification_report)
+            self.assertTrue(spec.soak_report)
+            self.assertTrue(spec.production_targets)
+
+        self.assertIsNotNone(graduation_runner.MODULE_REGISTRY["rtl_sdr"].delegate)
+        self.assertIsNotNone(graduation_runner.MODULE_REGISTRY["vault_sentinel"].delegate)
+
+    def test_cli_all_json_empty_temp_dirs_reports_pending_and_blocked(self) -> None:
+        root = Path(self.tmpdir) / "empty_artifacts"
+        for name in graduation_runner.MOONSHOT_MODULES:
+            (root / name).mkdir(parents=True, exist_ok=True)
+
+        buf = io.StringIO()
+        with (
+            mock.patch("socket.socket", side_effect=AssertionError("network call forbidden")),
+            mock.patch(
+                "socket.create_connection",
+                side_effect=AssertionError("network call forbidden"),
+            ),
+            contextlib.redirect_stdout(buf),
+        ):
+            rc = graduation_runner.main(
+                ["--all", "--json", "--artifacts-root", str(root)]
+            )
+
+        self.assertEqual(rc, 1)
+        payload = json.loads(buf.getvalue())
+        self.assertFalse(payload["graduation_ready"])
+        self.assertEqual(payload["total_modules"], 7)
+        self.assertEqual(payload["ready_modules"], 0)
+        self.assertEqual(payload["blocked_modules"], 7)
+        self.assertEqual(set(payload["modules"].keys()), set(graduation_runner.MOONSHOT_MODULES))
+
+        for name, mod_report in payload["modules"].items():
+            self.assertEqual(mod_report["module"], name)
+            self.assertFalse(mod_report["graduation_ready"])
+            self.assertEqual(len(mod_report["gates"]), 4)
+            self.assertEqual(
+                [g["status"] for g in mod_report["gates"]],
+                ["PENDING", "PENDING", "PENDING", "BLOCKED"],
+            )
+            self.assertEqual(
+                mod_report["delegated"], name in ("rtl_sdr", "vault_sentinel")
+            )
+
+    def test_cli_all_json_passing_artifacts_across_all_seven_modules(self) -> None:
+        root = Path(self.tmpdir) / "passing_artifacts"
+        self._populate_five_registry_modules_passing(root)
+        self._populate_rtl_sdr_passing(root / "rtl_sdr")
+        (root / "vault_sentinel").mkdir(parents=True, exist_ok=True)
+
+        vault_passing_report = lab_gates.assemble_gate_report(
+            root / "vault_sentinel",
+            [
+                {"gate": 1, "name": "preflight_and_tamper_detection", "status": "PASS", "reason": "ok"},
+                {"gate": 2, "name": "soak_20m_cpu_rss_teardown", "status": "PASS", "reason": "ok"},
+                {"gate": 3, "name": "offline_vault_verification", "status": "PASS", "reason": "ok"},
+            ],
+            gate4_name="production_promotion",
+            ready_reason="vault_sentinel ready",
+            targets=["deck/lte_decode.py"],
+        )
+
+        orig_vault_spec = graduation_runner.MODULE_REGISTRY["vault_sentinel"]
+        patched_vault_spec = graduation_runner.ModuleGateSpec(
+            **{
+                **orig_vault_spec.__dict__,
+                "delegate": mock.Mock(return_value=vault_passing_report),
+            }
+        )
+        patched_registry = dict(graduation_runner.MODULE_REGISTRY)
+        patched_registry["vault_sentinel"] = patched_vault_spec
+
+        buf = io.StringIO()
+        with (
+            mock.patch.dict(graduation_runner.MODULE_REGISTRY, patched_registry, clear=True),
+            mock.patch("socket.socket", side_effect=AssertionError("network call forbidden")),
+            contextlib.redirect_stdout(buf),
+        ):
+            rc = graduation_runner.main(
+                ["--all", "--json", "--artifacts-root", str(root)]
+            )
+
+        self.assertEqual(rc, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertTrue(payload["graduation_ready"])
+        self.assertEqual(payload["total_modules"], 7)
+        self.assertEqual(payload["ready_modules"], 7)
+        self.assertEqual(payload["blocked_modules"], 0)
+        for name, mod_report in payload["modules"].items():
+            self.assertTrue(mod_report["graduation_ready"], f"{name} unexpectedly blocked: {mod_report}")
+            self.assertEqual(
+                [g["status"] for g in mod_report["gates"]],
+                ["PASS", "PASS", "PASS", "READY"],
+            )
+        patched_vault_spec.delegate.assert_called_once_with(out_dir=root / "vault_sentinel")
+
+    def test_cli_single_module_faults_standby_and_arg_validation(self) -> None:
+        # 1. Single delegated module (--module rtl_sdr --out-dir ... --json)
+        rtl_dir = Path(self.tmpdir) / "single_rtl"
+        self._populate_rtl_sdr_passing(rtl_dir)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = graduation_runner.main(
+                ["--module", "rtl_sdr", "--out-dir", str(rtl_dir), "--json"]
+            )
+        self.assertEqual(rc, 0)
+        rtl_report = json.loads(buf.getvalue())
+        self.assertEqual(rtl_report["module"], "rtl_sdr")
+        self.assertTrue(rtl_report["delegated"])
+        self.assertTrue(rtl_report["graduation_ready"])
+
+        # 2. Standby preflight -> PENDING, synthetic verification -> FAIL, corrupt soak -> FAIL
+        op_dir = Path(self.tmpdir) / "fault_optical"
+        op_dir.mkdir(parents=True, exist_ok=True)
+        runtime.write_json_atomic(
+            op_dir / "capability_report.json",
+            {"status": "STANDBY_NO_CAMERA_NODES", "reason": "no /dev/video*"},
+        )
+        runtime.write_json_atomic(
+            op_dir / "verification_report.json",
+            {"status": "PASS", "passed": True, "synthetic_records": 3},
+        )
+        (op_dir / "latest_soak.json").write_text("{corrupt", encoding="utf-8")
+
+        buf2 = io.StringIO()
+        with contextlib.redirect_stdout(buf2):
+            rc2 = graduation_runner.main(
+                ["--module", "optical_probe", "--out-dir", str(op_dir), "--json"]
+            )
+        self.assertEqual(rc2, 1)
+        op_report = json.loads(buf2.getvalue())
+        self.assertFalse(op_report["graduation_ready"])
+        self.assertEqual(
+            [g["status"] for g in op_report["gates"]],
+            ["PENDING", "FAIL", "FAIL", "BLOCKED"],
+        )
+
+        # 3. Invalid CLI argument combinations exit non-zero via argparse
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as ctx_none:
+                graduation_runner.main(["--json"])
+            self.assertNotEqual(ctx_none.exception.code, 0)
+
+            with self.assertRaises(SystemExit) as ctx_combo:
+                graduation_runner.main(["--all", "--out-dir", str(op_dir)])
+            self.assertNotEqual(ctx_combo.exception.code, 0)
 
 
 if __name__ == "__main__":
