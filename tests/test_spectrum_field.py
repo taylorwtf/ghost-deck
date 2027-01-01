@@ -215,7 +215,7 @@ class TestFieldBundleRssiAndLte(unittest.TestCase):
             "INSERT INTO wifi VALUES (?,?,?,?,?,?,?,?,?)",
             (bssid, "SentinelCheckAP", 6, 2437, -94, "WPA2", "Test", now - 7200, now),
         )
-        rssi_values = list(range(-110, -29))  # -110..-30 inclusive (81 values)
+        rssi_values = list(range(-109, -29))  # -109..-30 inclusive (80 values; ASCII 34..113)
         # Place each RSSI value in its own minute bucket, leaving gaps for sentinel checks.
         base_ts = now - 60 * 300
         for idx, rssi in enumerate(rssi_values):
@@ -224,13 +224,13 @@ class TestFieldBundleRssiAndLte(unittest.TestCase):
                 "INSERT INTO rssi_hist VALUES (?,?,?)",
                 ("w:" + bssid, ts, rssi),
             )
-        # Extreme outliers to verify clamping into ASCII 33..126 (never ASCII 32).
+        # Extreme outliers to verify clamping into ASCII 34..126 (never ASCII 32 empty or 33 unmeasured sentinel).
         bssid_ext = "aa:bb:cc:dd:ee:ff"
         conn.execute(
             "INSERT INTO wifi VALUES (?,?,?,?,?,?,?,?,?)",
             (bssid_ext, "OutlierAP", 36, 5180, -40, "WPA2", "Test", now - 7200, now),
         )
-        for idx, rssi in enumerate((-200, -150, -94, 0, 20)):
+        for idx, rssi in enumerate((-200, -150, -110, -94, 0, 20)):
             conn.execute(
                 "INSERT INTO rssi_hist VALUES (?,?,?)",
                 ("w:" + bssid_ext, base_ts + idx * 60, rssi),
@@ -250,7 +250,7 @@ class TestFieldBundleRssiAndLte(unittest.TestCase):
         self.assertEqual(
             len(decoded),
             len(rssi_values),
-            "All 81 RSSI samples (-110..-30 dBm including -94) must be preserved",
+            "All 80 RSSI samples (-109..-30 dBm including -94) must be preserved",
         )
         self.assertEqual(sorted(decoded), rssi_values)
         self.assertIn(-94, decoded)
@@ -258,15 +258,73 @@ class TestFieldBundleRssiAndLte(unittest.TestCase):
         self.assertEqual(chr(-94 + 143), "1")
         self.assertIn("1", row)
 
-        # Outlier clamping check: all encoded valid samples stay in ASCII 33..126.
+        # Outlier clamping check: all encoded measured samples stay in ASCII 34..126.
         ext_row = by_key["w:" + bssid_ext]["row"]
         ext_codes = [ord(ch) for ch in ext_row if ord(ch) != 32]
-        self.assertEqual(len(ext_codes), 5)
+        self.assertEqual(len(ext_codes), 6)
         for code in ext_codes:
-            self.assertGreaterEqual(code, 33)
+            self.assertGreaterEqual(code, 34)
             self.assertLessEqual(code, 126)
-        self.assertEqual(ext_codes[0], 33)  # -200 clamped to 33
+        self.assertEqual(ext_codes[0], 34)  # -200 clamped to 34
+        self.assertEqual(ext_codes[1], 34)  # -150 clamped to 34
+        self.assertEqual(ext_codes[2], 34)  # -110 clamped to 34 (ASCII 33 reserved for unmeasured sentinel)
         self.assertEqual(ext_codes[-1], 126)  # +20 clamped to 126
+
+    def test_field_bundle_lte_rsrp_rssi_fallback_and_unmeasured_sentinel(self):
+        conn = _create_field_db(self.db_path)
+        now = time.time()
+        base_t = now - 600 + 20
+        for step in range(4):
+            ts = base_t + step * 120
+            # Include two sightings in the same minute for PCI 20 to test strongest-per-minute selection
+            conn.execute(
+                "INSERT INTO cells VALUES (?,?,?)",
+                (
+                    ts,
+                    "READY",
+                    json.dumps(
+                        [
+                            {"pci": 10, "earfcn": 5180, "rsrp": -115},  # Weak measured -> clamped to ASCII 34
+                            {"pci": 20, "earfcn": 1950, "rsrp": -95},   # Weaker sighting in same minute
+                            {"pci": 30, "earfcn": 900, "rsrp": None, "rssi": -78},  # RSSI fallback -> ASCII 65
+                            {"pci": 40, "earfcn": 66786, "rsrp": None},  # Unmeasured -> reserved ASCII 33 ('!')
+                        ]
+                    ),
+                ),
+            )
+            conn.execute(
+                "INSERT INTO cells VALUES (?,?,?)",
+                (
+                    ts + 10,
+                    "READY",
+                    json.dumps(
+                        [
+                            {"pci": 20, "earfcn": 1950, "rsrp": -70},  # Strongest in bucket -> ASCII 73 ('I')
+                            {"pci": 40, "earfcn": 66786},  # Still unmeasured -> ASCII 33
+                        ]
+                    ),
+                ),
+            )
+        conn.commit()
+        conn.close()
+
+        bundle = deck_server.field_bundle()
+        self.assertEqual(set(bundle.keys()), {"t0", "t1", "mins", "keys", "evts", "watch"})
+        by_key = {item["k"]: item for item in bundle["keys"]}
+
+        codes_weak = [ord(ch) for ch in by_key["L:10:5180"]["row"] if ch != " "]
+        codes_strong = [ord(ch) for ch in by_key["L:20:1950"]["row"] if ch != " "]
+        codes_rssi = [ord(ch) for ch in by_key["L:30:900"]["row"] if ch != " "]
+        codes_none = [ord(ch) for ch in by_key["L:40:66786"]["row"] if ch != " "]
+
+        self.assertEqual(codes_weak, [34, 34, 34, 34])
+        self.assertEqual(codes_strong, [73, 73, 73, 73])
+        self.assertEqual(codes_rssi, [65, 65, 65, 65])
+        self.assertEqual(codes_none, [33, 33, 33, 33])
+        # Verify measured weak cell never collides with unmeasured sentinel
+        self.assertNotIn(33, codes_weak)
+        self.assertNotIn(ord(chr(-45 + 143)), codes_weak)
+        self.assertNotIn(ord(chr(-45 + 143)), codes_none)
 
     def test_field_bundle_includes_all_lte_bands_and_skips_unknown(self):
         conn = _create_field_db(self.db_path)
@@ -929,6 +987,11 @@ class TestIndexHtmlSpectrumField(unittest.TestCase):
         self.assertIn("charCodeAt(mi+1)===32", self.field_js)
         self.assertIn("charCodeAt(qq)!==32", self.field_js)
         self.assertIn("v=cc-143", self.field_js)
+        self.assertIn("cc===33", self.field_js)
+        self.assertIn("FPRES_RA", self.field_js)
+        self.assertIn("gy0=(yy-2.3)|0,gy1=(yy-1.2)|0", self.field_js)
+        self.assertNotIn("gy0=(yy+1.2)|0", self.field_js)
+        self.assertIn("UNMEASURED LTE (PRESENCE ONLY)", self.html)
 
     def test_fseg_covers_sub_2400_lte_contiguously_and_uses_fseg_length(self):
         m = re.search(r"var FSEG=(\[\[.*?\]\]);", self.field_js)
@@ -5457,6 +5520,141 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
             self.assertEqual(res["bottomTexts"], 0)
             self.assertEqual(res["bottomPillRects"], 0)
 
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+        finally:
+            page.close()
+
+    def test_lte_sentinel_neutral_color_distinct_rsrp_upward_fade_and_click(self):
+        now = int(time.time())
+        mins = 1440
+        # Weak LTE (-115 dBm -> clamped to ASCII 34 '"'), Strong LTE (-70 dBm -> ASCII 73 'I'),
+        # Unmeasured LTE (None -> reserved ASCII 33 '!').
+        row_weak = " " * 300 + chr(34) * 500 + " " * 640
+        row_strong = " " * 300 + chr(73) * 500 + " " * 640
+        row_unmeas = " " * 300 + chr(33) * 500 + " " * 640
+        field_data = {
+            "t0": now - mins * 60,
+            "t1": now,
+            "mins": mins,
+            "keys": [
+                {
+                    "k": "L:10:5180",
+                    "ck": "c:10",
+                    "kind": "lte",
+                    "mhz": 746.0,
+                    "label": "PCI 10 WEAK",
+                    "row": row_weak,
+                },
+                {
+                    "k": "L:20:1950",
+                    "ck": "c:20",
+                    "kind": "lte",
+                    "mhz": 1805.0,
+                    "label": "PCI 20 STRONG",
+                    "row": row_strong,
+                },
+                {
+                    "k": "L:40:66786",
+                    "ck": "c:40",
+                    "kind": "lte",
+                    "mhz": 2145.0,
+                    "label": "PCI 40 SIMLESS",
+                    "row": row_unmeas,
+                },
+                {
+                    "k": "L:77:5110",
+                    "ck": "c:77",
+                    "kind": "lte",
+                    "mhz": 1200.0,
+                    "label": "LTE-FADE",
+                    "row": " " * 720 + chr(113) + " " * (mins - 721),
+                },
+            ],
+            "evts": [],
+            "watch": [],
+        }
+        page, errors = self._open_field_page(field_data)
+        try:
+            res = page.evaluate(
+                """() => {
+                    // Force hF = 600 to match acceptance criterion geometry exactly.
+                    FH = 600;
+                    var fc = document.getElementById('field');
+                    fc.height = 600;
+                    buildField();
+                    var ctx = FIMG.getContext('2d');
+                    function px(mhz, y) {
+                        var x = Math.round(fX(mhz));
+                        var d = ctx.getImageData(x, y, 1, 1).data;
+                        return [d[0], d[1], d[2], d[3]];
+                    }
+                    // Sample mid-streak (mi=550) for the three LTE towers
+                    var yMid = Math.round(fY(550));
+                    var cWeak = px(746.0, yMid);
+                    var cStrong = px(1805.0, yMid);
+                    var cUnmeas = px(2145.0, yMid);
+
+                    // Sample around mi=720 (yy = 299.79) for the LTE emitter ending at mi=720
+                    var lteFadeX = Math.round(fX(1200.0));
+                    var lteFadeRows = {};
+                    for (var lry = 295; lry <= 303; lry++) {
+                        var lpd = ctx.getImageData(lteFadeX, lry, 1, 1).data;
+                        lteFadeRows[lry] = [lpd[0], lpd[1], lpd[2]];
+                    }
+
+                    // Verify clicking unmeasured LTE streak opens its contact drawer
+                    var openedKey = null;
+                    var origOpen = openDrawer;
+                    openDrawer = function(k) { openedKey = k; };
+                    try {
+                        var rect = fc.getBoundingClientRect();
+                        var clickX = rect.left + (fX(2145.0) / FW) * rect.width;
+                        var clickY = rect.top + (yMid / FH) * rect.height;
+                        fc.onclick({clientX: clickX, clientY: clickY});
+                    } finally {
+                        openDrawer = origOpen;
+                    }
+
+                    return {
+                        cWeak: cWeak,
+                        cStrong: cStrong,
+                        cUnmeas: cUnmeas,
+                        lteFadeRows: lteFadeRows,
+                        openedKey: openedKey
+                    };
+                }"""
+            )
+
+            c_weak = res["cWeak"]
+            c_strong = res["cStrong"]
+            c_unmeas = res["cUnmeas"]
+
+            # Weak (-115 dBm -> cyan) vs Strong (-70 dBm -> purple/magenta): clearly distinct colors
+            self.assertGreater(c_weak[1], c_weak[0] + 15, f"Expected cyan-tinted weak LTE, got {c_weak}")
+            self.assertGreater(
+                c_strong[0],
+                c_weak[0] + 40,
+                f"Expected stronger red channel for -70 dBm vs -115 dBm: {c_strong} vs {c_weak}",
+            )
+
+            # Unmeasured sentinel ('!') renders in muted neutral slate (distinct from bg, cyan, and magenta)
+            self.assertGreater(c_unmeas[0], 40, f"Unmeasured LTE must be visible above bg, got {c_unmeas}")
+            self.assertLess(abs(c_unmeas[0] - c_unmeas[1]), 15, f"Unmeasured LTE must be neutral (R~G), got {c_unmeas}")
+            self.assertLess(abs(c_unmeas[2] - c_unmeas[0]), 30, f"Unmeasured LTE must be neutral (B~R), got {c_unmeas}")
+            self.assertNotEqual(c_unmeas[:3], c_weak[:3])
+            self.assertNotEqual(c_unmeas[:3], c_strong[:3])
+
+            # Upward fade tail check at hF=600, mins=1440, mi=720 (yy=299.79):
+            # LTE body is rows 298..299; fade tail writes into row 297 (above yy);
+            # older row 300 stays untouched 12h gridline FHGRID32 [26,31,44] and row 301 stays bg [5,7,15]
+            lte_rows = res["lteFadeRows"]
+            self.assertNotEqual(lte_rows["297"], [5, 7, 15], f"Expected upward fade tail at row 297, got {lte_rows}")
+            self.assertEqual(lte_rows["300"], [26, 31, 44], f"Older row 300 must remain untouched gridline, got {lte_rows}")
+            self.assertEqual(lte_rows["301"], [5, 7, 15], f"Older row 301 must remain untouched bg, got {lte_rows}")
+            self.assertEqual(lte_rows["296"], [5, 7, 15], f"Row 296 above fade tail must remain background, got {lte_rows}")
+
+            # Clicking unmeasured LTE streak opens its contact drawer
+            self.assertEqual(res["openedKey"], "L:40:66786")
             self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
         finally:
             page.close()

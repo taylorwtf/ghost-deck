@@ -5871,7 +5871,7 @@ def field_bundle():
         if len(d) < 3 or k not in mhz_map:
             continue
         row = "".join(
-            " " if m not in d else (chr(33) if d[m] is None else chr(max(33, min(126, int(d[m]) + 143))))
+            " " if m not in d else (chr(33) if d[m] is None else chr(max(34, min(126, int(d[m]) + 143))))
             for m in range(mins)
         )
         entry = {"k": k, "mhz": mhz_map[k], "label": labels.get(k, k),
