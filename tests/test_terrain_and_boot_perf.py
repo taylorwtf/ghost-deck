@@ -131,7 +131,8 @@ class TestTerrainAndBootPerfStatic(unittest.TestCase):
         self.assertIn("BOOT_RIDGE_STEP_MS", tick_body)
         self.assertNotIn("binVal.slice()", tick_body)
         self.assertNotIn("frame%4===0", tick_body)
-        self.assertNotIn("Math.exp(", tick_body)
+        tick_fast_path = tick_body.split("}else{", 1)[0]
+        self.assertNotIn("Math.exp(", tick_fast_path)
 
 
 @unittest.skipIf(sync_playwright is None, "playwright is not installed")

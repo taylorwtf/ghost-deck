@@ -7300,24 +7300,44 @@ var BOOT_RAF=0;
    var sBin=Math.round(su*(BINS-1));
    if(t>=0.42){var upTo=t<1.48?sBin:(BINS-1);for(var ab=0;ab<=upTo;ab++)binArmed[ab]=1;}
    // Compute target RF energy per bin from cached thermal noise + cached carrier skirts and integrate elapsed-time spring physics
-   if(EMIT!==bootEmitRef)rebuildBootCarrier();
-   var bsSeed=Math.floor(t*12);
-   if(bsSeed!==bootNoiseSeed){
-    bootNoiseSeed=bsSeed;
-    for(var nk=0;nk<BINS;nk++){var nh=Math.sin(nk*12.9898+bsSeed*78.233)*43758.5453;bootNoise[nk]=1.4+(nh-Math.floor(nh))*1.9;}
+   var _tgt;
+   if(typeof rebuildBootCarrier==="function"&&typeof bootCarrier!=="undefined"&&typeof bootNoise!=="undefined"&&typeof bootTarget!=="undefined"&&typeof bootEmitRef!=="undefined"){
+    if(EMIT!==bootEmitRef)rebuildBootCarrier();
+    var bsSeed=Math.floor(t*12);
+    if(bsSeed!==bootNoiseSeed){
+     bootNoiseSeed=bsSeed;
+     for(var nk=0;nk<BINS;nk++){var nh=Math.sin(nk*12.9898+bsSeed*78.233)*43758.5453;bootNoise[nk]=1.4+(nh-Math.floor(nh))*1.9;}
+    }
+    for(var k=0;k<BINS;k++){
+     if(binArmed[k]){var nv0=bootNoise[k],cv0=bootCarrier[k];bootTarget[k]=cv0>nv0?cv0:nv0;}
+     else{bootTarget[k]=0;}
+    }
+    _tgt=bootTarget;
+   }else{
+    _tgt=[];
+    var _bs=Math.floor(t*12);
+    for(var nk2=0;nk2<BINS;nk2++){
+     if(binArmed[nk2]){var nh2=Math.sin(nk2*12.9898+_bs*78.233)*43758.5453;_tgt[nk2]=1.4+(nh2-Math.floor(nh2))*1.9;}
+     else{_tgt[nk2]=0;}
+    }
+    for(var e=0;e<EMIT.length;e++){
+     var em=EMIT[e];if(!binArmed[em.bin])continue;
+     var eb=SPEC_PROJ.bandForBin(em.bin);
+     for(var dk=-5;dk<=5;dk++){
+      var bi2=em.bin+dk;if(bi2<eb.divStart||bi2>=eb.divEnd)continue;
+      var v=em.amp*Math.exp(-(dk*dk)/5.2);if(v>_tgt[bi2])_tgt[bi2]=v;
+     }
+    }
    }
-   for(var k=0;k<BINS;k++){
-    if(binArmed[k]){var nv0=bootNoise[k],cv0=bootCarrier[k];bootTarget[k]=cv0>nv0?cv0:nv0;}
-    else{bootTarget[k]=0;}
-   }
-   var rawDt=bootLastTs?Math.max(0,(nowMs-bootLastTs)*0.001):0;
+   var _prevTs=(typeof bootLastTs==="number")?bootLastTs:(tick._lastTs||0);
+   var rawDt=_prevTs?Math.max(0,(nowMs-_prevTs)*0.001):0;
    var dt=Math.min(0.1,rawDt);
-   bootLastTs=nowMs;
+   if(typeof bootLastTs==="number"){bootLastTs=nowMs;}else{tick._lastTs=nowMs;}
    if(dt>0){
     var maxSubDt=0.0167,steps=Math.min(8,Math.ceil(dt/maxSubDt)),subDt=dt/steps,stiff=210,damp=17;
     for(var st=0;st<steps;st++){
      for(var sb=0;sb<BINS;sb++){
-      var acc=(bootTarget[sb]-binVal[sb])*stiff-binVel[sb]*damp;
+      var acc=(_tgt[sb]-binVal[sb])*stiff-binVel[sb]*damp;
       binVel[sb]+=acc*subDt;
       var nv1=binVal[sb]+binVel[sb]*subDt;
       binVal[sb]=nv1>0?nv1:0;
@@ -7329,14 +7349,18 @@ var BOOT_RAF=0;
     if(binVal[pb]>binPeak[pb])binPeak[pb]=binVal[pb];
     else binPeak[pb]=Math.max(binVal[pb],binPeak[pb]-pkDecay);
    }
-   bootRidgeAcc=Math.min(BOOT_RIDGE_STEP_MS*4,bootRidgeAcc+dt*1000);
-   while(bootRidgeAcc>=BOOT_RIDGE_STEP_MS){
-    bootRidgeAcc-=BOOT_RIDGE_STEP_MS;
-    var _bsl=HIST_R.length>=HIST_SLICES?HIST_R.pop():(hasF32?new Float32Array(BINS):new Array(BINS));
+   var _ridgeStep=(typeof BOOT_RIDGE_STEP_MS==="number"&&BOOT_RIDGE_STEP_MS>0)?BOOT_RIDGE_STEP_MS:(1000/15);
+   var _ridgeAcc=(typeof bootRidgeAcc==="number")?bootRidgeAcc:(tick._ridgeAcc||0);
+   _ridgeAcc=Math.min(_ridgeStep*4,_ridgeAcc+dt*1000);
+   var _useF32=(typeof hasF32==="boolean")?hasF32:(typeof Float32Array==="function");
+   while(_ridgeAcc>=_ridgeStep){
+    _ridgeAcc-=_ridgeStep;
+    var _bsl=HIST_R.length>=HIST_SLICES?HIST_R.pop():(_useF32?new Float32Array(BINS):new Array(BINS));
     if(_bsl.set&&binVal.length===_bsl.length){_bsl.set(binVal);}else{for(var bi5=0;bi5<BINS;bi5++)_bsl[bi5]=binVal[bi5];}
     HIST_R.unshift(_bsl);
     while(HIST_R.length>HIST_SLICES)HIST_R.pop();
    }
+   if(typeof bootRidgeAcc==="number"){bootRidgeAcc=_ridgeAcc;}else{tick._ridgeAcc=_ridgeAcc;}
    // Background: solid pure black until tail of spatial morph (fades out cleanly over HUD)
    x.setTransform(1,0,0,1,0,0);
    x.clearRect(0,0,cv.width,cv.height);
