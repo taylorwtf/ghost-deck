@@ -161,6 +161,40 @@ class TestHistBundleDownsamplingAndEvents(unittest.TestCase):
         parsed = json.loads(json.dumps(out))
         self.assertEqual(set(parsed.keys()), {"phy", "cellcounts", "events"})
 
+    def test_hist_bundle_filters_null_non_numeric_and_non_finite_phy_rows(self):
+        now_ts = time.time()
+        for label, valid_count in (("small", 5), ("downsampled", 450)):
+            with self.subTest(case=label):
+                db_path = os.path.join(self.tmpdir, f"rf_invalid_{label}.db")
+                conn = sqlite3.connect(db_path)
+                conn.execute("CREATE TABLE phy (ts REAL, rssi REAL)")
+                conn.execute("CREATE TABLE cells (ts REAL, sim TEXT, data TEXT)")
+                t0 = now_ts - 3600.0
+                for i in range(valid_count):
+                    conn.execute("INSERT INTO phy VALUES (?, ?)", (t0 + i * 5.0, -90 + (i % 15)))
+                # Inject invalid NULL, non-numeric, and non-finite rows
+                conn.execute("INSERT INTO phy VALUES (?, ?)", (t0 + 1.0, None))
+                conn.execute("INSERT INTO phy VALUES (?, ?)", (None, -70))
+                conn.execute("INSERT INTO phy VALUES (?, ?)", (t0 + 2.0, "bad"))
+                conn.execute("INSERT INTO phy VALUES (?, ?)", ("bad_ts", -71))
+                conn.execute("INSERT INTO phy VALUES (?, ?)", (t0 + 3.0, float("inf")))
+                conn.execute("INSERT INTO phy VALUES (?, ?)", (t0 + 4.0, -float("inf")))
+                conn.execute("INSERT INTO phy VALUES (?, ?)", (float("inf"), -72))
+                conn.commit()
+                conn.close()
+
+                deck_server.RFDB = db_path
+                out = deck_server.hist_bundle()
+                phy = out["phy"]
+                self.assertEqual(len(phy), min(valid_count, 400))
+                for ts, rssi in phy:
+                    self.assertIsInstance(ts, int)
+                    self.assertIsInstance(rssi, (int, float))
+                    self.assertNotIsInstance(rssi, bool)
+                    self.assertTrue(-100 <= rssi <= -70)
+                # Strict JSON serialization (no NaN/Infinity) must succeed
+                json.dumps(out, allow_nan=False)
+
     def test_hist_bundle_uneven_density_sparse_hours_and_fade_preservation(self):
         now_ts = time.time()
         db_path = os.path.join(self.tmpdir, "rf_uneven.db")

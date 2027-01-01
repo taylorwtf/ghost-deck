@@ -220,9 +220,38 @@ LOG_RRC_OTA = 0xB0C0
 LOG_PHY_SERING = 0xB112          # 212-byte serving/PHY measurement log
 PHY_RSSI_OFF = 17                # i8 antenna-level RX level, dBm (field-verified range -127..-75)
 PHY_F = "/data/adb/edge-core/phy_rssi.json"
+PHY_QC_OFFSET_MAX_S = 3600.0     # reject modem clock offsets beyond +/-1h when aligning live PHY pts
 QC_EPOCH = 315964800             # 1980-01-06 00:00:00 UTC (GPS epoch)
 GPS_UTC_LEAP_SECONDS = 18        # GPS - UTC leap seconds since 2017-01-01 (offline default)
 ENV_GPS_UTC_LEAP_SECONDS = "DECK_GPS_UTC_LEAP_SECONDS"
+
+
+def _sanitize_qc_offset(raw_offset, max_abs_s=PHY_QC_OFFSET_MAX_S):
+    """Return a finite numeric qc_offset within [-max_abs_s, max_abs_s], else 0.0."""
+    if isinstance(raw_offset, bool) or not isinstance(raw_offset, (int, float)):
+        return 0.0
+    if not math.isfinite(raw_offset) or abs(raw_offset) > max_abs_s:
+        return 0.0
+    return float(raw_offset)
+
+
+def _build_phy_pts(tail, qc_offset=None, max_abs_s=PHY_QC_OFFSET_MAX_S):
+    """Build system-epoch [ts, rssi] pairs from decoded PHY samples."""
+    offset = _sanitize_qc_offset(qc_offset, max_abs_s=max_abs_s)
+    pts = []
+    for sample in tail:
+        t, v = sample[0], sample[1]
+        if (
+            isinstance(t, bool)
+            or not isinstance(t, (int, float))
+            or not math.isfinite(t)
+            or isinstance(v, bool)
+            or not isinstance(v, (int, float))
+            or not math.isfinite(v)
+        ):
+            continue
+        pts.append([round(t - offset, 3), v])
+    return pts
 
 
 def get_gps_utc_leap_seconds():
@@ -937,11 +966,13 @@ def _decode_once_locked():
                 if nid == local_node or local_node not in phy_samples_by_node:
                     sidecar_samples = node_samples
             if sidecar_samples:
+                qc_offset = None
                 try:
                     leap_s = get_gps_utc_leap_seconds()
-                    st["qc_offset"] = round(
+                    qc_offset = round(
                         sidecar_samples[-1][0] - os.path.getmtime(
                             os.path.join(RING, sorted(os.listdir(RING))[-1])), 1)
+                    st["qc_offset"] = qc_offset
                     st["qc_timescale"] = "utc"
                     st["qc_leap_seconds"] = leap_s
                 except Exception:
@@ -949,9 +980,16 @@ def _decode_once_locked():
                 try:
                     sidecar_step = max(1, len(sidecar_samples) // 240)
                     tail = sidecar_samples[::sidecar_step][-180:]
-                    atomic_write_json(PHY_F, {"ts": time.time(), "vals": [v for _, v, _ in tail],
-                                              "last_rssi": sidecar_samples[-1][1],
-                                              "n": len(sidecar_samples)})
+                    eff_offset = qc_offset if qc_offset is not None else (
+                        st.get("qc_offset") if st.get("qc_timescale") == "utc" else None
+                    )
+                    atomic_write_json(PHY_F, {
+                        "ts": time.time(),
+                        "vals": [v for _, v, _ in tail],
+                        "pts": _build_phy_pts(tail, qc_offset=eff_offset),
+                        "last_rssi": sidecar_samples[-1][1],
+                        "n": len(sidecar_samples),
+                    })
                 except Exception:
                     pass
         mib_total = sum(len(v) for v in mibs_by_node.values())

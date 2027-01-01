@@ -1260,6 +1260,66 @@ class TestQcTimestampAndChoiceDecoding(unittest.TestCase):
             self.assertEqual(sample.stratum, MODEM_QC_STRATUM)
             self.assertAlmostEqual(sample.offset_s, 0.0, delta=0.1)
 
+    def test_phy_rssi_json_emits_pts_with_qc_offset_and_cap(self):
+        from datetime import datetime, timezone
+
+        known_utc = datetime(2026, 12, 18, 12, 35, 0, tzinfo=timezone.utc).timestamp()
+        # Simulate +12.5s modem clock skew ahead of system epoch
+        skew_s = 12.5
+        records = bytearray()
+        for i in range(210):
+            sample_utc = known_utc - (209 - i) * 2.0
+            modem_gps = sample_utc + skew_s + lte_decode.GPS_UTC_LEAP_SECONDS
+            q = int(round((modem_gps - lte_decode.QC_EPOCH) * 50.0)) << 20
+            rssi = -95 + (i % 20)
+            records.extend(_pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(rssi), qc_time=q))
+
+        with tempfile.TemporaryDirectory() as td:
+            ring_dir = os.path.join(td, "ring")
+            os.makedirs(ring_dir, exist_ok=True)
+            dlf_path = os.path.join(ring_dir, "0001.dlf")
+            with open(dlf_path, "wb") as fh:
+                fh.write(records)
+            os.utime(dlf_path, (known_utc, known_utc))
+
+            phy_f = os.path.join(td, "phy_rssi.json")
+            state_f = os.path.join(td, "decode_state.json")
+            with mock.patch.object(lte_decode, "RING", ring_dir), \
+                 mock.patch.object(lte_decode, "RINGS", [ring_dir]), \
+                 mock.patch.object(lte_decode, "STATE_F", state_f), \
+                 mock.patch.object(lte_decode, "RFDB", os.path.join(td, "rf.db")), \
+                 mock.patch.object(lte_decode, "LTE_STATE", os.path.join(td, "lte_state.json")), \
+                 mock.patch.object(lte_decode, "CELLS_F", os.path.join(td, "decoded_cells.json")), \
+                 mock.patch.object(lte_decode, "MIB_F", os.path.join(td, "mib_obs.json")), \
+                 mock.patch.object(lte_decode, "PAGE_F", os.path.join(td, "paging_obs.json")), \
+                 mock.patch.object(lte_decode, "PHY_F", phy_f):
+                lte_decode._rspec = False
+                res = lte_decode.decode_once()
+                self.assertTrue(res["ok"])
+
+            with open(phy_f, "r", encoding="utf-8") as fh:
+                phy = json.load(fh)
+            for key in ("ts", "vals", "pts", "last_rssi", "n"):
+                self.assertIn(key, phy)
+            self.assertEqual(phy["n"], 210)
+            self.assertEqual(len(phy["vals"]), 180)
+            self.assertEqual(len(phy["pts"]), 180)
+            self.assertEqual([v for _, v in phy["pts"]], phy["vals"])
+            # Last point timestamp should be adjusted back to system epoch (known_utc)
+            self.assertAlmostEqual(phy["pts"][-1][0], known_utc, delta=0.2)
+            self.assertLess(phy["pts"][0][0], phy["pts"][-1][0])
+
+        # Out-of-range or non-finite qc_offset must be rejected (0.0)
+        for bad_off in (None, True, "12.5", float("nan"), float("inf"), -float("inf"), 7200.0, -86400.0):
+            self.assertEqual(lte_decode._sanitize_qc_offset(bad_off), 0.0)
+        self.assertAlmostEqual(lte_decode._sanitize_qc_offset(12.5), 12.5)
+        self.assertAlmostEqual(lte_decode._sanitize_qc_offset(-120.0), -120.0)
+        pts = lte_decode._build_phy_pts(
+            [(known_utc + 10.0, -80, "n1"), (float("nan"), -81, "n1"), (known_utc + 12.0, None, "n1")],
+            qc_offset=99999.0,
+        )
+        self.assertEqual(pts, [[round(known_utc + 10.0, 3), -80]])
+
     def test_vendored_dlf_reader_timestamps_monotonic_across_20ms_boundary(self):
         import io
         qcsuper_src = os.path.join(DECK_DIR, "lte", "qcsuper", "src")

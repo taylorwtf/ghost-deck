@@ -1092,6 +1092,117 @@ class TestCanvasTimeSeriesRenderer(unittest.TestCase):
         for key in ("nullOnlyTS", "nullOnlyFB"):
             self.assertIn("NO HISTORY YET - COLLECTING", res[key]["allTexts"])
 
+    def test_spark_prefers_live_phy_pts_aligned_with_diag_kb_and_falls_back_to_vals(self):
+        script = _build_replay_prefix() + """
+(function() {
+  var nowS = Math.floor(NOW / 1000);
+  // Irregular live PHY bursts aligned on the same 300s session window as DIAG kB
+  M = {
+    state: {},
+    watchdog: { alerts: [] },
+    phy: {
+      vals: [-92, -88, -76],
+      pts: [[nowS - 300, -92], [nowS - 270, -88], [nowS - 150, null], [nowS, -76]]
+    }
+  };
+  HIST = null;
+  hist = [
+    [nowS - 300, 10, 1],
+    [nowS - 150, 50, 1],
+    [nowS, 100, 1]
+  ];
+  opsByCanvas.spk.length = 0;
+  spark();
+  var ops = opsByCanvas.spk;
+  var phyStroke = ops.filter(function(o){ return o.op === 'stroke' && o.strokeStyle === '#2dccd3'; })[0];
+  var diagStroke = ops.filter(function(o){ return o.op === 'stroke' && o.strokeStyle.indexOf('226,27,121') >= 0; })[0];
+  var xTexts = ops.filter(function(o){ return o.op === 'fillText' && o.y >= 126; }).map(function(o){ return o.txt; });
+
+  // Fallback to legacy M.phy.vals when pts is absent
+  M.phy = { vals: [-90, null, -84] };
+  opsByCanvas.spk.length = 0;
+  spark();
+  var fbXTexts = opsByCanvas.spk.filter(function(o){ return o.op === 'fillText' && o.y >= 126; }).map(function(o){ return o.txt; });
+
+  console.log(JSON.stringify({
+    phyPath: phyStroke ? phyStroke.path : [],
+    diagPath: diagStroke ? diagStroke.path : [],
+    xTexts: xTexts,
+    fbXTexts: fbXTexts
+  }));
+})();
+"""
+        res = _run_node(script)
+        phy_path = res["phyPath"]
+        diag_path = res["diagPath"]
+        self.assertEqual(len(phy_path), 3)
+        self.assertEqual(len(diag_path), 3)
+        # Shared wall-clock X bounds: xLeft=40, xRight=482 (pW=442)
+        self.assertAlmostEqual(phy_path[0][1], 40.0, places=2)
+        self.assertAlmostEqual(diag_path[0][1], 40.0, places=2)
+        # Second PHY point at +30s of 300s => 40 + 442 * 0.1 = 84.2px (NOT stretched to midpoint 261px!)
+        self.assertAlmostEqual(phy_path[1][1], 40.0 + 442.0 * (30.0 / 300.0), places=2)
+        self.assertAlmostEqual(phy_path[2][1], 482.0, places=2)
+        self.assertAlmostEqual(diag_path[2][1], 482.0, places=2)
+        self.assertIn("NOW", res["xTexts"])
+        self.assertIn("-5m", res["xTexts"])
+        self.assertFalse(any("RECENT" in t for t in res["xTexts"]))
+        # Legacy vals fallback uses RECENT sample window label
+        self.assertTrue(any("RECENT 3 SAMPLES" in t for t in res["fbXTexts"]))
+
+    def test_phybig_prefers_live_phy_pts_with_time_ticks_and_null_breaks(self):
+        script = _build_replay_prefix() + """
+(function() {
+  var nowS = Math.floor(NOW / 1000);
+  M = {
+    state: { lte_cells: [] },
+    watchdog: { alerts: [] },
+    phy: {
+      vals: [-95, -90, -72],
+      pts: [
+        [nowS - 600, -95],
+        [nowS - 540, -90],
+        [nowS - 300, null],
+        [nowS - 240, NaN],
+        [nowS, -72]
+      ]
+    },
+    ring: []
+  };
+  HIST = null;
+  opsByCanvas.phyBig.length = 0;
+  renderLte();
+  var ops = opsByCanvas.phyBig;
+  var stroke = ops.filter(function(o){ return o.op === 'stroke' && o.strokeStyle === '#0a8a8e'; })[0];
+  var yLabels = ops.filter(function(o){ return o.op === 'fillText' && o.x < 40; }).map(function(o){ return o.txt; });
+  var xLabels = ops.filter(function(o){ return o.op === 'fillText' && o.y >= 220; }).map(function(o){ return o.txt; });
+
+  console.log(JSON.stringify({
+    path: stroke ? stroke.path : [],
+    hasNaN: stroke ? stroke.path.some(function(p){ return isNaN(p[1]) || isNaN(p[2]); }) : false,
+    yLabels: yLabels,
+    xLabels: xLabels
+  }));
+})();
+"""
+        res = _run_node(script)
+        path = res["path"]
+        self.assertEqual(len(path), 3)
+        self.assertFalse(res["hasNaN"])
+        # Proportional X: xLeft=58, xRight=806 (pW=748); dt=60 of 600 => 58 + 748 * 0.1 = 132.8
+        self.assertAlmostEqual(path[0][1], 58.0, places=2)
+        self.assertAlmostEqual(path[1][1], 58.0 + 748.0 * (60.0 / 600.0), places=2)
+        self.assertAlmostEqual(path[2][1], 806.0, places=2)
+        # Clean line break across null/NaN -> third point starts with 'M'
+        self.assertEqual(path[0][0], "M")
+        self.assertEqual(path[1][0], "L")
+        self.assertEqual(path[2][0], "M")
+        self.assertIn("-50 dBm", res["yLabels"])
+        self.assertIn("-110 dBm", res["yLabels"])
+        self.assertIn("-10m", res["xLabels"])
+        self.assertIn("NOW", res["xLabels"])
+        self.assertFalse(any("RECENT" in t for t in res["xLabels"]))
+
 
 if __name__ == "__main__":
     unittest.main()
