@@ -2082,6 +2082,41 @@ class TestRfWatchdogMultiNode(unittest.TestCase):
         self.assertEqual(deduped_fwd, expected)
         self.assertEqual(deduped_rev, expected)
 
+    def test_now_emits_rfc3339_colon_offset_for_fromisoformat(self):
+        import datetime
+        import re
+
+        ts = rf_watchdog.now()
+        self.assertRegex(
+            ts,
+            r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$",
+            f"Expected RFC 3339 colon-offset timestamp, got {ts!r}",
+        )
+        parsed = datetime.datetime.fromisoformat(ts)
+        self.assertIsNotNone(parsed.tzinfo)
+        self.assertEqual(parsed.microsecond, 0)
+
+        # Verify watchdog_state.json and generated alerts use RFC 3339 colon offsets
+        self._insert_wifi([
+            ("aa:bb:cc:dd:ee:99", "Rfc3339Net", 1, 2412, -55, "WPA2", "Vendor", 1.0, 1.0, "tb-x704v"),
+        ])
+        base, alerts, wrote = rf_watchdog.run_cycle({"bssids": {}, "ssid_bss": {}}, [], dirty=False)
+        self.assertTrue(wrote)
+        with open(self.out_path, "r", encoding="utf-8") as f:
+            state_doc = json.load(f)
+        self.assertRegex(
+            state_doc["ts"],
+            r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$",
+        )
+        self.assertIsNotNone(datetime.datetime.fromisoformat(state_doc["ts"]).tzinfo)
+        self.assertTrue(state_doc["alerts"])
+        for alert in state_doc["alerts"]:
+            self.assertRegex(
+                alert["ts"],
+                r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$",
+            )
+            self.assertIsNotNone(datetime.datetime.fromisoformat(alert["ts"]).tzinfo)
+
 
 if __name__ == "__main__":
     unittest.main()

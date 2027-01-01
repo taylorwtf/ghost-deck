@@ -719,7 +719,7 @@ class Camera2BridgeBackend(BaseOpticalBackend):
 
 
 class AutoOpticalBackend(BaseOpticalBackend):
-    """Selects direct V4L2 if reachable, else latches onto Camera2 bridge."""
+    """Prefers Android Camera2 bridge, falling back to V4L2 when missing/stale."""
 
     name = "auto"
 
@@ -750,34 +750,23 @@ class AutoOpticalBackend(BaseOpticalBackend):
     def read_sample(self, now: Optional[float] = None) -> OpticalSample:
         ts_now = time.time() if now is None else float(now)
 
-        if self._latched_to_bridge:
-            b_sample = self.bridge.read_sample(now=ts_now)
-            if b_sample.status == STATUS_LIVE:
-                return b_sample
-            if self._cooldown_expired(ts_now):
-                self._latched_to_bridge = False
-                v_sample = self.v4l2.read_sample(now=ts_now)
-                if v_sample.status == STATUS_LIVE:
-                    self._v4l2_failed_at = None
-                    return v_sample
-                self._v4l2_failed_at = ts_now
-                self._last_v4l2_reason = v_sample.reason
-                self._last_v4l2_source = v_sample.source
-                return OpticalSample(
-                    ts=ts_now,
-                    status=STATUS_STANDBY,
-                    reason=f"{REASON_NO_BACKEND}:v4l2={v_sample.reason},bridge={b_sample.reason}",
-                    backend="auto",
-                    source=b_sample.source or v_sample.source,
-                )
-            return OpticalSample(
-                ts=ts_now,
-                status=STATUS_STANDBY,
-                reason=f"{REASON_NO_BACKEND}:v4l2={self._last_v4l2_reason},bridge={b_sample.reason}",
-                backend="auto",
-                source=b_sample.source or self._last_v4l2_source,
-            )
+        b_sample = self.bridge.read_sample(now=ts_now)
+        if b_sample.status == STATUS_LIVE:
+            if self.v4l2._fd is not None:
+                self.v4l2.close()
+            self._latched_to_bridge = True
+            return b_sample
 
+        # Only probe V4L2 when the Camera2 bridge is absent or stale.
+        # Active bridge faults (e.g. STANDBY_CAMERA_BUSY, STANDBY_PERMISSION_DENIED,
+        # STANDBY_BRIDGE_INVALID*) must not touch /dev/video* nodes.
+        if b_sample.reason not in (REASON_BRIDGE_MISSING, REASON_BRIDGE_STALE):
+            if self.v4l2._fd is not None:
+                self.v4l2.close()
+            self._latched_to_bridge = True
+            return b_sample
+
+        self._latched_to_bridge = False
         if self._cooldown_expired(ts_now):
             v_sample = self.v4l2.read_sample(now=ts_now)
             if v_sample.status == STATUS_LIVE:
@@ -786,11 +775,14 @@ class AutoOpticalBackend(BaseOpticalBackend):
             self._v4l2_failed_at = ts_now
             self._last_v4l2_reason = v_sample.reason
             self._last_v4l2_source = v_sample.source
+            return OpticalSample(
+                ts=ts_now,
+                status=STATUS_STANDBY,
+                reason=f"{REASON_NO_BACKEND}:v4l2={v_sample.reason},bridge={b_sample.reason}",
+                backend="auto",
+                source=b_sample.source or v_sample.source,
+            )
 
-        b_sample = self.bridge.read_sample(now=ts_now)
-        if b_sample.status == STATUS_LIVE:
-            self._latched_to_bridge = True
-            return b_sample
         return OpticalSample(
             ts=ts_now,
             status=STATUS_STANDBY,

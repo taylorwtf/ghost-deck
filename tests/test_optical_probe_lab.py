@@ -1226,7 +1226,7 @@ class TestStageBBackendsAndCorrelator(unittest.TestCase):
 
         auto.v4l2.read_sample = fake_v4l2_read  # type: ignore[method-assign]
 
-        # 5-poll sequence at 1 Hz while Camera2 bridge is live -> V4L2 probed at most once
+        # 5-poll sequence at 1 Hz while Camera2 bridge is live -> zero V4L2 probes
         for i in range(5):
             now = t0 + float(i)
             with open(frame_path, "w", encoding="utf-8") as fh:
@@ -1234,34 +1234,39 @@ class TestStageBBackendsAndCorrelator(unittest.TestCase):
             s = auto.read_sample(now=now)
             self.assertEqual(s.status, STATUS_LIVE)
             self.assertEqual(s.backend, "camera2_bridge")
-        self.assertEqual(v4l2_calls[0], 1)
+        self.assertEqual(v4l2_calls[0], 0)
 
-        # Even after cooldown expires, do not re-probe V4L2 while bridge stays LIVE
+        # Even after cooldown window elapses, still zero V4L2 probes while bridge is LIVE
         t_after_cd = t0 + 45.0
         with open(frame_path, "w", encoding="utf-8") as fh:
             json.dump({"ts": t_after_cd, "mean_luma": 110.0}, fh)
         s_still_live = auto.read_sample(now=t_after_cd)
         self.assertEqual(s_still_live.status, STATUS_LIVE)
         self.assertEqual(s_still_live.backend, "camera2_bridge")
+        self.assertEqual(v4l2_calls[0], 0)
+
+        # When bridge goes stale, V4L2 is probed once and failure is latched with cooldown
+        s_stale_probe = auto.read_sample(now=t_after_cd + 15.0)
+        self.assertEqual(s_stale_probe.status, STATUS_STANDBY)
+        self.assertIn(REASON_BRIDGE_STALE, s_stale_probe.reason)
         self.assertEqual(v4l2_calls[0], 1)
 
-        # If bridge goes stale BEFORE cooldown expires, do not re-probe V4L2
-        auto._v4l2_failed_at = t_after_cd
-        s_stale_in_cd = auto.read_sample(now=t_after_cd + 15.0)
+        # Subsequent stale poll within cooldown must NOT re-probe V4L2
+        s_stale_in_cd = auto.read_sample(now=t_after_cd + 25.0)
         self.assertEqual(s_stale_in_cd.status, STATUS_STANDBY)
         self.assertIn(REASON_BRIDGE_STALE, s_stale_in_cd.reason)
         self.assertEqual(v4l2_calls[0], 1)
 
-        # Once cooldown expires AND bridge is missing/stale, re-probe V4L2
+        # Once cooldown expires AND bridge is missing, re-probe V4L2 and recover
         os.remove(frame_path)
         v4l2_live[0] = True
-        s_recovered = auto.read_sample(now=t_after_cd + 35.0)
+        s_recovered = auto.read_sample(now=t_after_cd + 50.0)
         self.assertEqual(v4l2_calls[0], 2)
         self.assertEqual(s_recovered.status, STATUS_LIVE)
         self.assertEqual(s_recovered.backend, "v4l2")
         auto.close()
 
-    def test_auto_backend_unlatches_on_all_non_stale_standby_reasons_after_cooldown(self) -> None:
+    def test_auto_backend_does_not_probe_v4l2_on_non_missing_non_stale_bridge_standby(self) -> None:
         empty_dev = os.path.join(self.tmpdir, "empty_dev_non_stale")
         os.makedirs(empty_dev, exist_ok=True)
         frame_path = os.path.join(self.bridge_dir, "optical_frame.json")
@@ -1307,63 +1312,39 @@ class TestStageBBackendsAndCorrelator(unittest.TestCase):
                     v4l2_retry_cooldown_s=30.0,
                 )
                 v4l2_calls = [0]
-                v4l2_live = [False]
 
-                def fake_v4l2_read(now=None, _calls=v4l2_calls, _live=v4l2_live):
+                def fake_v4l2_read(now=None, _calls=v4l2_calls):
                     _calls[0] += 1
                     ts = t0 if now is None else float(now)
-                    if _live[0]:
-                        return backends.OpticalSample(
-                            ts=ts,
-                            status=STATUS_LIVE,
-                            reason="OK",
-                            backend="v4l2",
-                            source="/dev/video1",
-                            mean_luma=128.0,
-                        )
                     return backends.OpticalSample(
                         ts=ts,
-                        status=STATUS_STANDBY,
-                        reason=REASON_NO_CAMERA_NODES,
+                        status=STATUS_LIVE,
+                        reason="OK",
                         backend="v4l2",
-                        source=None,
+                        source="/dev/video1",
+                        mean_luma=128.0,
                     )
 
                 auto.v4l2.read_sample = fake_v4l2_read  # type: ignore[method-assign]
 
-                # Latch onto bridge while V4L2 is unavailable
+                # Live bridge never probes V4L2
                 with open(frame_path, "w", encoding="utf-8") as fh:
                     json.dump({"ts": t0, "mean_luma": 110.0}, fh)
                 s_live = auto.read_sample(now=t0)
                 self.assertEqual(s_live.status, STATUS_LIVE)
                 self.assertEqual(s_live.backend, "camera2_bridge")
-                self.assertTrue(auto._latched_to_bridge)
-                self.assertEqual(v4l2_calls[0], 1)
+                self.assertEqual(v4l2_calls[0], 0)
 
-                # While cooldown has not expired, do not probe V4L2 even if V4L2 is now live
-                v4l2_live[0] = True
-                t_in_cd = t0 + 10.0
-                with open(frame_path, "w", encoding="utf-8") as fh:
-                    fh.write(make_payload(t_in_cd))
-                s_in_cd = auto.read_sample(now=t_in_cd)
-                self.assertEqual(v4l2_calls[0], 1)
-                self.assertEqual(s_in_cd.status, STATUS_STANDBY)
-                self.assertEqual(
-                    s_in_cd.reason,
-                    f"{REASON_NO_BACKEND}:v4l2={REASON_NO_CAMERA_NODES},bridge={expected_bridge_reason}",
-                )
-
-                # Once cooldown expires, fresh non-stale standby/invalid payload unlatches and recovers V4L2
-                t_after_cd = t0 + 35.0
-                with open(frame_path, "w", encoding="utf-8") as fh:
-                    fh.write(make_payload(t_after_cd))
-                s_recovered = auto.read_sample(now=t_after_cd)
-                self.assertEqual(v4l2_calls[0], 2)
-                self.assertFalse(auto._latched_to_bridge)
-                self.assertIsNone(auto._v4l2_failed_at)
-                self.assertEqual(s_recovered.status, STATUS_LIVE)
-                self.assertEqual(s_recovered.backend, "v4l2")
-                self.assertEqual(s_recovered.source, "/dev/video1")
+                # Non-missing/non-stale standby/invalid payloads must NOT probe V4L2
+                for dt in (10.0, 45.0):
+                    ts_cur = t0 + dt
+                    with open(frame_path, "w", encoding="utf-8") as fh:
+                        fh.write(make_payload(ts_cur))
+                    s_sb = auto.read_sample(now=ts_cur)
+                    self.assertEqual(v4l2_calls[0], 0)
+                    self.assertEqual(s_sb.status, STATUS_STANDBY)
+                    self.assertEqual(s_sb.backend, "camera2_bridge")
+                    self.assertEqual(s_sb.reason, expected_bridge_reason)
                 auto.close()
 
     def test_auto_backend_unlatch_v4l2_failure_caps_reprobe_and_relatches_on_bridge_live(self) -> None:
@@ -1392,76 +1373,155 @@ class TestStageBBackendsAndCorrelator(unittest.TestCase):
 
         auto.v4l2.read_sample = fake_v4l2_standby  # type: ignore[method-assign]
 
-        # Initial poll latches onto camera2_bridge
+        # Initial poll uses camera2_bridge directly with 0 V4L2 probes
         with open(frame_path, "w", encoding="utf-8") as fh:
             json.dump({"ts": t0, "mean_luma": 100.0}, fh)
         s0 = auto.read_sample(now=t0)
         self.assertEqual(s0.status, STATUS_LIVE)
         self.assertEqual(s0.backend, "camera2_bridge")
         self.assertTrue(auto._latched_to_bridge)
-        self.assertEqual(v4l2_calls[0], 1)
+        self.assertEqual(v4l2_calls[0], 0)
 
-        # After cooldown expires, bridge enters STANDBY_CAMERA_BUSY while V4L2 also fails
-        t_unlatch = t0 + 35.0
-        with open(frame_path, "w", encoding="utf-8") as fh:
-            json.dump(
-                {"ts": t_unlatch, "status": "STANDBY", "reason": "STANDBY_CAMERA_BUSY"},
-                fh,
-            )
-        s_unlatch = auto.read_sample(now=t_unlatch)
-        self.assertEqual(v4l2_calls[0], 2)
+        # Bridge goes stale (>30s old) while V4L2 also fails -> probes V4L2 once and latches failure
+        t_stale = t0 + 35.0
+        s_stale = auto.read_sample(now=t_stale)
+        self.assertEqual(v4l2_calls[0], 1)
         self.assertFalse(auto._latched_to_bridge)
-        self.assertEqual(auto._v4l2_failed_at, t_unlatch)
-        self.assertEqual(s_unlatch.status, STATUS_STANDBY)
+        self.assertEqual(auto._v4l2_failed_at, t_stale)
+        self.assertEqual(s_stale.status, STATUS_STANDBY)
         self.assertEqual(
-            s_unlatch.reason,
-            f"{REASON_NO_BACKEND}:v4l2={REASON_NO_CAMERA_NODES},bridge=STANDBY_CAMERA_BUSY",
+            s_stale.reason,
+            f"{REASON_NO_BACKEND}:v4l2={REASON_NO_CAMERA_NODES},bridge={REASON_BRIDGE_STALE}",
         )
 
-        # Repeated 1 Hz polls while both remain unavailable stay capped at 0 extra V4L2 probes within cooldown
+        # Repeated 1 Hz polls while bridge remains stale stay capped at 0 extra V4L2 probes within cooldown
         for offset in range(1, 11):
-            ts = t_unlatch + float(offset)
-            with open(frame_path, "w", encoding="utf-8") as fh:
-                json.dump(
-                    {"ts": ts, "status": "STANDBY", "reason": "STANDBY_CAMERA_BUSY"},
-                    fh,
-                )
+            ts = t_stale + float(offset)
             s_wait = auto.read_sample(now=ts)
             self.assertEqual(s_wait.status, STATUS_STANDBY)
             self.assertIn(REASON_NO_BACKEND, s_wait.reason)
-            self.assertIn("STANDBY_CAMERA_BUSY", s_wait.reason)
-        self.assertEqual(v4l2_calls[0], 2)
+            self.assertIn(REASON_BRIDGE_STALE, s_wait.reason)
+        self.assertEqual(v4l2_calls[0], 1)
 
         # Next cooldown expiry probes V4L2 exactly once more
-        t_next_cd = t_unlatch + 31.0
-        with open(frame_path, "w", encoding="utf-8") as fh:
-            json.dump(
-                {"ts": t_next_cd, "status": "STANDBY", "reason": "STANDBY_CAMERA_BUSY"},
-                fh,
-            )
+        t_next_cd = t_stale + 31.0
         s_reprobe = auto.read_sample(now=t_next_cd)
-        self.assertEqual(v4l2_calls[0], 3)
+        self.assertEqual(v4l2_calls[0], 2)
         self.assertEqual(s_reprobe.status, STATUS_STANDBY)
 
-        # Bridge returns LIVE -> re-latches automatically with 0 extra V4L2 probes
+        # Bridge returns LIVE -> switches back immediately with 0 extra V4L2 probes
         t_relatch = t_next_cd + 5.0
         with open(frame_path, "w", encoding="utf-8") as fh:
             json.dump({"ts": t_relatch, "mean_luma": 135.0}, fh)
         s_relatch = auto.read_sample(now=t_relatch)
-        self.assertEqual(v4l2_calls[0], 3)
+        self.assertEqual(v4l2_calls[0], 2)
         self.assertEqual(s_relatch.status, STATUS_LIVE)
         self.assertEqual(s_relatch.backend, "camera2_bridge")
         self.assertTrue(auto._latched_to_bridge)
 
-        # Remains latched across subsequent LIVE polls even after cooldown expires
+        # Remains on bridge across subsequent LIVE polls even after cooldown expires
         t_after_relatch_cd = t_relatch + 40.0
         with open(frame_path, "w", encoding="utf-8") as fh:
             json.dump({"ts": t_after_relatch_cd, "mean_luma": 140.0}, fh)
         s_post = auto.read_sample(now=t_after_relatch_cd)
-        self.assertEqual(v4l2_calls[0], 3)
+        self.assertEqual(v4l2_calls[0], 2)
         self.assertEqual(s_post.status, STATUS_LIVE)
         self.assertEqual(s_post.backend, "camera2_bridge")
         auto.close()
+
+    def test_auto_backend_missing_bridge_discovers_v4l2_readwrite_node_past_video0_with_stride(self) -> None:
+        dev_root = os.path.join(self.tmpdir, "dev_auto_v4l2")
+        os.makedirs(dev_root, exist_ok=True)
+        nodes = {}
+        for name in ("video0", "video1", "video2"):
+            p = os.path.join(dev_root, name)
+            open(p, "wb").close()
+            nodes[name] = p
+
+        fd_to_path = {}
+        next_fd = [300]
+
+        def fake_open(path, flags):
+            fd = next_fd[0]
+            next_fd[0] += 1
+            fd_to_path[fd] = path
+            return fd
+
+        def fake_close(fd):
+            fd_to_path.pop(fd, None)
+
+        def pack_caps(caps_flags: int) -> bytes:
+            buf = bytearray(104)
+            struct.pack_into(
+                "<16s32s32sIII",
+                buf,
+                0,
+                b"testdrv",
+                b"testcard",
+                b"bus0",
+                0x00010000,
+                caps_flags | probe.V4L2_CAP_DEVICE_CAPS,
+                caps_flags,
+            )
+            return bytes(buf)
+
+        fourcc_yuyv = (
+            ord("Y") | (ord("U") << 8) | (ord("Y") << 16) | (ord("V") << 24)
+        )
+        row0 = bytes([60, 128, 60, 128, 60, 128, 60, 128] + [255] * 8)
+        row1 = bytes([100, 128, 100, 128, 100, 128, 100, 128] + [255] * 8)
+        strided_frame = row0 + row1
+
+        def fake_ioctl(fd, req, buf, mutate=False):
+            path = fd_to_path[fd]
+            if req == probe.VIDIOC_QUERYCAP:
+                if path == nodes["video0"]:
+                    raise OSError(errno.ENOTTY, "not a capture device")
+                if path == nodes["video1"]:
+                    buf[:104] = pack_caps(
+                        probe.V4L2_CAP_VIDEO_CAPTURE | probe.V4L2_CAP_STREAMING
+                    )
+                    return 0
+                if path == nodes["video2"]:
+                    buf[:104] = pack_caps(
+                        probe.V4L2_CAP_VIDEO_CAPTURE | probe.V4L2_CAP_READWRITE
+                    )
+                    return 0
+            if req == backends.VIDIOC_G_FMT:
+                struct.pack_into(
+                    "<IIIIII",
+                    buf,
+                    backends._V4L2_FMT_UNION_OFFSET,
+                    4,
+                    2,
+                    fourcc_yuyv,
+                    0,
+                    16,
+                    len(strided_frame),
+                )
+                return 0
+            raise AssertionError(f"Unexpected ioctl {req} on {path}")
+
+        missing_bridge = os.path.join(self.tmpdir, "missing_bridge_dir")
+        auto = backends.AutoOpticalBackend(
+            dev_root=dev_root,
+            bridge_dir=missing_bridge,
+            stale_sec=10.0,
+        )
+        with mock.patch("deck.lab.optical_probe.backends.os.open", side_effect=fake_open), \
+             mock.patch("deck.lab.optical_probe.backends.os.close", side_effect=fake_close), \
+             mock.patch("deck.lab.optical_probe.backends.fcntl.ioctl", side_effect=fake_ioctl), \
+             mock.patch("deck.lab.optical_probe.backends.select.select", return_value=([302], [], [])), \
+             mock.patch("deck.lab.optical_probe.backends.os.read", return_value=strided_frame):
+            sample = auto.read_sample(now=1_766_198_400.0)
+            auto.close()
+
+        self.assertEqual(sample.status, STATUS_LIVE)
+        self.assertEqual(sample.backend, "v4l2")
+        self.assertEqual(sample.source, nodes["video2"])
+        self.assertAlmostEqual(sample.mean_luma, 80.0, places=3)
+        self.assertAlmostEqual(sample.min_luma, 60.0, places=3)
+        self.assertAlmostEqual(sample.max_luma, 100.0, places=3)
 
     def test_camera2_bridge_rejects_non_finite_and_sanitizes_out_of_range_scalars(self) -> None:
         backend = backends.Camera2BridgeBackend(
@@ -1963,7 +2023,7 @@ class TestStageBBackendsAndCorrelator(unittest.TestCase):
         a1 = auto.read_sample(now=now + 10.2)
         a2 = auto.read_sample(now=now + 11.2)
         a3 = auto.read_sample(now=now + 12.2)
-        self.assertEqual(v4l2_calls[0], 1)
+        self.assertEqual(v4l2_calls[0], 0)
         self.assertEqual(a1.status, STATUS_LIVE)
         self.assertFalse(a1.is_duplicate)
         self.assertEqual(a2.status, STATUS_LIVE)

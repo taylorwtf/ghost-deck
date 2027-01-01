@@ -3,7 +3,7 @@
 # Wi-Fi rules (LIVE now): NEW_BSSID, EVIL_TWIN (same SSID, diff BSSID, same/adjacent chan),
 # OPEN_CIPHER on named SSID. LTE rules (armed; active when sim=READY): UNSEEN_PCI_TAC,
 # RAT_DOWNGRADE, RSRP_DROP>15dB. BLE tracker rule dormant (STANDBY_STACK_LOCKED).
-import copy, json, math, os, queue, sqlite3, sys, threading, time, urllib.request
+import copy, datetime, json, math, os, queue, sqlite3, sys, threading, time, urllib.request
 
 _DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 if _DECK_DIR and _DECK_DIR not in sys.path:
@@ -141,7 +141,8 @@ def _same_file_stat(st1, st2):
         and st1.st_size == st2.st_size
     )
 
-def now(): return time.strftime("%FT%T%z")
+def now():
+    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
 
 
 def format_ledger_alert(alert):

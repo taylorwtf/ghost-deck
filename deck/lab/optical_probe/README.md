@@ -30,7 +30,7 @@ python3 /root/deck/lab/optical_probe/probe.py --json \
 ### Stage B: Opt-In RF-Correlated Optical Witness
 
 ```sh
-# Default auto-selection (V4L2 if confirmed readable, else Camera2 bind-mount bridge)
+# Default auto-selection (Camera2 bridge first, V4L2 fallback if missing/stale)
 DECK_LAB_OPTICAL_PROBE=1 python3 /root/deck/lab/optical_probe/witness.py --interval 1.0
 
 # Explicit backend selection
