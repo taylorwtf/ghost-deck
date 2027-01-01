@@ -552,7 +552,7 @@ class TestDeckSupervisorCycleAndRegressions(unittest.TestCase):
         expected_cmds = [
             ["/usr/bin/python3", "-u", path] for path in self.core_paths
         ] + [
-            ["/usr/bin/python3", "-u", lab_script, "--transitions-only"],
+            ["/usr/bin/python3", "-u", lab_script, "--sample-log-interval-s", "5.0"],
             ["/system/bin/sh", ble_script],
         ]
         self.assertEqual(spawned, expected_cmds)
@@ -1200,12 +1200,12 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
         self.assertIn("lab/wifi_motion_lab.py", deck_supervisor.SHED_DAEMON_REL)
         lab_script = _make_trusted_wifi_motion_lab(self.deck)
 
-        # Populate all core daemons + running wifi_motion_lab.py (launched with --transitions-only)
+        # Populate all core daemons + running wifi_motion_lab.py (launched with --sample-log-interval-s 5.0)
         pid_by_rel = self._populate_procs(include_kiosk=True)
         lab_pid = 250
         _make_fake_proc(
             self.proc_root,
-            {str(lab_pid): ["/usr/bin/python3", "-u", lab_script, "--transitions-only"]},
+            {str(lab_pid): ["/usr/bin/python3", "-u", lab_script, "--sample-log-interval-s", "5.0"]},
         )
 
         self._set_capacity("7\n")
@@ -1237,7 +1237,7 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
             self.assertEqual(m_call.call_count, 0)
 
         # At 22%, supervisor restores core shed daemons and relaunches wifi_motion_lab.py
-        # with --transitions-only.
+        # with --sample-log-interval-s 5.0.
         self._set_capacity("22\n")
         spawned = []
 
@@ -1252,7 +1252,7 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
             self._run_once(refusal_state, shed_state, enable_wifi_motion_lab=True)
 
         self.assertFalse(shed_state["shed_daemons"])
-        self.assertIn(["/usr/bin/python3", "-u", lab_script, "--transitions-only"], spawned)
+        self.assertIn(["/usr/bin/python3", "-u", lab_script, "--sample-log-interval-s", "5.0"], spawned)
 
     def test_android_cmd_timeout_parser_falls_back_on_invalid_values(self):
         default = deck_supervisor.ANDROID_CMD_DEFAULT_TIMEOUT

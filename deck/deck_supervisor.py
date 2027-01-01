@@ -1353,7 +1353,7 @@ def run_cycle(
             if ok:
                 lab_cmd = [PYTHON_BIN, "-u", lab_script]
                 if os.environ.get("DECK_WIFI_MOTION_LAB_LOG_SAMPLES", "0") != "1":
-                    lab_cmd.append("--transitions-only")
+                    lab_cmd.extend(["--sample-log-interval-s", "5.0"])
                 try:
                     p = _spawn_daemon(lab_cmd, target_log, kmsg_path, uid)
                 except OSError as exc:
