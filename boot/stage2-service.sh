@@ -11,6 +11,14 @@ BOOT_HEALTH_EXPECTED_UID="${BOOT_HEALTH_EXPECTED_UID:-0}"
 STAGE2_LOG_MAX_BYTES="${STAGE2_LOG_MAX_BYTES:-1048576}"
 STAGE2_LOG_MAX_BACKUPS="${STAGE2_LOG_MAX_BACKUPS:-3}"
 CH="${CH:-/data/local/linux}"
+STAGE2_FLOCK_IN_CHROOT="${STAGE2_FLOCK_IN_CHROOT:-0}"
+STAGE2_LAUNCH_LOCK_ATTEMPTS="${STAGE2_LAUNCH_LOCK_ATTEMPTS:-5}"
+case "$STAGE2_LAUNCH_LOCK_ATTEMPTS" in
+  ''|*[!0-9]*|0) STAGE2_LAUNCH_LOCK_ATTEMPTS=5 ;;
+esac
+STAGE2_BATTERY_CAPACITY_PATH="${STAGE2_BATTERY_CAPACITY_PATH:-/sys/class/power_supply/battery/capacity}"
+STAGE2_BATTERY_SHED_UI_PCT="${STAGE2_BATTERY_SHED_UI_PCT:-15}"
+STAGE2_BATTERY_SHED_DAEMONS_PCT="${STAGE2_BATTERY_SHED_DAEMONS_PCT:-8}"
 DECK_LOG_DIR="${DECK_LOG_DIR:-$CH/root/deck/logs}"
 HOST_DECK_LOG="${HOST_DECK_LOG:-$DECK_LOG_DIR/deck.log}"
 STAGE2_DECK_LOG="${STAGE2_DECK_LOG:-$HOST_DECK_LOG}"
@@ -1065,12 +1073,119 @@ _s2_provision_usb_pull_token() {
   return 0
 }
 
+_s2_run_dir() {
+  printf '%s\n' "${DECK_RUN_DIR:-$CH/root/deck/run}"
+}
+
+_s2_ensure_run_dir() {
+  _erd_dir=$(_s2_run_dir)
+  TRUST_ERR=""
+  if [ -z "$_erd_dir" ]; then
+    TRUST_ERR="empty run directory path"
+    return 1
+  fi
+  if [ -L "$_erd_dir" ]; then
+    TRUST_ERR="run directory $_erd_dir is a symlink"
+    return 1
+  fi
+  if [ ! -e "$_erd_dir" ]; then
+    _erd_parent=$(dirname "$_erd_dir")
+    if [ -L "$_erd_parent" ]; then
+      TRUST_ERR="run directory parent $_erd_parent is a symlink"
+      return 1
+    fi
+    if ! ( umask 077 && mkdir -p "$_erd_dir" && chmod 700 "$_erd_dir" ) 2>/dev/null; then
+      TRUST_ERR="failed to create run directory $_erd_dir"
+      return 1
+    fi
+  fi
+  if [ -L "$_erd_dir" ] || [ ! -d "$_erd_dir" ]; then
+    TRUST_ERR="run directory $_erd_dir is not a real directory"
+    return 1
+  fi
+  chmod 700 "$_erd_dir" 2>/dev/null || true
+  return 0
+}
+
+# Return 0 if lock is held, 1 if free/absent, 2 if unsafe (symlink or non-regular).
+_s2_lock_is_held() {
+  _slh_name="$1"
+  _slh_dir=$(_s2_run_dir)
+  _slh_host="$_slh_dir/${_slh_name}.lock"
+  TRUST_ERR=""
+  if [ -L "$_slh_dir" ]; then
+    TRUST_ERR="run directory $_slh_dir is a symlink"
+    return 2
+  fi
+  if [ -L "$_slh_host" ]; then
+    TRUST_ERR="lockfile $_slh_host is a symlink"
+    return 2
+  fi
+  if [ ! -e "$_slh_host" ]; then
+    return 1
+  fi
+  if [ ! -f "$_slh_host" ]; then
+    TRUST_ERR="lockfile $_slh_host is not a regular file"
+    return 2
+  fi
+  if [ "${STAGE2_FLOCK_IN_CHROOT:-0}" = "1" ] || ! command -v flock >/dev/null 2>&1; then
+    if chroot "$CH" /usr/bin/flock -n "/root/deck/run/${_slh_name}.lock" /bin/true >/dev/null 2>&1; then
+      return 1
+    fi
+    return 0
+  fi
+  if ( flock -n 8 ) 8< "$_slh_host" >/dev/null 2>&1; then
+    return 1
+  fi
+  return 0
+}
+
+# Return 0 if battery load shedding is active for kind ("ui" or "daemons"), 1 otherwise.
+_s2_battery_is_shed() {
+  _sbs_kind="$1"
+  if _s2_lock_is_held "battery_shed_${_sbs_kind}"; then
+    return 0
+  fi
+  _sbs_cap_path="${STAGE2_BATTERY_CAPACITY_PATH:-/sys/class/power_supply/battery/capacity}"
+  if [ -n "$_sbs_cap_path" ] && [ ! -L "$_sbs_cap_path" ] && [ -r "$_sbs_cap_path" ] && [ -f "$_sbs_cap_path" ]; then
+    _sbs_raw=$(tr -d ' \t\r\n' < "$_sbs_cap_path" 2>/dev/null) || _sbs_raw=""
+    case "$_sbs_raw" in
+      ''|*[!0-9]*) return 1 ;;
+    esac
+    if [ "$_sbs_kind" = "ui" ]; then
+      if [ "$_sbs_raw" -lt "${STAGE2_BATTERY_SHED_UI_PCT:-15}" ]; then
+        return 0
+      fi
+    elif [ "$_sbs_kind" = "daemons" ]; then
+      if [ "$_sbs_raw" -lt "${STAGE2_BATTERY_SHED_DAEMONS_PCT:-8}" ]; then
+        return 0
+      fi
+    fi
+  fi
+  return 1
+}
+
 _s2_launch_py() {
   _lp_name="$1"
   _lp_rel="$2"
   _lp_echo_pid="${3:-1}"
   if ! verify_trusted_script "$CH$_lp_rel" 0; then
     _s2_log "[STAGE2] REFUSED $_lp_name: TRUST_ERR=${TRUST_ERR:-untrusted script}"
+    return 1
+  fi
+  if ! _s2_ensure_run_dir; then
+    _s2_log "[STAGE2] REFUSED $_lp_name: TRUST_ERR=${TRUST_ERR:-untrusted run dir}"
+    return 1
+  fi
+  _lp_run_dir=$(_s2_run_dir)
+  _lp_launch_lock="${STAGE2_LAUNCH_LOCK:-$_lp_run_dir/launch.lock}"
+  _lp_daemon_lock="$_lp_run_dir/${_lp_name}.lock"
+  if [ -L "$_lp_launch_lock" ]; then
+    _s2_log "[STAGE2] REFUSED $_lp_name: TRUST_ERR=launch lock $_lp_launch_lock is a symlink"
+    return 1
+  fi
+  if [ -L "$_lp_daemon_lock" ]; then
+    _s2_log "[STAGE2] REFUSED $_lp_name: TRUST_ERR=daemon lock $_lp_daemon_lock is a symlink"
     return 1
   fi
   if _s2_prepare_deck_log; then
@@ -1082,10 +1197,84 @@ _s2_launch_py() {
     _s2_log "[STAGE2] WARNING: deck log untrusted (${TRUST_ERR:-untrusted log}); launching $_lp_name without log file"
     _lp_log="/dev/null"
   fi
+  if command -v flock >/dev/null 2>&1 && [ "${STAGE2_FLOCK_IN_CHROOT:-0}" != "1" ]; then
+    (
+      umask 077
+      _lp_try=0
+      _lp_got=0
+      while [ "$_lp_try" -lt "$STAGE2_LAUNCH_LOCK_ATTEMPTS" ]; do
+        if flock -n 9 2>/dev/null; then
+          _lp_got=1
+          break
+        fi
+        _lp_try=$((_lp_try + 1))
+        sleep 1
+      done
+      if [ "$_lp_got" -ne 1 ]; then
+        stage2_log "[STAGE2] WARN: launch lock busy ($_lp_launch_lock); skipping $_lp_name"
+        exit 0
+      fi
+      _s2_lock_is_held "$_lp_name"
+      _lp_held=$?
+      if [ "$_lp_held" -eq 0 ]; then
+        stage2_log "$_lp_name already locked; skipping"
+        exit 0
+      elif [ "$_lp_held" -eq 2 ]; then
+        _s2_log "[STAGE2] REFUSED $_lp_name: TRUST_ERR=${TRUST_ERR:-unsafe lockfile}"
+        exit 1
+      fi
+      setsid sh -c 'chroot "$1" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin; exec /usr/bin/python3 -u $2" >> "$3" 2>&1' _ "$CH" "$_lp_rel" "$_lp_log" </dev/null >/dev/null 2>&1 9>&- &
+      if [ "$_lp_echo_pid" = "1" ]; then
+        stage2_log "$_lp_name launched pid=$!"
+      fi
+      exit 0
+    ) 9>>"$_lp_launch_lock"
+    return $?
+  fi
+  _s2_lock_is_held "$_lp_name"
+  _lp_held=$?
+  if [ "$_lp_held" -eq 0 ]; then
+    stage2_log "$_lp_name already locked; skipping"
+    return 0
+  elif [ "$_lp_held" -eq 2 ]; then
+    _s2_log "[STAGE2] REFUSED $_lp_name: TRUST_ERR=${TRUST_ERR:-unsafe lockfile}"
+    return 1
+  fi
   setsid sh -c 'chroot "$1" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin; exec /usr/bin/python3 -u $2" >> "$3" 2>&1' _ "$CH" "$_lp_rel" "$_lp_log" </dev/null >/dev/null 2>&1 &
   if [ "$_lp_echo_pid" = "1" ]; then
     stage2_log "$_lp_name launched pid=$!"
   fi
+  return 0
+}
+
+_s2_launch_kiosk() {
+  if _s2_battery_is_shed ui; then
+    stage2_log "kiosk skipped (battery shedding active)"
+    return 0
+  fi
+  if ! _s2_ensure_run_dir; then
+    _s2_log "[STAGE2] WARN: refusing kiosk launch: TRUST_ERR=${TRUST_ERR:-untrusted run dir}"
+    return 1
+  fi
+  _lk_run_dir=$(_s2_run_dir)
+  _lk_lock="${STAGE2_KIOSK_LOCK:-$_lk_run_dir/kiosk.lock}"
+  if [ -L "$_lk_lock" ]; then
+    _s2_log "[STAGE2] WARN: refusing kiosk launch: lockfile $_lk_lock is a symlink"
+    return 1
+  fi
+  if command -v flock >/dev/null 2>&1 && [ "${STAGE2_FLOCK_IN_CHROOT:-0}" != "1" ]; then
+    (
+      umask 077
+      if ! flock -n 9 2>/dev/null; then
+        stage2_log "kiosk launch already in progress; skipping"
+        exit 0
+      fi
+      pgrep -f com.local.deckkiosk >/dev/null 2>&1 || am start -n com.local.deckkiosk/.MainActivity </dev/null 9>&-
+      exit 0
+    ) 9>>"$_lk_lock"
+    return $?
+  fi
+  pgrep -f com.local.deckkiosk >/dev/null 2>&1 || am start -n com.local.deckkiosk/.MainActivity
   return 0
 }
 
@@ -1331,26 +1520,22 @@ stage2_main() {
   _s2_refused_count=0
   _s2_refused_targets=""
 
-  pkill -f hq_ftm 2>/dev/null
-  if ! pgrep -f lte_watch.py >/dev/null; then
+  if _s2_lock_is_held "lte_watch"; then
+    stage2_log "lte_watch already up"
+  else
+    pkill -f hq_ftm 2>/dev/null || true
     if ! _s2_launch_py "lte_watch" "/root/deck/lte/lte_watch.py" 1; then
       _s2_refused_count=$((_s2_refused_count + 1))
       _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}lte_watch"
     fi
-  else
-    stage2_log "lte_watch already up"
   fi
-  if ! pgrep -f rf_collector >/dev/null; then
-    if ! _s2_launch_py "rf_collector" "/root/deck/rf_collector.py" 1; then
-      _s2_refused_count=$((_s2_refused_count + 1))
-      _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}rf_collector"
-    fi
+  if ! _s2_launch_py "rf_collector" "/root/deck/rf_collector.py" 1; then
+    _s2_refused_count=$((_s2_refused_count + 1))
+    _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}rf_collector"
   fi
-  if ! pgrep -f rf_watchdog >/dev/null; then
-    if ! _s2_launch_py "rf_watchdog" "/root/deck/rf_watchdog.py" 1; then
-      _s2_refused_count=$((_s2_refused_count + 1))
-      _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}rf_watchdog"
-    fi
+  if ! _s2_launch_py "rf_watchdog" "/root/deck/rf_watchdog.py" 1; then
+    _s2_refused_count=$((_s2_refused_count + 1))
+    _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}rf_watchdog"
   fi
   TRUST_ERR=""
   MOUNT_ERR=""
@@ -1368,13 +1553,15 @@ stage2_main() {
     _s2_log "[STAGE2] ERROR: REFUSED usb_pull: ${MOUNT_ERR:-${TRUST_ERR:-usb-pull-auth setup failed}}"
     _s2_refused_count=$((_s2_refused_count + 1))
     _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}usb_pull"
-  elif ! pgrep -f usb_pull >/dev/null; then
+  else
     if ! _s2_launch_py "usb_pull" "/root/deck/usb_pull.py" 1; then
       _s2_refused_count=$((_s2_refused_count + 1))
       _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}usb_pull"
     fi
   fi
-  if ! pgrep -f lte_decode >/dev/null; then
+  if _s2_battery_is_shed daemons; then
+    stage2_log "lte_decode skipped (battery shedding active)"
+  else
     if ! _s2_launch_py "lte_decode" "/root/deck/lte_decode.py" 1; then
       _s2_refused_count=$((_s2_refused_count + 1))
       _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}lte_decode"
@@ -1402,7 +1589,7 @@ stage2_main() {
       chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin DECK_KEEP_LOG=/dev/null; exec /bin/sh /root/deck/launch_keep.sh'
     fi
   fi
-  pgrep -f com.local.deckkiosk >/dev/null 2>&1 || am start -n com.local.deckkiosk/.MainActivity
+  _s2_launch_kiosk || true
   if [ "$_s2_refused_count" -gt 0 ]; then
     _s2_write_health "stage2_daemons" "DEGRADED" "$_s2_refused_count" "REFUSED stage2 daemons: $_s2_refused_targets" || true
     stage2_log "stage2 service complete (degraded: refused=$_s2_refused_count targets=$_s2_refused_targets)"

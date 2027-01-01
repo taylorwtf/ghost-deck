@@ -76,6 +76,7 @@ class TestRfWatchdog(unittest.TestCase):
             "STATE": rf_watchdog.STATE,
             "BASE": rf_watchdog.BASE,
             "OUT": rf_watchdog.OUT,
+            "LOCK": rf_watchdog.LOCK,
             "ALERTS_JSONL": rf_watchdog.ALERTS_JSONL,
             "WD_RESET": rf_watchdog.WD_RESET,
             "LTE_STATE": rf_watchdog.LTE_STATE,
@@ -90,6 +91,7 @@ class TestRfWatchdog(unittest.TestCase):
         rf_watchdog.STATE = self.state_path
         rf_watchdog.BASE = self.base_path
         rf_watchdog.OUT = self.out_path
+        rf_watchdog.LOCK = os.path.join(self.tmpdir, "rf_watchdog.lock")
         rf_watchdog.ALERTS_JSONL = os.path.join(self.tmpdir, "alerts.jsonl")
         rf_watchdog.WD_RESET = self.wd_reset_path
         rf_watchdog.LTE_STATE = self.lte_state_path

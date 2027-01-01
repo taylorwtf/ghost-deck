@@ -845,7 +845,7 @@ class TestUsbPullSecurity(unittest.TestCase):
         self.assertTrue(os.path.exists(old_path))
 
     def test_acquire_lock_security_and_contention(self):
-        self.assertEqual(usb_pull.LOCK, "/root/deck/usb_pull.lock")
+        self.assertEqual(usb_pull.LOCK, "/root/deck/run/usb_pull.lock")
 
         lock_path = os.path.join(self.tmpdir, "usb_pull.lock")
         lf = usb_pull.acquire_lock(lock_path)

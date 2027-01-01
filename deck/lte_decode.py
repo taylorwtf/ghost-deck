@@ -21,7 +21,7 @@ for p in (os.path.dirname(os.path.abspath(__file__)), PYLIBS_DIR):
     if p and p not in sys.path:
         sys.path.insert(0, p)
 
-from state_io import atomic_update_json, atomic_write_json
+from state_io import acquire_daemon_lock, atomic_update_json, atomic_write_json, daemon_lock_path
 try:
     import trusted_io
     from rfdb_fleet import (
@@ -43,6 +43,7 @@ except ImportError:  # pragma: no cover - package import path
 
 RINGS = ["/root/deck/lte/usb_ring", "/root/deck/lte/ring"]
 RING = RINGS[-1]
+LOCK = os.environ.get("LTE_DECODE_LOCK_FILE", daemon_lock_path("lte_decode"))
 
 
 def _ring_node_id(ring):
@@ -1055,14 +1056,33 @@ def _decode_once_locked():
         "pages": pages,
     }
 
+def acquire_lock(lock_path=None):
+    path = LOCK if lock_path is None else lock_path
+    return acquire_daemon_lock(path, create_dir=True)
+
 def loop():
-    print("pycrate_ready:", ensure_pycrate(), flush=True)
-    while True:
-        try:
-            decode_once()
-        except Exception as e:
-            print("loop_err", e, file=sys.stderr, flush=True)
-        time.sleep(120)
+    try:
+        lf = acquire_lock(LOCK)
+    except OSError as exc:
+        print(
+            f"[lte_decode] failed to open lockfile {LOCK}: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+        sys.exit(1)
+    if lf is None:
+        print(f"[lte_decode] another instance holds {LOCK} — exiting", flush=True)
+        sys.exit(0)
+    try:
+        print("pycrate_ready:", ensure_pycrate(), flush=True)
+        while True:
+            try:
+                decode_once()
+            except Exception as e:
+                print("loop_err", e, file=sys.stderr, flush=True)
+            time.sleep(120)
+    finally:
+        lf.close()
 
 if __name__ == "__main__":
     if "--once" in sys.argv:

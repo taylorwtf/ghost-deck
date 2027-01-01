@@ -6,8 +6,167 @@ import errno
 import fcntl
 import json
 import os
+import stat
 import threading
 import time
+
+
+DEFAULT_RUN_DIR = "/root/deck/run"
+LAUNCH_LOCK_NAME = "launch.lock"
+DAEMON_LOCK_NAMES = {
+    "deck_supervisor": "deck_supervisor.lock",
+    "lte_watch": "lte_watch.lock",
+    "rf_collector": "rf_collector.lock",
+    "rf_watchdog": "rf_watchdog.lock",
+    "usb_pull": "usb_pull.lock",
+    "lte_decode": "lte_decode.lock",
+    "kiosk": "kiosk.lock",
+    "battery_shed_ui": "battery_shed_ui.lock",
+    "battery_shed_daemons": "battery_shed_daemons.lock",
+}
+
+
+def daemon_lock_path(name, run_dir=None):
+    """Return canonical /root/deck/run/<name>.lock path for a daemon or guard."""
+    base_dir = run_dir if run_dir is not None else os.environ.get("DECK_RUN_DIR", DEFAULT_RUN_DIR)
+    key = os.path.basename(str(name))
+    if key.endswith(".py"):
+        key = key[:-3]
+    filename = DAEMON_LOCK_NAMES.get(key, f"{key}.lock")
+    return os.path.join(base_dir, filename)
+
+
+def launch_lock_path(run_dir=None):
+    """Return canonical shared launch serialization lock path under run_dir."""
+    base_dir = run_dir if run_dir is not None else os.environ.get("DECK_RUN_DIR", DEFAULT_RUN_DIR)
+    return os.path.join(base_dir, LAUNCH_LOCK_NAME)
+
+
+def ensure_lock_dir(lock_dir, create_dir=True):
+    """Validate (and optionally create) a 0700 lock directory, refusing symlinks."""
+    if not lock_dir:
+        return
+    if os.path.islink(lock_dir):
+        raise OSError(errno.ELOOP, "Refusing symlink lock directory", lock_dir)
+    if not os.path.lexists(lock_dir):
+        if not create_dir:
+            raise OSError(errno.ENOENT, "Lockfile directory does not exist", lock_dir)
+        os.makedirs(lock_dir, mode=0o700, exist_ok=True)
+    st = os.lstat(lock_dir)
+    if stat.S_ISLNK(st.st_mode):
+        raise OSError(errno.ELOOP, "Refusing symlink lock directory", lock_dir)
+    if not stat.S_ISDIR(st.st_mode):
+        raise OSError(errno.ENOTDIR, "Lockfile parent is not a directory", lock_dir)
+    if create_dir:
+        os.chmod(lock_dir, 0o700)
+
+
+def acquire_daemon_lock(lock_path, create_dir=True):
+    """Acquire a non-blocking exclusive flock on lock_path and record the current PID.
+
+    Refuses symlinks on both the lock directory and lockfile (O_NOFOLLOW),
+    enforces mode 0700 on created lock directories and 0600 on the lockfile,
+    and returns an open file object (or None if another process holds the lock).
+    """
+    lock_dir = os.path.dirname(lock_path)
+    if lock_dir:
+        ensure_lock_dir(lock_dir, create_dir=create_dir)
+
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(lock_path, flags, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "Lockfile is not a regular file", lock_path)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                os.close(fd)
+                return None
+            raise
+        os.fchmod(fd, 0o600)
+        lf = os.fdopen(fd, "r+")
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+    try:
+        lf.seek(0)
+        lf.truncate(0)
+        lf.write(f"{os.getpid()}\n")
+        lf.flush()
+    except Exception:
+        lf.close()
+        raise
+    return lf
+
+
+def is_lock_held(lock_path):
+    """Non-blocking probe: return True iff another process holds an flock on lock_path.
+
+    Does not create or truncate lock_path. Refuses symlinks with OSError(ELOOP).
+    """
+    lock_dir = os.path.dirname(lock_path)
+    if lock_dir and os.path.islink(lock_dir):
+        raise OSError(errno.ELOOP, "Refusing symlink lock directory", lock_dir)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(lock_path, flags)
+    except FileNotFoundError:
+        return False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "Lockfile is not a regular file", lock_path)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                return True
+            raise
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        return False
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+@contextlib.contextmanager
+def launch_lock(lock_path=None, timeout=5.0, poll_interval=0.05, create_dir=True):
+    """Acquire the shared launch serialization lock with bounded non-blocking retries.
+
+    Yields the open lock file object if acquired within timeout, or None on timeout.
+    Always releases the lock on context exit.
+    """
+    path = lock_path if lock_path is not None else launch_lock_path()
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    lf = None
+    while True:
+        lf = acquire_daemon_lock(path, create_dir=create_dir)
+        if lf is not None:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(poll_interval, remaining))
+    try:
+        yield lf
+    finally:
+        if lf is not None:
+            try:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            lf.close()
 
 
 def atomic_write_json(path, data, **dump_kwargs):

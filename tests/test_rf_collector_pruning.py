@@ -33,11 +33,13 @@ class TestRfCollectorPruning(unittest.TestCase):
         self._orig_db = rf_collector.DB
         self._orig_out = rf_collector.OUT
         self._orig_oui = rf_collector.OUI
+        self._orig_lock = rf_collector.LOCK
         self._orig_hist_t = dict(rf_collector.HIST_T)
 
         rf_collector.DB = self.db_path
         rf_collector.OUT = self.out_path
         rf_collector.OUI = self.oui_path
+        rf_collector.LOCK = os.path.join(self.tmpdir, "rf_collector.lock")
         rf_collector.HIST_T.clear()
 
         self.db = rf_collector.db_init()
@@ -50,6 +52,7 @@ class TestRfCollectorPruning(unittest.TestCase):
         rf_collector.DB = self._orig_db
         rf_collector.OUT = self._orig_out
         rf_collector.OUI = self._orig_oui
+        rf_collector.LOCK = self._orig_lock
         rf_collector.HIST_T.clear()
         rf_collector.HIST_T.update(self._orig_hist_t)
         shutil.rmtree(self.tmpdir, ignore_errors=True)

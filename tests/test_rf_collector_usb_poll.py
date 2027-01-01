@@ -31,10 +31,12 @@ class TestRfCollectorUsbPoll(unittest.TestCase):
 
         self._orig_db = rf_collector.DB
         self._orig_out = rf_collector.OUT
+        self._orig_lock = rf_collector.LOCK
         self._orig_seen_sdr = set(rf_collector.SEEN_SDR)
 
         rf_collector.DB = self.db_path
         rf_collector.OUT = self.out_path
+        rf_collector.LOCK = os.path.join(self.tmpdir, "rf_collector.lock")
         rf_collector.SEEN_SDR.clear()
 
         self.db = rf_collector.db_init()
@@ -46,6 +48,7 @@ class TestRfCollectorUsbPoll(unittest.TestCase):
             pass
         rf_collector.DB = self._orig_db
         rf_collector.OUT = self._orig_out
+        rf_collector.LOCK = self._orig_lock
         rf_collector.SEEN_SDR.clear()
         rf_collector.SEEN_SDR.update(self._orig_seen_sdr)
         shutil.rmtree(self.tmpdir, ignore_errors=True)

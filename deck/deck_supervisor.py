@@ -4,10 +4,32 @@
 # trust checks (zero steady-state shell forks).
 # Verifies REAL interpreter processes via /proc/*/cmdline so boot sh -c
 # wrappers can never mask a dead daemon (v1 sh bug, live-verified 2026-11-28).
-import json, math, os, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, time
+import atexit, errno, json, math, os, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, time
 import urllib.request
 
+_DECK_DIR = os.path.dirname(os.path.abspath(__file__))
+if _DECK_DIR not in sys.path:
+    sys.path.insert(0, _DECK_DIR)
+try:
+    from state_io import (
+        acquire_daemon_lock,
+        daemon_lock_path,
+        is_lock_held,
+        launch_lock,
+        launch_lock_path,
+    )
+except ImportError:  # pragma: no cover - package import path
+    from deck.state_io import (
+        acquire_daemon_lock,
+        daemon_lock_path,
+        is_lock_held,
+        launch_lock,
+        launch_lock_path,
+    )
+
 DECK = os.environ.get("DECK_DIR", "/root/deck")
+RUN_DIR = os.environ.get("DECK_RUN_DIR", os.path.join(DECK, "run"))
+LOCK = os.environ.get("DECK_SUPERVISOR_LOCK_FILE", os.path.join(RUN_DIR, "deck_supervisor.lock"))
 LOG_DIR = os.environ.get("DECK_LOG_DIR", os.path.join(DECK, "logs"))
 LOG = os.environ.get("DECK_LOG_FILE", os.path.join(LOG_DIR, "deck.log"))
 KMSG = os.environ.get("DECK_KMSG", "/dev/kmsg")
@@ -117,6 +139,127 @@ SHED_DAEMON_REL = (
     "sensor_daemon.py",
     "lab/wifi_motion_lab.py",
 )
+
+GUARDED_DAEMON_LOCKS = {
+    "lte_watch.py": "lte_watch",
+    "rf_collector.py": "rf_collector",
+    "rf_watchdog.py": "rf_watchdog",
+    "usb_pull.py": "usb_pull",
+    "lte_decode.py": "lte_decode",
+}
+HQ_FTM_EVICT_TIMEOUT = 2.0
+LAUNCH_LOCK_TIMEOUT = 5.0
+_SHED_LOCK_HANDLES = {}
+
+
+def _release_all_shed_locks():
+    for key in list(_SHED_LOCK_HANDLES):
+        fh = _SHED_LOCK_HANDLES.pop(key, None)
+        if fh is not None:
+            try:
+                fh.close()
+            except OSError:
+                pass
+
+
+atexit.register(_release_all_shed_locks)
+
+
+def acquire_lock(lock_path=None):
+    path = LOCK if lock_path is None else lock_path
+    return acquire_daemon_lock(path, create_dir=True)
+
+
+def _daemon_lock_for_path(daemon_path, run_dir):
+    name = GUARDED_DAEMON_LOCKS.get(os.path.basename(daemon_path))
+    if not name:
+        return None
+    return daemon_lock_path(name, run_dir=run_dir)
+
+
+def _sync_battery_shed_locks(shed_state, run_dir):
+    """Hold non-blocking kernel flock signals while battery shedding is active.
+
+    Kernel automatically releases these locks on process exit/crash/reboot so
+    Stage 2 sees live supervisor shedding without stale on-disk flags.
+    """
+    for state_key, lock_name in (
+        ("shed_ui", "battery_shed_ui"),
+        ("shed_daemons", "battery_shed_daemons"),
+    ):
+        cache_key = (run_dir, lock_name)
+        if shed_state.get(state_key):
+            existing = _SHED_LOCK_HANDLES.get(cache_key)
+            if existing is None or existing.closed:
+                try:
+                    lf = acquire_daemon_lock(
+                        daemon_lock_path(lock_name, run_dir=run_dir),
+                        create_dir=True,
+                    )
+                    if lf is not None:
+                        _SHED_LOCK_HANDLES[cache_key] = lf
+                except OSError:
+                    pass
+        else:
+            existing = _SHED_LOCK_HANDLES.pop(cache_key, None)
+            if existing is not None:
+                try:
+                    existing.close()
+                except OSError:
+                    pass
+
+
+def find_hq_ftm_pids(snapshot):
+    """Return PIDs (ints) of any hq_ftm process in snapshot, excluding self and lte_watch."""
+    self_pid = os.getpid()
+    pids = []
+    for pid_str, argv in snapshot:
+        if not argv:
+            continue
+        if any("lte_watch.py" in arg for arg in argv):
+            continue
+        if any("hq_ftm" in arg for arg in argv):
+            try:
+                pid_int = int(pid_str)
+            except ValueError:
+                continue
+            if pid_int != self_pid:
+                pids.append(pid_int)
+    return pids
+
+
+def evict_hq_ftm(snapshot=None, proc_root="/proc", timeout=HQ_FTM_EVICT_TIMEOUT, log_fn=None):
+    """Bounded eviction of hq_ftm before launching lte_watch.py."""
+    snap = snapshot_proc(proc_root) if snapshot is None else snapshot
+    pids = find_hq_ftm_pids(snap)
+    if not pids:
+        return []
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except (ProcessLookupError, OSError):
+            pass
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    halfway = time.monotonic() + max(0.0, float(timeout)) * 0.5
+    sent_kill = False
+    remaining = set(pids)
+    while remaining and time.monotonic() < deadline:
+        time.sleep(0.05)
+        cur = set(find_hq_ftm_pids(snapshot_proc(proc_root)))
+        remaining &= cur
+        if remaining and not sent_kill and time.monotonic() >= halfway:
+            sent_kill = True
+            for pid in list(remaining):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except (ProcessLookupError, OSError):
+                    pass
+    if log_fn is not None:
+        log_fn(
+            "[SUP] evicted hq_ftm pids=%s before launching lte_watch.py"
+            % ",".join(str(p) for p in pids)
+        )
+    return pids
 
 
 def verify_trusted_dir(path, expected_uid=0):
@@ -1243,11 +1386,17 @@ def run_cycle(
     enable_sensor_daemon=None,
     input_devices_path=None,
     input_dev_dir=None,
+    run_dir=None,
 ):
     """Execute one supervision cycle using a single /proc snapshot and in-process trust checks."""
     global last_sntp
 
     base_deck = DECK if deck_dir is None else deck_dir
+    effective_run_dir = (
+        run_dir
+        if run_dir is not None
+        else (os.path.join(base_deck, "run") if deck_dir is not None else RUN_DIR)
+    )
     target_log = LOG if log_path is None else log_path
     uid = EXPECTED_UID if expected_uid is None else expected_uid
     state = _REFUSAL_STATE if refusal_state is None else refusal_state
@@ -1274,7 +1423,7 @@ def run_cycle(
 
     snapshot = snapshot_proc(proc_root)
 
-    # 0. Tiered battery load shedding (in-memory hysteresis; no on-disk flags)
+    # 0. Tiered battery load shedding (in-memory hysteresis; kernel flock signals for Stage 2)
     battery_cap = _evaluate_battery_shedding(
         base_deck=base_deck,
         snapshot=snapshot,
@@ -1283,11 +1432,13 @@ def run_cycle(
         log_line=log_line,
         battery_capacity_path=battery_capacity_path,
     )
+    _sync_battery_shed_locks(bstate, effective_run_dir)
     shed_daemon_paths = {
         os.path.normpath(os.path.join(base_deck, rel)) for rel in SHED_DAEMON_REL
     }
 
     # 1. Core Python daemons
+    shared_launch_lock = launch_lock_path(effective_run_dir)
     for path in daemon_list:
         if bstate.get("shed_daemons") and os.path.normpath(path) in shed_daemon_paths:
             continue
@@ -1298,13 +1449,44 @@ def run_cycle(
         if not ok:
             _record_refusal(path, path, err, state, log_line)
             continue
+        dlock = _daemon_lock_for_path(path, effective_run_dir)
         try:
-            p = _spawn_daemon([PYTHON_BIN, "-u", path], target_log, kmsg_path, uid)
+            with launch_lock(shared_launch_lock, timeout=LAUNCH_LOCK_TIMEOUT, create_dir=True) as llf:
+                if llf is None:
+                    log_line("[SUP] launch lock busy (%s); deferring %s" % (shared_launch_lock, path))
+                    continue
+                if dlock is not None:
+                    try:
+                        if is_lock_held(dlock):
+                            _clear_refusal(path, state)
+                            continue
+                    except OSError as exc:
+                        _record_refusal(
+                            path,
+                            dlock,
+                            "unsafe daemon lockfile: %s" % exc,
+                            state,
+                            log_line,
+                        )
+                        continue
+                if os.path.basename(path) == "lte_watch.py":
+                    evict_hq_ftm(snapshot=snapshot, proc_root=proc_root, log_fn=log_line)
+                try:
+                    p = _spawn_daemon([PYTHON_BIN, "-u", path], target_log, kmsg_path, uid)
+                except OSError as exc:
+                    _record_refusal(path, path, "spawn failed: %s" % exc, state, log_line)
+                    continue
+                _clear_refusal(path, state)
+                log_line("[SUP] relaunched %s pid=%d" % (path, p.pid))
         except OSError as exc:
-            _record_refusal(path, path, "spawn failed: %s" % exc, state, log_line)
+            _record_refusal(
+                path,
+                shared_launch_lock,
+                "launch lock error: %s" % exc,
+                state,
+                log_line,
+            )
             continue
-        _clear_refusal(path, state)
-        log_line("[SUP] relaunched %s pid=%d" % (path, p.pid))
 
     # 2. Optional capability-gated sensor daemon (sensor_daemon.py)
     sensor_script = os.path.join(base_deck, "sensor_daemon.py")
@@ -1392,21 +1574,42 @@ def run_cycle(
     elif is_kiosk_alive(KIOSK_PKG, snapshot):
         _clear_refusal("kiosk", state)
     else:
-        ok, _rc, err_text = _run_android_cmd([AM_BIN, "start", "-n", KIOSK_ACTIVITY])
-        if not ok:
+        kiosk_lock = daemon_lock_path("kiosk", run_dir=effective_run_dir)
+        try:
+            kiosk_lf = acquire_daemon_lock(kiosk_lock, create_dir=True)
+        except OSError as exc:
             _record_refusal(
                 "kiosk",
-                AM_BIN,
-                "kiosk launch failed: %s" % err_text,
+                kiosk_lock,
+                "kiosk lock error: %s" % exc,
                 state,
                 log_line,
             )
-        else:
+            kiosk_lf = False
+        if kiosk_lf is None:
             _clear_refusal("kiosk", state)
-            if kiosk_wait and kiosk_wait > 0:
-                time.sleep(kiosk_wait)
-            kiosk_pid = find_kiosk_pid(KIOSK_PKG, snapshot_proc(proc_root)) or ""
-            log_line("[SUP] kiosk check relaunch pid=%s" % kiosk_pid)
+        elif kiosk_lf is not False:
+            try:
+                ok, _rc, err_text = _run_android_cmd([AM_BIN, "start", "-n", KIOSK_ACTIVITY])
+                if not ok:
+                    _record_refusal(
+                        "kiosk",
+                        AM_BIN,
+                        "kiosk launch failed: %s" % err_text,
+                        state,
+                        log_line,
+                    )
+                else:
+                    _clear_refusal("kiosk", state)
+                    if kiosk_wait and kiosk_wait > 0:
+                        time.sleep(kiosk_wait)
+                    kiosk_pid = find_kiosk_pid(KIOSK_PKG, snapshot_proc(proc_root)) or ""
+                    log_line("[SUP] kiosk check relaunch pid=%s" % kiosk_pid)
+            finally:
+                try:
+                    kiosk_lf.close()
+                except OSError:
+                    pass
 
     # 5. Periodic clock discipline and daily export
     if run_periodic:
@@ -1418,9 +1621,24 @@ def run_cycle(
 
 
 def main():
-    while True:
-        run_cycle()
-        time.sleep(20)
+    try:
+        lf = acquire_lock(LOCK)
+    except OSError as exc:
+        print(
+            "[SUP] failed to open lockfile %s: %s" % (LOCK, exc),
+            file=sys.stderr,
+            flush=True,
+        )
+        sys.exit(1)
+    if lf is None:
+        print("[SUP] another instance holds %s — exiting" % LOCK, flush=True)
+        sys.exit(0)
+    try:
+        while True:
+            run_cycle()
+            time.sleep(20)
+    finally:
+        lf.close()
 
 
 if __name__ == "__main__":
