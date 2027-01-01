@@ -3,11 +3,10 @@
 from pycrate_core.utils import pack_val, TYPE_UINT
 from collections import defaultdict, namedtuple
 from pycrate_asn1dir import RRC3G
+from ..protocol.framing import FramingError, parse_wcdma_signalling
 from ..protocol.log_types import *
 from traceback import format_exc
-from struct import pack, unpack
 from logging import warning
-from time import time
 
 RRC3G.ASN1Obj._SILENT = True
 
@@ -238,6 +237,230 @@ def print_sib_decoding_error(decoding_error):
     print(decoding_error)
 
 
+class SibReassembler:
+    """Stateful per-session 3G WCDMA SIB reassembler.
+
+    Owns per-instance SIB segment buffers and extension SIB schedules, uses
+    the shared WCDMA header parser, and resets ASN.1 decoder objects before
+    each ``from_uper()`` call to avoid stale-value leakage.
+    """
+
+    def __init__(
+        self,
+        on_decoded_sib=None,
+        on_sib_decoding_error=print_sib_decoding_error,
+    ):
+        self.on_decoded_sib = on_decoded_sib
+        self.on_sib_decoding_error = on_sib_decoding_error
+        self.bearer_to_sib_schedule_to_sib_type = defaultdict(dict)
+        self.bearer_to_sib_type_to_sib = defaultdict(lambda: defaultdict(SIB))
+
+    def reset(self):
+        self.bearer_to_sib_schedule_to_sib_type.clear()
+        self.bearer_to_sib_type_to_sib.clear()
+
+    def process_log(
+        self, log_type, log_payload, log_header=b'', timestamp=0, warn=warning
+    ):
+        if log_type != WCDMA_SIGNALLING_MESSAGE:  # 0x412f
+            return []
+
+        try:
+            frame = parse_wcdma_signalling(log_payload)
+        except FramingError as exc:
+            warn(str(exc))
+            return []
+
+        if frame is None:
+            return []
+
+        return self.process_wcdma_frame(
+            frame.channel_type,
+            frame.radio_bearer,
+            frame.payload,
+            timestamp=timestamp,
+            warn=warn,
+        )
+
+    def process_wcdma_frame(
+        self, channel_type, radio_bearer, packet, timestamp=0, warn=warning
+    ):
+        pycrate_class = {
+            RRCLOG_SIG_UL_CCCH: RRC3G.Class_definitions.UL_CCCH_Message,
+            RRCLOG_SIG_UL_DCCH: RRC3G.Class_definitions.UL_DCCH_Message,
+            RRCLOG_SIG_DL_CCCH: RRC3G.Class_definitions.DL_CCCH_Message,
+            RRCLOG_SIG_DL_DCCH: RRC3G.Class_definitions.DL_DCCH_Message,
+            RRCLOG_SIG_DL_BCCH_BCH: RRC3G.Class_definitions.BCCH_BCH_Message,
+            RRCLOG_SIG_DL_BCCH_FACH: RRC3G.Class_definitions.BCCH_FACH_Message,
+            RRCLOG_SIG_DL_PCCH: RRC3G.Class_definitions.PCCH_Message,
+        }.get(channel_type)
+
+        if pycrate_class is None:
+            warn(
+                'Unknown log type received for WCDMA_SIGNALLING_MESSAGE: %d'
+                % channel_type
+            )
+            return []
+
+        """
+            Decode the PER-encoded RRC object
+        """
+
+        rrc_object = pycrate_class
+        _reset_asn1_obj(rrc_object)
+        try:
+            rrc_object.from_uper(packet)
+        except Exception:
+            _reset_asn1_obj(rrc_object)
+            if self.on_sib_decoding_error is not None:
+                self.on_sib_decoding_error(
+                    'ERROR: RRC decoding failed (%s): %s'
+                    % (repr(packet), format_exc())
+                )
+            return []
+
+        message = rrc_object()['message']
+        decoded_results = []
+
+        if type(message) == dict:
+            """
+                Deal with firstSegment, subsequentSegment, lastSegmentShort, etc.
+            """
+
+            rrc_payload_type, rrc_payload = message['payload']
+
+            # rrc_payload should be made like {'kind_of_segment': dict_representing_the_segment}
+
+            if 'And' not in rrc_payload_type:
+                rrc_payload = {rrc_payload_type: rrc_payload}
+            else:
+                rrc_payload = dict(rrc_payload)
+
+            for rrc_item_type, rrc_item in sorted(dict(rrc_payload).items()):
+                if '-List' in rrc_item_type:
+                    for list_item_nb, list_item in enumerate(rrc_item):
+                        rrc_payload[
+                            rrc_item_type.replace('-List', '')
+                            + str(list_item_nb)
+                        ] = list_item
+
+                    del rrc_payload[rrc_item_type]
+
+            # Iterate over each segment
+
+            for rrc_item_type, rrc_item in sorted(rrc_payload.items()):
+                if not rrc_item:
+                    continue
+
+                is_final = False  # Is this the last segment?
+                segment_index = 0
+                segment_data_int, segment_data_bitlen = (
+                    rrc_item.get('sib-Data-fixed')
+                    or rrc_item['sib-Data-variable']
+                )
+
+                if rrc_item_type == 'firstSegment':
+                    segment_index = 0
+
+                elif rrc_item_type == 'subsequentSegment':
+                    segment_index = rrc_item['segmentIndex']
+
+                elif rrc_item_type in ('lastSegment', 'lastSegmentShort'):
+                    segment_index = rrc_item['segmentIndex']
+                    is_final = True
+
+                elif 'completeSIB' in rrc_item_type:
+                    segment_index = 0
+                    is_final = True
+
+                else:
+                    raise NotImplementedError
+
+                sib_type = rrc_item['sib-Type']
+                sib_py_class = self.bearer_to_sib_type_to_sib[radio_bearer][
+                    sib_type
+                ]
+                decoded_sib = sib_py_class.add_segment_and_decode(
+                    radio_bearer,
+                    message['sfn-Prime'],
+                    sib_type,
+                    segment_index,
+                    is_final,
+                    segment_data_int,
+                    segment_data_bitlen,
+                    self.on_sib_decoding_error or (lambda _err: None),
+                    self.bearer_to_sib_schedule_to_sib_type,
+                )
+
+                if decoded_sib:
+                    sib_type, sib_dict, sib_bytes = decoded_sib
+                    rrc_sfn = message['sfn-Prime']
+                    decoded_results.append(
+                        (sib_type, sib_dict, sib_bytes, rrc_sfn, timestamp)
+                    )
+
+                    if self.on_decoded_sib is not None:
+                        self.on_decoded_sib(
+                            sib_type,
+                            sib_dict,
+                            sib_bytes,
+                            rrc_sfn,
+                            timestamp,
+                        )
+
+                    self._update_extension_schedules(radio_bearer, sib_dict)
+
+        return decoded_results
+
+    def _update_extension_schedules(self, radio_bearer, sib_dict):
+        """Record extension SIB schedules contained in MIBs and SBs."""
+        message_exts = dict(sib_dict)
+
+        for extension_level in [
+            'v690NonCriticalExtensions',
+            'v6b0NonCriticalExtensions',
+            'masterInformationBlock-v6b0ext',
+            'sysInfoTypeSB1-v6b0ext',
+            'sysInfoTypeSB2-v6b0ext',
+            'v860NonCriticalExtensions',
+            'masterInformationBlock-v860ext',
+            'sysInfoTypeSB1-v860ext',
+            'sysInfoTypeSB2-v860ext',
+        ]:
+            if extension_level in message_exts:
+                message_exts.update(message_exts[extension_level])
+
+                extension_sibs = message_exts[extension_level].get(
+                    'extSIBTypeInfoSchedulingInfo-List'
+                )
+                if extension_sibs:
+                    for extension_sib in extension_sibs:
+                        sib_type = (
+                            extension_sib.get('extensionSIB-Type')
+                            or extension_sib['extensionSIB-Type2']
+                        )
+                        sib_type = sib_type[0]
+
+                        sib_period, sib_position = extension_sib[
+                            'schedulingInfo'
+                        ]['scheduling']['sib-Pos']
+                        sib_period = int(sib_period.replace('rep', '')) // 2
+
+                        num_segments = extension_sib['schedulingInfo'][
+                            'scheduling'
+                        ]['segCount']
+
+                        sib_schedule = SIBSchedule(
+                            sib_period,
+                            sib_position,
+                            num_segments,
+                        )
+
+                        self.bearer_to_sib_schedule_to_sib_type[radio_bearer][
+                            sib_schedule
+                        ] = sib_type
+
+
 class DecodedSibsDumper(EnableLogMixin):
     def __init__(
         self,
@@ -251,237 +474,22 @@ class DecodedSibsDumper(EnableLogMixin):
         self.on_sib_decoding_error = on_sib_decoding_error
 
         self.limit_registered_logs = TYPES_FOR_RAW_PACKET_LOGGING
-        self._init_sib_state()
-
-    def _init_sib_state(self):
-        self.bearer_to_sib_schedule_to_sib_type = defaultdict(dict)
-        self.bearer_to_sib_type_to_sib = defaultdict(lambda: defaultdict(SIB))
+        self._sib_reassembler = SibReassembler(
+            on_decoded_sib=on_decoded_sib,
+            on_sib_decoding_error=on_sib_decoding_error,
+        )
+        self.bearer_to_sib_schedule_to_sib_type = (
+            self._sib_reassembler.bearer_to_sib_schedule_to_sib_type
+        )
+        self.bearer_to_sib_type_to_sib = (
+            self._sib_reassembler.bearer_to_sib_type_to_sib
+        )
 
     def on_log(self, log_type, log_payload, log_header, timestamp=0):
-
-        if log_type == WCDMA_SIGNALLING_MESSAGE:  # 0x412f
-            if len(log_payload) < 4:
-                warning(
-                    'Truncated WCDMA_SIGNALLING_MESSAGE header (%d bytes)'
-                    % len(log_payload)
-                )
-                return
-
-            (channel_type, radio_bearer, length), signalling_message = (
-                unpack('<BBH', log_payload[:4]),
-                log_payload[4:],
-            )
-
-            if channel_type in (
-                254,
-                255,
-                0x89,
-                0xF0,
-                RRCLOG_EXTENSION_SIB,
-                RRCLOG_SIB_CONTAINER,
-            ):
-                return  # Frames containing only a MIB, extension SIB, or unimplemented container
-
-            if (
-                channel_type >= 0x80
-            ):  # We are in presence of an explicit ARFCN/PSC
-                if len(signalling_message) < 4:
-                    warning(
-                        'Truncated WCDMA_SIGNALLING_MESSAGE ARFCN/PSC header (%d bytes)'
-                        % len(log_payload)
-                    )
-                    return
-                channel_type -= 0x80
-                signalling_message = signalling_message[4:]
-
-            if channel_type in (
-                RRCLOG_EXTENSION_SIB,
-                RRCLOG_SIB_CONTAINER,
-            ):
-                return
-
-            if len(signalling_message) < length:
-                warning(
-                    'Truncated WCDMA_SIGNALLING_MESSAGE payload (declared %d bytes, got %d)'
-                    % (length, len(signalling_message))
-                )
-                return
-
-            packet = signalling_message[:length]
-
-            pycrate_class = {
-                RRCLOG_SIG_UL_CCCH: RRC3G.Class_definitions.UL_CCCH_Message,
-                RRCLOG_SIG_UL_DCCH: RRC3G.Class_definitions.UL_DCCH_Message,
-                RRCLOG_SIG_DL_CCCH: RRC3G.Class_definitions.DL_CCCH_Message,
-                RRCLOG_SIG_DL_DCCH: RRC3G.Class_definitions.DL_DCCH_Message,
-                RRCLOG_SIG_DL_BCCH_BCH: RRC3G.Class_definitions.BCCH_BCH_Message,
-                RRCLOG_SIG_DL_BCCH_FACH: RRC3G.Class_definitions.BCCH_FACH_Message,
-                RRCLOG_SIG_DL_PCCH: RRC3G.Class_definitions.PCCH_Message,
-            }.get(channel_type)
-
-            if pycrate_class is None:
-                warning(
-                    'Unknown log type received for WCDMA_SIGNALLING_MESSAGE: %d'
-                    % channel_type
-                )
-                return
-
-            """
-                Decode the PER-encoded RRC object
-            """
-
-            rrc_object = pycrate_class
-            _reset_asn1_obj(rrc_object)
-            try:
-                rrc_object.from_uper(packet)
-            except Exception:
-                _reset_asn1_obj(rrc_object)
-                self.on_sib_decoding_error(
-                    'ERROR: RRC decoding failed (%s): %s'
-                    % (repr(packet), format_exc())
-                )
-                return
-
-            message = rrc_object()['message']
-
-            if type(message) == dict:
-                """
-                    Deal with firstSegment, subsequentSegment, lastSegmentShort, etc.
-                """
-
-                rrc_payload_type, rrc_payload = message['payload']
-
-                # rrc_payload should be made like {'kind_of_segment': dict_representing_the_segment}
-
-                if 'And' not in rrc_payload_type:
-                    rrc_payload = {rrc_payload_type: rrc_payload}
-
-                for rrc_item_type, rrc_item in sorted(
-                    dict(rrc_payload).items()
-                ):
-                    if '-List' in rrc_item_type:
-                        for list_item_nb, list_item in enumerate(rrc_item):
-                            rrc_payload[
-                                rrc_item_type.replace('-List', '')
-                                + str(list_item_nb)
-                            ] = list_item
-
-                        del rrc_payload[rrc_item_type]
-
-                # Iterate over each segment
-
-                for rrc_item_type, rrc_item in sorted(rrc_payload.items()):
-                    if not rrc_item:
-                        continue
-
-                    is_final = False  # Is this the last segment?
-                    segment_index = 0
-                    segment_data_int, segment_data_bitlen = (
-                        rrc_item.get('sib-Data-fixed')
-                        or rrc_item['sib-Data-variable']
-                    )
-
-                    if rrc_item_type == 'firstSegment':
-                        segment_index = 0
-
-                    elif rrc_item_type == 'subsequentSegment':
-                        segment_index = rrc_item['segmentIndex']
-
-                    elif rrc_item_type in ('lastSegment', 'lastSegmentShort'):
-                        segment_index = rrc_item['segmentIndex']
-                        is_final = True
-
-                    elif 'completeSIB' in rrc_item_type:
-                        segment_index = 0
-                        is_final = True
-
-                    else:
-                        raise NotImplementedError
-
-                    sib_type = rrc_item['sib-Type']
-                    sib_py_class = self.bearer_to_sib_type_to_sib[
-                        radio_bearer
-                    ][sib_type]
-                    decoded_sib = sib_py_class.add_segment_and_decode(
-                        radio_bearer,
-                        message['sfn-Prime'],
-                        sib_type,
-                        segment_index,
-                        is_final,
-                        segment_data_int,
-                        segment_data_bitlen,
-                        self.on_sib_decoding_error,
-                        self.bearer_to_sib_schedule_to_sib_type,
-                    )
-
-                    if decoded_sib:
-                        sib_type, sib_dict, sib_bytes = decoded_sib
-
-                        self.on_decoded_sib(
-                            sib_type,
-                            sib_dict,
-                            sib_bytes,
-                            message['sfn-Prime'],
-                            timestamp,
-                        )
-
-                        """
-                            Deal with extensions schedule information contained in MIBs and SBs
-                        """
-
-                        message_exts = dict(sib_dict)
-
-                        for extension_level in [
-                            'v690NonCriticalExtensions',
-                            'v6b0NonCriticalExtensions',
-                            'masterInformationBlock-v6b0ext',
-                            'sysInfoTypeSB1-v6b0ext',
-                            'sysInfoTypeSB2-v6b0ext',
-                            'v860NonCriticalExtensions',
-                            'masterInformationBlock-v860ext',
-                            'sysInfoTypeSB1-v860ext',
-                            'sysInfoTypeSB2-v860ext',
-                        ]:
-                            if extension_level in message_exts:
-                                message_exts.update(
-                                    message_exts[extension_level]
-                                )
-
-                                extension_sibs = message_exts[
-                                    extension_level
-                                ].get('extSIBTypeInfoSchedulingInfo-List')
-                                if extension_sibs:
-                                    for extension_sib in extension_sibs:
-                                        sib_type = (
-                                            extension_sib.get(
-                                                'extensionSIB-Type'
-                                            )
-                                            or extension_sib[
-                                                'extensionSIB-Type2'
-                                            ]
-                                        )
-                                        sib_type = sib_type[0]
-
-                                        sib_period, sib_position = (
-                                            extension_sib['schedulingInfo'][
-                                                'scheduling'
-                                            ]['sib-Pos']
-                                        )
-                                        sib_period = (
-                                            int(sib_period.replace('rep', ''))
-                                            // 2
-                                        )
-
-                                        num_segments = extension_sib[
-                                            'schedulingInfo'
-                                        ]['scheduling']['segCount']
-
-                                        sib_schedule = SIBSchedule(
-                                            sib_period,
-                                            sib_position,
-                                            num_segments,
-                                        )
-
-                                        self.bearer_to_sib_schedule_to_sib_type[
-                                            radio_bearer
-                                        ][sib_schedule] = sib_type
+        self._sib_reassembler.on_decoded_sib = self.on_decoded_sib
+        self._sib_reassembler.on_sib_decoding_error = (
+            self.on_sib_decoding_error
+        )
+        self._sib_reassembler.process_log(
+            log_type, log_payload, log_header, timestamp=timestamp, warn=warning
+        )
