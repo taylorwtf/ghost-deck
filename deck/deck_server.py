@@ -3,6 +3,7 @@
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
 import base64, contextlib, datetime, errno, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, shutil, signal, socket, sqlite3, stat, subprocess, sys, tempfile, threading, time
 from collections import OrderedDict, deque
+from html.parser import HTMLParser
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import urllib.error
@@ -3094,6 +3095,394 @@ _WIFI_KEY_NORM_SQL_PREDICATE = (
 )
 
 
+SELFPULL_BASE_URL = os.environ.get("DECK_SELFPULL_BASE_URL", "http://127.0.0.1:8099")
+SELFPULL_TIMEOUT = 20
+SELFPULL_MAX_MANIFEST_BYTES = 64 * 1024
+SELFPULL_MAX_FILE_BYTES = 8 * 1024 * 1024
+SELFPULL_ALLOWED_FILES = (
+    "lte_decode.py",
+    "deck_server.py",
+    "usb_pull.py",
+    "rf_collector.py",
+    "rf_watchdog.py",
+    "lte/lte_watch.py",
+    "index.html",
+)
+SELFPULL_ALLOWED_SET = frozenset(SELFPULL_ALLOWED_FILES)
+SELFPULL_PATH_ALIASES = {
+    "lte_watch.py": "lte/lte_watch.py",
+}
+_SELFPULL_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_SELFPULL_HTML_PREFIX_RE = re.compile(rb"^\s*(?:<!doctype\s+html|<html\b|<head\b|<body\b)", re.IGNORECASE)
+_SELFPULL_LOCK = threading.Lock()
+
+
+class _SelfpullHtmlValidator(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=False)
+        self.saw_doctype = False
+        self.start_tags = set()
+        self.end_tags = set()
+
+    def handle_decl(self, decl):
+        if decl.strip().lower().startswith("doctype html"):
+            self.saw_doctype = True
+
+    def handle_starttag(self, tag, attrs):
+        self.start_tags.add(tag.lower())
+
+    def handle_endtag(self, tag):
+        self.end_tags.add(tag.lower())
+
+
+def build_selfpull_manifest(deck_dir, files=SELFPULL_ALLOWED_FILES):
+    """Build a canonical self-pull manifest dict for the allowlisted deck files."""
+    entries = {}
+    for rel_path in files:
+        full_path = os.path.join(deck_dir, rel_path)
+        with open(full_path, "rb") as fh:
+            data = fh.read()
+        entries[rel_path] = {
+            "size": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+        }
+    return {"version": 1, "files": entries}
+
+
+def _normalize_selfpull_manifest_path(raw_path):
+    if not isinstance(raw_path, str) or not raw_path:
+        return None, None, "empty path"
+    if raw_path != raw_path.strip() or raw_path.startswith("/") or "\\" in raw_path:
+        return None, None, f"disallowed path: {raw_path!r}"
+    for ch in raw_path:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F or ch in ("%", "?", "#"):
+            return None, None, f"invalid character in path: {raw_path!r}"
+    parts = raw_path.split("/")
+    if any(seg in ("", ".", "..") for seg in parts):
+        return None, None, f"path traversal rejected: {raw_path!r}"
+    canonical = SELFPULL_PATH_ALIASES.get(raw_path, raw_path)
+    if canonical not in SELFPULL_ALLOWED_SET:
+        return None, None, f"path not in allowlist: {raw_path!r}"
+    return canonical, raw_path, None
+
+
+def _parse_selfpull_manifest(raw_bytes):
+    if not raw_bytes:
+        return None, {"manifest.json": "empty manifest response"}
+    if _SELFPULL_HTML_PREFIX_RE.match(raw_bytes):
+        return None, {"manifest.json": "received HTML instead of JSON manifest"}
+    try:
+        doc = json.loads(raw_bytes.decode("utf-8"))
+    except Exception as exc:
+        return None, {"manifest.json": f"invalid JSON manifest: {exc}"}
+    if not isinstance(doc, dict):
+        return None, {"manifest.json": "manifest root must be a JSON object"}
+    raw_files = doc.get("files")
+    items = []
+    if isinstance(raw_files, dict):
+        for path_key, meta in raw_files.items():
+            items.append((path_key, meta))
+    elif isinstance(raw_files, list):
+        for entry in raw_files:
+            if not isinstance(entry, dict):
+                return None, {"manifest.json": "manifest file entry must be an object"}
+            items.append((entry.get("path"), entry))
+    else:
+        return None, {"manifest.json": "manifest missing 'files' mapping"}
+
+    errors = {}
+    parsed = {}
+    for raw_path, meta in items:
+        canonical, fetch_path, path_err = _normalize_selfpull_manifest_path(raw_path)
+        if path_err:
+            errors[str(raw_path or "manifest.json")] = path_err
+            continue
+        if canonical in parsed:
+            errors[canonical] = f"duplicate manifest entry for {canonical}"
+            continue
+        if not isinstance(meta, dict):
+            errors[canonical] = "manifest entry metadata must be an object"
+            continue
+        size = meta.get("size")
+        if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+            errors[canonical] = f"invalid size: {size!r}"
+            continue
+        if size > SELFPULL_MAX_FILE_BYTES:
+            errors[canonical] = f"size {size} exceeds limit {SELFPULL_MAX_FILE_BYTES}"
+            continue
+        sha = meta.get("sha256")
+        if not isinstance(sha, str) or not _SELFPULL_SHA256_RE.match(sha):
+            errors[canonical] = "invalid or missing sha256 hex digest"
+            continue
+        parsed[canonical] = {
+            "fetch_path": fetch_path,
+            "size": size,
+            "sha256": sha.lower(),
+        }
+
+    missing = [p for p in SELFPULL_ALLOWED_FILES if p not in parsed]
+    if missing:
+        for mp in missing:
+            errors.setdefault(mp, "missing from manifest")
+    if errors:
+        return None, errors
+    return parsed, {}
+
+
+def _validate_staged_python(canonical_path, data):
+    if not data:
+        return "empty Python file"
+    if b"\x00" in data:
+        return "NUL byte in Python file"
+    if _SELFPULL_HTML_PREFIX_RE.match(data):
+        return "received HTML payload instead of Python source"
+    try:
+        compile(data, canonical_path, "exec")
+    except (SyntaxError, ValueError, TypeError) as exc:
+        return f"Python syntax error: {exc}"
+    return None
+
+
+def _validate_staged_html(canonical_path, data):
+    if not data:
+        return "empty HTML file"
+    if b"\x00" in data:
+        return "NUL byte in HTML file"
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return f"invalid UTF-8 in HTML: {exc}"
+    parser = _SelfpullHtmlValidator()
+    try:
+        parser.feed(text)
+        parser.close()
+    except Exception as exc:
+        return f"HTML parse error: {exc}"
+    if not (parser.saw_doctype or "html" in parser.start_tags):
+        return "missing <!DOCTYPE html> or <html> tag"
+    if "html" not in parser.start_tags or "html" not in parser.end_tags:
+        return "incomplete HTML document (missing <html> or </html>)"
+    if "body" not in parser.start_tags or "body" not in parser.end_tags:
+        return "incomplete HTML document (missing <body> or </body>)"
+    return None
+
+
+def _harden_selfpull_path(path, mode):
+    os.chmod(path, mode)
+    if os.geteuid() == 0:
+        os.chown(path, 0, 0)
+
+
+def _fetch_selfpull_url(url, max_bytes, timeout):
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with _HA_PROXY_OPENER.open(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", None)
+            if status is None and hasattr(resp, "getcode"):
+                status = resp.getcode()
+            if status is None:
+                status = 200
+            if 300 <= status < 400:
+                return None, f"HTTP {status} redirect blocked"
+            if status != 200:
+                return None, f"HTTP {status}"
+            return _read_bounded(resp, max_bytes), None
+    except urllib.error.HTTPError as exc:
+        try:
+            if 300 <= exc.code < 400:
+                return None, f"HTTP {exc.code} redirect blocked"
+            return None, f"HTTP {exc.code}"
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
+    except _UpstreamResponseTooLarge as exc:
+        return None, str(exc)
+    except Exception as exc:
+        return None, str(exc)[:160]
+
+
+def _perform_selfpull(deck_root=None, base_url=None, timeout=None):
+    if not _SELFPULL_LOCK.acquire(blocking=False):
+        return {
+            "ok": False,
+            "busy": True,
+            "err": "selfpull already in progress",
+            "errors": {"selfpull": "already in progress"},
+        }
+    stage_dir = None
+    backup_dir = None
+    try:
+        target_root = os.path.abspath(DECK_DIR if deck_root is None else deck_root)
+        url_base = (SELFPULL_BASE_URL if base_url is None else base_url).rstrip("/")
+        req_timeout = SELFPULL_TIMEOUT if timeout is None else timeout
+
+        if os.path.islink(target_root) or not os.path.isdir(target_root):
+            err = f"untrusted deck root: {target_root}"
+            return {"ok": False, "err": err, "errors": {"deck_root": err}}
+
+        manifest_bytes, fetch_err = _fetch_selfpull_url(
+            f"{url_base}/manifest.json", SELFPULL_MAX_MANIFEST_BYTES, req_timeout
+        )
+        if fetch_err:
+            err = f"manifest fetch failed: {fetch_err}"
+            evt("CTRL", ("selfpull failed: " + err)[:180])
+            return {"ok": False, "err": err, "errors": {"manifest.json": fetch_err}}
+
+        manifest, parse_errors = _parse_selfpull_manifest(manifest_bytes)
+        if parse_errors:
+            first_key = next(iter(parse_errors))
+            err = f"manifest invalid ({first_key}: {parse_errors[first_key]})"
+            evt("CTRL", ("selfpull failed: " + err)[:180])
+            return {"ok": False, "err": err, "errors": parse_errors}
+
+        stage_dir = tempfile.mkdtemp(prefix=".selfpull_stage.", dir=target_root)
+        _harden_selfpull_path(stage_dir, 0o700)
+
+        errors = {}
+        staged_info = []
+        # Stage and validate every file before touching any live file.
+        for canonical_path in SELFPULL_ALLOWED_FILES:
+            meta = manifest[canonical_path]
+            file_url = f"{url_base}/{meta['fetch_path']}"
+            data, dl_err = _fetch_selfpull_url(file_url, SELFPULL_MAX_FILE_BYTES, req_timeout)
+            if dl_err:
+                errors[canonical_path] = f"download failed: {dl_err}"
+                continue
+            if not data:
+                errors[canonical_path] = "empty (0-byte) payload"
+                continue
+            if len(data) != meta["size"]:
+                errors[canonical_path] = (
+                    f"size mismatch: got {len(data)} bytes, expected {meta['size']}"
+                )
+                continue
+            actual_sha = hashlib.sha256(data).hexdigest()
+            if not hmac.compare_digest(actual_sha, meta["sha256"]):
+                errors[canonical_path] = (
+                    f"sha256 mismatch: got {actual_sha[:16]}..., expected {meta['sha256'][:16]}..."
+                )
+                continue
+
+            if canonical_path.endswith(".py"):
+                val_err = _validate_staged_python(canonical_path, data)
+            elif canonical_path == "index.html":
+                val_err = _validate_staged_html(canonical_path, data)
+            else:
+                val_err = f"unsupported file type: {canonical_path}"
+            if val_err:
+                errors[canonical_path] = val_err
+                continue
+
+            staged_path = os.path.join(stage_dir, canonical_path)
+            staged_parent = os.path.dirname(staged_path)
+            os.makedirs(staged_parent, mode=0o700, exist_ok=True)
+            with open(staged_path, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            file_mode = 0o755 if canonical_path.endswith(".py") else 0o644
+            _harden_selfpull_path(staged_path, file_mode)
+            staged_info.append((canonical_path, staged_path, len(data), actual_sha))
+
+        if errors:
+            first_key = next(iter(errors))
+            err = f"validation failed ({first_key}: {errors[first_key]})"
+            evt("CTRL", ("selfpull rejected: " + err)[:180])
+            return {"ok": False, "err": err, "errors": errors}
+
+        # Verify live target paths and parent directories before modifying anything.
+        resolved_root = os.path.realpath(target_root)
+        for canonical_path, _staged_path, _size, _sha in staged_info:
+            live_path = os.path.join(target_root, canonical_path)
+            live_parent = os.path.dirname(live_path)
+            if os.path.islink(live_parent):
+                errors[canonical_path] = f"target parent is a symlink: {live_parent}"
+                continue
+            if os.path.islink(live_path):
+                errors[canonical_path] = f"target file is a symlink: {live_path}"
+                continue
+            if os.path.exists(live_path) and not os.path.isfile(live_path):
+                errors[canonical_path] = f"target is not a regular file: {live_path}"
+                continue
+            if os.path.exists(live_parent):
+                if not os.path.isdir(live_parent):
+                    errors[canonical_path] = f"target parent is not a directory: {live_parent}"
+                    continue
+                if os.path.commonpath([resolved_root, os.path.realpath(live_parent)]) != resolved_root:
+                    errors[canonical_path] = f"target escapes deck root: {live_path}"
+                    continue
+
+        if errors:
+            first_key = next(iter(errors))
+            err = f"target check failed ({first_key}: {errors[first_key]})"
+            evt("CTRL", ("selfpull rejected: " + err)[:180])
+            return {"ok": False, "err": err, "errors": errors}
+
+        # Back up existing live files on the same filesystem before atomic swaps.
+        backup_dir = tempfile.mkdtemp(prefix=".selfpull_backup.", dir=target_root)
+        _harden_selfpull_path(backup_dir, 0o700)
+        existed_before = {}
+        for canonical_path, _staged_path, _size, _sha in staged_info:
+            live_path = os.path.join(target_root, canonical_path)
+            live_parent = os.path.dirname(live_path)
+            if not os.path.exists(live_parent):
+                os.makedirs(live_parent, mode=0o755, exist_ok=True)
+                _harden_selfpull_path(live_parent, 0o755)
+            if os.path.exists(live_path):
+                bak_path = os.path.join(backup_dir, canonical_path)
+                os.makedirs(os.path.dirname(bak_path), mode=0o700, exist_ok=True)
+                shutil.copy2(live_path, bak_path)
+                existed_before[canonical_path] = True
+            else:
+                existed_before[canonical_path] = False
+
+        # Commit .py files first and index.html last so kiosk_watch_loop never reloads a partial batch.
+        commit_order = [item for item in staged_info if item[0] != "index.html"] + [
+            item for item in staged_info if item[0] == "index.html"
+        ]
+        committed = []
+        try:
+            for canonical_path, staged_path, _size, _sha in commit_order:
+                live_path = os.path.join(target_root, canonical_path)
+                os.replace(staged_path, live_path)
+                committed.append(canonical_path)
+        except Exception as exc:
+            commit_errors = {canonical_path: f"atomic replace failed: {exc}"}
+            rollback_errors = {}
+            for prev_path in reversed(committed):
+                live_path = os.path.join(target_root, prev_path)
+                try:
+                    if existed_before.get(prev_path):
+                        bak_path = os.path.join(backup_dir, prev_path)
+                        os.replace(bak_path, live_path)
+                    elif os.path.exists(live_path):
+                        os.unlink(live_path)
+                except OSError as rb_exc:
+                    rollback_errors[prev_path] = f"rollback failed: {rb_exc}"
+            commit_errors.update(rollback_errors)
+            err = f"commit failed on {canonical_path}: {exc}"
+            evt("CTRL", ("selfpull rollback: " + err)[:180])
+            return {
+                "ok": False,
+                "err": err,
+                "errors": commit_errors,
+                "rolled_back": list(reversed(committed)),
+            }
+
+        pulled = [[c_path, size] for c_path, _sp, size, _sha in staged_info]
+        evt("CTRL", ("selfpull ok: " + str(pulled))[:180])
+        return {"ok": True, "pulled": pulled, "msg": f"updated {len(pulled)} files"}
+    finally:
+        if stage_dir is not None:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+        if backup_dir is not None:
+            shutil.rmtree(backup_dir, ignore_errors=True)
+        _SELFPULL_LOCK.release()
+
+
 def do_action(p, auth_token=None):
     if not verify_auth_token(auth_token):
         return {"ok": False, "err": "unauthorized"}
@@ -3411,19 +3800,7 @@ def do_action(p, auth_token=None):
         except Exception as e:
             return {"ok": False, "err": str(e)}
     if a == "selfpull":
-        out = []
-        for name in ("lte_decode.py", "deck_server.py", "usb_pull.py",
-                     "rf_collector.py", "rf_watchdog.py", "lte_watch.py",
-                     "index.html"):
-            try:
-                d = urllib.request.urlopen(
-                    "http://127.0.0.1:8099/" + name, timeout=20).read()
-                open("/root/deck/" + name, "wb").write(d)
-                out.append([name, len(d)])
-            except Exception as e:
-                out.append([name, str(e)[:80]])
-        evt("CTRL", "selfpull: " + str(out)[:180])
-        return {"ok": True, "pulled": out}
+        return _perform_selfpull()
     if a == "readf":
         # diagnostics: return first 900 chars of a whitelisted state file
         return _read_allowed_state_file(p.get("file"))
