@@ -921,11 +921,12 @@ for _test_umask in 0002 0000; do
   : > "$KMSG"
 
   umask "$_test_umask"
+  _before_umask=$(umask)
   log_msg "first line under $_test_umask" "$CURRENT_UID"
   _after_umask=$(umask)
   umask "$_ORIG_UMASK"
 
-  if [ "$_after_umask" = "$_test_umask" ]; then
+  if [ "$_after_umask" = "$_before_umask" ]; then
     PASS=$((PASS + 1))
     printf 'PASS: log_msg under umask %s preserves caller umask\n' "$_test_umask"
   else
