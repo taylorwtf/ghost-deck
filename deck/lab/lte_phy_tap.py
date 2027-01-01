@@ -21,6 +21,9 @@ import time
 
 _LAB_DIR = os.path.dirname(os.path.abspath(__file__))
 _DECK_DIR = os.path.dirname(_LAB_DIR)
+_REPO_ROOT = os.path.dirname(_DECK_DIR)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 if _DECK_DIR not in sys.path:
     sys.path.insert(0, _DECK_DIR)
 
@@ -41,6 +44,15 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
 
 import lte_decode  # reuse qc_ts, parse_ext, CH_NAMES, LOG_PHY_SERING, LOG_RRC_OTA
 import trusted_io
+from deck.lab.gnss_probe.diag_gnss_decoder import (
+    DiagGnssDecoder,
+    LOG_GNSS_CLOCK_REPORT,
+    LOG_GNSS_POSITION_REPORT,
+    LOG_GNSS_SV_MEASUREMENT,
+    parse_diag_gnss_clock,
+    parse_diag_gnss_measurement,
+    parse_diag_gnss_position,
+)
 
 DIAG_LOG_F = 16
 DIAG_MULTI_RADIO_CMD_F = 152
@@ -49,6 +61,46 @@ LOG_RRC_OTA = lte_decode.LOG_RRC_OTA          # 0xB0C0
 LOG_PHY_SERING = lte_decode.LOG_PHY_SERING    # 0xB112
 PHY_RSSI_OFF = lte_decode.PHY_RSSI_OFF        # 17 (field-verified)
 PHY_RSSI2_OFF = 22                            # uncertified plausible 2nd antenna
+
+LTE_LOG_CODES = frozenset((LOG_PHY_SERING, LOG_RRC_OTA))
+GNSS_LOG_CODES = frozenset(
+    (
+        LOG_GNSS_POSITION_REPORT,
+        LOG_GNSS_SV_MEASUREMENT,
+        LOG_GNSS_CLOCK_REPORT,
+    )
+)
+DEFAULT_SUBSCRIBED_LOG_CODES = LTE_LOG_CODES | GNSS_LOG_CODES
+
+
+def build_diag_gnss_log_mask(log_codes=GNSS_LOG_CODES):
+    """Build Qualcomm DIAG log-mask descriptor (equip_id -> item bitmask) for GNSS codes.
+
+    Intended for the primary ``/dev/diag`` owner (e.g. ``lte_watch.py`` / QCSuper)
+    when enabling DIAG GNSS log codes (``0x1476``–``0x1478``). ``lte_phy_tap.py``
+    remains strictly read-only and never writes masks to ``/dev/diag`` or the tap socket.
+    """
+    by_equip = {}
+    for code in sorted(int(c) for c in log_codes):
+        equip_id = (code >> 12) & 0xF
+        item_id = code & 0x0FFF
+        by_equip.setdefault(equip_id, []).append(item_id)
+
+    masks = {}
+    for equip_id, items in sorted(by_equip.items()):
+        max_item = max(items)
+        byte_len = (max_item // 8) + 1
+        buf = bytearray(byte_len)
+        for item_id in items:
+            buf[item_id // 8] |= 1 << (item_id % 8)
+        masks[equip_id] = {
+            "equip_id": equip_id,
+            "num_bits": max_item + 1,
+            "mask_bytes": bytes(buf),
+            "mask_hex": buf.hex(),
+            "codes": [f"0x{((equip_id << 12) | it):04X}" for it in items],
+        }
+    return masks
 
 DEFAULT_TAP_HOST = "127.0.0.1"
 DEFAULT_TAP_PORT = 10000
@@ -199,7 +251,7 @@ def unpack_diag_log(unframed_packet):
 
 
 def decode_log_record(log_type, qc_ts_raw, log_payload, rx_ts=None, sim="ABSENT"):
-    """Decode 0xB112 or 0xB0C0 log packet into a lossless JSON-serializable dict, or None."""
+    """Decode 0xB112, 0xB0C0, or DIAG GNSS 0x1476-0x1478 log packet into a dict, or None."""
     now = time.time() if rx_ts is None else rx_ts
     try:
         qts = lte_decode.qc_ts(qc_ts_raw)
@@ -258,6 +310,48 @@ def decode_log_record(log_type, qc_ts_raw, log_payload, rx_ts=None, sim="ABSENT"
             "msg_len": len(body),
             "msg_hex": body.hex(),
         }
+
+    if log_type == LOG_GNSS_POSITION_REPORT:
+        parsed = parse_diag_gnss_position(log_payload, qc_ts=qts)
+        if parsed is None:
+            return None
+        out = {
+            "type": "gnss_0x1476",
+            "rx_ts": now,
+            "qc_ts": qts,
+            "qc_ts_raw": qc_ts_raw,
+            "payload_len": len(log_payload),
+        }
+        out.update(parsed)
+        return out
+
+    if log_type == LOG_GNSS_SV_MEASUREMENT:
+        parsed = parse_diag_gnss_measurement(log_payload, qc_ts=qts)
+        if parsed is None:
+            return None
+        out = {
+            "type": "gnss_0x1477",
+            "rx_ts": now,
+            "qc_ts": qts,
+            "qc_ts_raw": qc_ts_raw,
+            "payload_len": len(log_payload),
+        }
+        out.update(parsed)
+        return out
+
+    if log_type == LOG_GNSS_CLOCK_REPORT:
+        parsed = parse_diag_gnss_clock(log_payload, qc_ts=qts)
+        if parsed is None:
+            return None
+        out = {
+            "type": "gnss_0x1478",
+            "rx_ts": now,
+            "qc_ts": qts,
+            "qc_ts_raw": qc_ts_raw,
+            "payload_len": len(log_payload),
+        }
+        out.update(parsed)
+        return out
 
     return None
 
@@ -354,6 +448,10 @@ class LtePhyTapWorker:
         silence_timeout_s=DEFAULT_SILENCE_TIMEOUT_S,
         backoff_min_s=DEFAULT_BACKOFF_MIN_S,
         backoff_max_s=DEFAULT_BACKOFF_MAX_S,
+        enable_gnss=True,
+        subscribed_log_codes=None,
+        gnss_out_dir=None,
+        on_gnss_record=None,
     ):
         if tap_host not in LOOPBACK_HOSTS:
             raise ValueError("OFFLINE-FIRST violation: tap_host must be loopback, got %r" % (tap_host,))
@@ -365,6 +463,22 @@ class LtePhyTapWorker:
         self.silence_timeout_s = max(0.05, float(silence_timeout_s))
         self.backoff_min_s = max(0.01, float(backoff_min_s))
         self.backoff_max_s = max(self.backoff_min_s, float(backoff_max_s))
+        self.enable_gnss = bool(enable_gnss)
+        if subscribed_log_codes is not None:
+            self.subscribed_log_codes = frozenset(int(c) for c in subscribed_log_codes)
+        else:
+            self.subscribed_log_codes = (
+                DEFAULT_SUBSCRIBED_LOG_CODES if self.enable_gnss else LTE_LOG_CODES
+            )
+        self.on_gnss_record = on_gnss_record
+        self.gnss_decoder = (
+            DiagGnssDecoder(
+                out_dir=gnss_out_dir,
+                device=f"diag_fanout://{self.tap_host}:{self.tap_port}",
+            )
+            if (gnss_out_dir is not None and self.enable_gnss)
+            else None
+        )
 
         self.writer = CappedJsonlWriter(out_dir, cap_bytes=cap_bytes, max_file_bytes=max_file_bytes)
         self.deframer = HdlcDeframer()
@@ -380,6 +494,11 @@ class LtePhyTapWorker:
             "frames_total": 0,
             "frames_0xb112": 0,
             "frames_0xb0c0": 0,
+            "frames_0x1476": 0,
+            "frames_0x1477": 0,
+            "frames_0x1478": 0,
+            "gnss_enabled": self.enable_gnss,
+            "subscribed_log_codes": [f"0x{c:04X}" for c in sorted(self.subscribed_log_codes)],
             "invalid_frames": 0,
             "bytes_rx": 0,
             "last_frame_ts": None,
@@ -445,6 +564,8 @@ class LtePhyTapWorker:
                 if now_m - last_activity >= self.silence_timeout_s:
                     if self.state["status"] != "STANDBY" or self.state["reason"] != "tap_silent_timeout":
                         self.write_state("STANDBY", "tap_silent_timeout")
+                        if self.gnss_decoder is not None:
+                            self.gnss_decoder.emit_standby(reason="tap_silent_timeout")
                         last_state_flush = now_m
                 elif now_m - last_state_flush >= 2.0:
                     self.write_state()
@@ -466,6 +587,8 @@ class LtePhyTapWorker:
                 if unpacked is None:
                     continue
                 log_type, qc_ts_raw, log_payload = unpacked
+                if log_type not in self.subscribed_log_codes:
+                    continue
                 rec = decode_log_record(log_type, qc_ts_raw, log_payload, rx_ts=rx_ts, sim=sim)
                 if rec is None:
                     continue
@@ -475,6 +598,24 @@ class LtePhyTapWorker:
                     self.state["frames_0xb112"] += 1
                 elif log_type == LOG_RRC_OTA:
                     self.state["frames_0xb0c0"] += 1
+                elif log_type == LOG_GNSS_POSITION_REPORT:
+                    self.state["frames_0x1476"] += 1
+                elif log_type == LOG_GNSS_SV_MEASUREMENT:
+                    self.state["frames_0x1477"] += 1
+                elif log_type == LOG_GNSS_CLOCK_REPORT:
+                    self.state["frames_0x1478"] += 1
+                if log_type in GNSS_LOG_CODES:
+                    if self.gnss_decoder is not None:
+                        self.gnss_decoder.feed_diag_log(
+                            log_type,
+                            qc_ts_raw,
+                            log_payload,
+                            rx_ts=rx_ts,
+                            qc_ts=rec.get("qc_ts"),
+                            write_outputs=True,
+                        )
+                    if self.on_gnss_record is not None:
+                        self.on_gnss_record(rec)
                 self.state["last_frame_ts"] = rx_ts
                 self.state["last_qc_ts"] = rec.get("qc_ts")
                 got_target_frame = True
@@ -507,6 +648,8 @@ class LtePhyTapWorker:
                 except OSError:
                     self.state["connected"] = False
                     self.write_state("STANDBY", "tap_unavailable")
+                    if self.gnss_decoder is not None:
+                        self.gnss_decoder.emit_standby(reason="tap_unavailable")
                 finally:
                     self._sock = None
                     if sock is not None:
@@ -517,6 +660,8 @@ class LtePhyTapWorker:
                     if self.state["connected"]:
                         self.state["connected"] = False
                         self.write_state("STANDBY", "tap_disconnected")
+                        if self.gnss_decoder is not None:
+                            self.gnss_decoder.emit_standby(reason="tap_disconnected")
 
                 if self._stop_flag:
                     break
@@ -568,6 +713,10 @@ def main(argv=None):
     ap.add_argument("--silence-timeout", type=float,
                     default=_env_float("LTE_LAB_SILENCE_TIMEOUT_S", DEFAULT_SILENCE_TIMEOUT_S),
                     help="Seconds of silence before transitioning to STANDBY")
+    ap.add_argument("--gnss-out-dir", default=os.environ.get("LTE_LAB_GNSS_OUT_DIR", None),
+                    help="Optional gnss_probe output directory for decoded 0x1476-0x1478 fixes")
+    ap.add_argument("--no-gnss", action="store_true",
+                    help="Disable DIAG GNSS (0x1476-0x1478) decoding on the fanout consumer")
     args = ap.parse_args(argv)
 
     lock = LabInstanceLock(args.lockfile)
@@ -588,6 +737,8 @@ def main(argv=None):
         cap_bytes=args.cap_bytes,
         max_file_bytes=args.max_file_bytes,
         silence_timeout_s=args.silence_timeout,
+        enable_gnss=not args.no_gnss,
+        gnss_out_dir=args.gnss_out_dir,
     )
 
     def _handle_sig(_signum, _frame):

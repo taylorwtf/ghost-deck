@@ -41,6 +41,7 @@ from deck.lab.gnss_probe import (
 from deck.lab.gnss_probe.verify import (
     MIN_CONSECUTIVE_3D_FIXES,
     load_jsonl,
+    resolve_jsonl_path,
     verify_consecutive_fixes,
     verify_geojson_projection,
     verify_modem_audit_artifact,
@@ -54,7 +55,7 @@ MIN_SOAK_DURATION_SEC = 20 * 60.0  # 1200 seconds
 
 def evaluate_gate_1(out_dir: Path) -> Dict[str, Any]:
     """Gate 1: >= 10 consecutive 3D fixes, unplug-replug recovery, zero-mock, and read-only audit."""
-    jsonl_path = out_dir / DEFAULT_JSONL_PATH.name
+    jsonl_path = resolve_jsonl_path(out_dir)
     events_path = out_dir / DEFAULT_EVENTS_PATH.name
     if not jsonl_path.is_file():
         return {
@@ -127,7 +128,7 @@ def evaluate_gate_2(out_dir: Path) -> Dict[str, Any]:
 
 def evaluate_gate_3(out_dir: Path) -> Dict[str, Any]:
     """Gate 3: Verified lab rows project into valid GeoJSON Point features."""
-    jsonl_path = out_dir / DEFAULT_JSONL_PATH.name
+    jsonl_path = resolve_jsonl_path(out_dir)
     if not jsonl_path.is_file():
         return {
             "gate": 3,

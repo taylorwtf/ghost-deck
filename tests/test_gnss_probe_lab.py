@@ -26,6 +26,7 @@ from deck.lab.gnss_probe import (
     DIAG_GNSS_LOG_CODES,
     DIAG_SUBSYS_GNSS_SOC,
     ENV_OPT_IN,
+    STATE_LIVE_MODEM_DIAG,
     STATE_LIVE_USB_NMEA,
     STATE_LIVE_USB_UBX,
     STATE_STANDBY_DIAG_BUSY,
@@ -34,6 +35,22 @@ from deck.lab.gnss_probe import (
     STATE_STANDBY_NO_USB_SERIAL,
     STATE_STANDBY_OPT_IN_DISABLED,
     STATE_STANDBY_USB_PERM_DENIED,
+)
+from deck.lab.gnss_probe.diag_gnss_decoder import (
+    DiagGnssDecoder,
+    LOG_GNSS_CLOCK_REPORT,
+    LOG_GNSS_POSITION_REPORT,
+    LOG_GNSS_SV_MEASUREMENT,
+    POS_FLAG_ALT_VALID,
+    POS_FLAG_TIME_VALID,
+    POS_FLAG_VALID,
+    SelfHealingDiagGnssCapture,
+    build_0x1476_payload,
+    build_0x1477_payload,
+    build_0x1478_payload,
+    parse_diag_gnss_clock,
+    parse_diag_gnss_measurement,
+    parse_diag_gnss_position,
 )
 from deck.lab.gnss_probe.gates import evaluate_all_gates
 from deck.lab.gnss_probe.io_utils import (
@@ -1875,6 +1892,240 @@ class TestSelfHealingRecoveryAndGates(unittest.TestCase):
                         cap.backoff_history,
                         [1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 1.0, 2.0],
                     )
+
+
+class TestDiagGnssDecoderAndGate1(unittest.TestCase):
+    def test_0x1476_position_report_valid_3d_2d_nofix_and_corrupt(self) -> None:
+        p3d = build_0x1476_payload(
+            lat_deg=37.7749,
+            lon_deg=-122.4194,
+            alt_msl_m=22.4,
+            hdop=0.95,
+            sats_used=9,
+            sats_in_view=13,
+        )
+        parsed = parse_diag_gnss_position(p3d)
+        self.assertIsNotNone(parsed)
+        self.assertTrue(parsed["fix_valid"])
+        self.assertAlmostEqual(parsed["lat"], 37.7749, places=4)
+        self.assertAlmostEqual(parsed["lon"], -122.4194, places=4)
+        self.assertAlmostEqual(parsed["alt"], 22.4, places=1)
+        self.assertAlmostEqual(parsed["hdop"], 0.95, places=2)
+        self.assertEqual(parsed["sats"], 9)
+        self.assertIsNotNone(parsed["utc_time"])
+        self.assertFalse(parsed["struct_verified_on_device"])
+
+        # 2D fix (POS_FLAG_VALID without POS_FLAG_ALT_VALID) -> alt is None
+        p2d = build_0x1476_payload(
+            pos_source=1,
+            fix_flags=POS_FLAG_VALID | POS_FLAG_TIME_VALID,
+            alt_msl_m=22.4,
+            sats_used=4,
+        )
+        parsed_2d = parse_diag_gnss_position(p2d)
+        self.assertIsNotNone(parsed_2d)
+        self.assertTrue(parsed_2d["fix_valid"])
+        self.assertIsNotNone(parsed_2d["lat"])
+        self.assertIsNotNone(parsed_2d["lon"])
+        self.assertIsNone(parsed_2d["alt"])
+
+        # No-fix -> ZERO-MOCK null coordinates
+        pnofix = build_0x1476_payload(pos_source=0, fix_flags=0, sats_used=0)
+        parsed_nf = parse_diag_gnss_position(pnofix)
+        self.assertIsNotNone(parsed_nf)
+        self.assertFalse(parsed_nf["fix_valid"])
+        self.assertIsNone(parsed_nf["lat"])
+        self.assertIsNone(parsed_nf["lon"])
+        self.assertIsNone(parsed_nf["alt"])
+
+        # Truncated, unsupported version, NaN, out-of-range coordinates -> None
+        self.assertIsNone(parse_diag_gnss_position(p3d[:12]))
+        self.assertIsNone(parse_diag_gnss_position(build_0x1476_payload(version=99)))
+        self.assertIsNone(parse_diag_gnss_position(build_0x1476_payload(lat_deg=float("nan"))))
+        self.assertIsNone(parse_diag_gnss_position(build_0x1476_payload(lat_deg=95.0)))
+        self.assertIsNone(parse_diag_gnss_position(build_0x1476_payload(lon_deg=-185.0)))
+
+    def test_0x1477_measurement_and_0x1478_clock_parsing(self) -> None:
+        meas_payload = build_0x1477_payload(
+            [
+                (0, 5, 42.5, 112.5, 21456789.25),
+                (0, 12, 0.0, 0.0, 0.0),
+                (1, 3, 37.5, -240.0, 22345678.5),
+            ]
+        )
+        meas = parse_diag_gnss_measurement(meas_payload)
+        self.assertIsNotNone(meas)
+        self.assertEqual(meas["sv_count"], 3)
+        self.assertEqual(meas["cn0_values"], [42.5, 37.5])
+        self.assertAlmostEqual(meas["cn0_mean"], 40.0, places=2)
+        self.assertEqual(meas["cn0_sv_count"], 2)
+        self.assertEqual(meas["satellites"][0]["constellation"], "GPS")
+        self.assertEqual(meas["satellites"][2]["constellation"], "GLONASS")
+
+        # Truncated 0x1477 rejected
+        self.assertIsNone(parse_diag_gnss_measurement(meas_payload[:-4]))
+        self.assertIsNone(parse_diag_gnss_measurement(b"\x01\x02"))
+
+        # All-zero C/N0 resets mean to None (ZERO-MOCK)
+        zero_meas = parse_diag_gnss_measurement(build_0x1477_payload([(0, 1, 0.0, 0.0, 0.0)]))
+        self.assertIsNotNone(zero_meas)
+        self.assertIsNone(zero_meas["cn0_mean"])
+        self.assertEqual(zero_meas["cn0_sv_count"], 0)
+
+        # 0x1478 clock report
+        clk_payload = build_0x1478_payload(
+            clock_bias_ns=456.75,
+            clock_drift_ns_s=-1.25,
+            clock_unc_ns=9.5,
+        )
+        clk = parse_diag_gnss_clock(clk_payload)
+        self.assertIsNotNone(clk)
+        self.assertTrue(clk["time_valid"])
+        self.assertTrue(clk["freq_valid"])
+        self.assertAlmostEqual(clk["clock_bias_ns"], 456.75, places=2)
+        self.assertAlmostEqual(clk["clock_drift_ns_s"], -1.25, places=2)
+        self.assertAlmostEqual(clk["clock_unc_ns"], 9.5, places=2)
+        self.assertIsNone(parse_diag_gnss_clock(clk_payload[:10]))
+        self.assertIsNone(parse_diag_gnss_clock(build_0x1478_payload(version=7)))
+
+    def test_diag_gnss_decoder_feeds_gnss_jsonl_status_and_passes_verify_gate_1(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            dec = DiagGnssDecoder(out_dir=out_dir)
+
+            # Feed 0x1477 SV measurements and 0x1478 clock report
+            meas_payload = build_0x1477_payload(
+                [
+                    (0, 2, 41.0, 50.0, 21000000.0),
+                    (0, 7, 39.0, -30.0, 21500000.0),
+                    (2, 11, 43.0, 12.0, 23000000.0),
+                    (1, 5, 37.0, 80.0, 22000000.0),
+                ]
+            )
+            self.assertIsNone(
+                dec.feed_diag_log(LOG_GNSS_SV_MEASUREMENT, 0, meas_payload, rx_ts=1700000000.0)
+            )
+            self.assertIsNone(
+                dec.feed_diag_log(LOG_GNSS_CLOCK_REPORT, 0, build_0x1478_payload(), rx_ts=1700000000.0)
+            )
+
+            # Emit 10 consecutive 0x1476 3D fixes -> LIVE_MODEM_DIAG
+            for idx in range(10):
+                pos_payload = build_0x1476_payload(
+                    gps_ms=345600000 + idx * 1000,
+                    lat_deg=37.7749 + idx * 0.0001,
+                    lon_deg=-122.4194 - idx * 0.0001,
+                    alt_msl_m=18.5 + idx * 0.1,
+                    sats_used=8,
+                )
+                rec = dec.feed_diag_log(
+                    LOG_GNSS_POSITION_REPORT,
+                    0,
+                    pos_payload,
+                    rx_ts=1700000001.0 + idx,
+                )
+                self.assertIsNotNone(rec)
+                self.assertEqual(rec["state"], STATE_LIVE_MODEM_DIAG)
+                self.assertEqual(rec["source"], "modem_diag")
+                self.assertTrue(rec["fix_valid"])
+                self.assertAlmostEqual(rec["cn0"], 40.0, places=2)
+                self.assertEqual(rec["cn0_sv_count"], 4)
+
+            # Simulate fanout drop -> STANDBY_DIAG_BUSY (null coords, 0 synthetic rows)
+            standby_snap = dec.emit_standby(reason="diag_fanout_disconnected")
+            self.assertEqual(standby_snap["state"], STATE_STANDBY_DIAG_BUSY)
+            self.assertIsNone(standby_snap["lat"])
+            self.assertIsNone(standby_snap["lon"])
+            self.assertIsNone(standby_snap["alt"])
+            self.assertEqual(standby_snap["synthetic_rows"], 0)
+
+            # Reconnect -> 11th LIVE_MODEM_DIAG fix completes recovery sequence
+            rec_recover = dec.feed_diag_log(
+                LOG_GNSS_POSITION_REPORT,
+                0,
+                build_0x1476_payload(gps_ms=345611000, sats_used=9),
+                rx_ts=1700000012.0,
+            )
+            self.assertIsNotNone(rec_recover)
+            self.assertEqual(rec_recover["state"], STATE_LIVE_MODEM_DIAG)
+
+            # Verify gnss.jsonl and status.json artifacts
+            gnss_jsonl = out_dir / "gnss.jsonl"
+            self.assertTrue(gnss_jsonl.is_file())
+            rows = [json.loads(line) for line in gnss_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(len(rows), 11)
+            self.assertTrue(all(r["state"] == STATE_LIVE_MODEM_DIAG for r in rows))
+
+            status = json.loads((out_dir / "status.json").read_text(encoding="utf-8"))
+            self.assertEqual(status["state"], STATE_LIVE_MODEM_DIAG)
+            self.assertEqual(status["synthetic_rows"], 0)
+            self.assertIsNotNone(status["lat"])
+            self.assertIsNotNone(status["lon"])
+            self.assertIsNotNone(status["alt"])
+
+            # Write read-only modem_audit.json and run verify.py + Gate 1 & Gate 3
+            audit = run_modem_audit(
+                diag_path=str(Path(tmp) / "no_diag"),
+                dev_root=str(Path(tmp)),
+                proc_root=str(Path(tmp)),
+                qmux_paths=(),
+            )
+            write_json_atomic(out_dir / "modem_audit.json", audit)
+
+            ver = verify_run(out_dir=out_dir, min_consecutive_fixes=10, require_recovery=True)
+            self.assertTrue(ver["passed"], f"verify_run failed: {ver}")
+            self.assertTrue(ver["checks"]["consecutive_3d_fixes"]["passed"])
+            self.assertTrue(ver["checks"]["unplug_replug_recovery"]["passed"])
+            self.assertTrue(ver["checks"]["zero_mock_status"]["passed"])
+            self.assertTrue(ver["checks"]["geojson_projection"]["passed"])
+
+            gates = evaluate_all_gates(out_dir)
+            self.assertEqual(gates["gates"][0]["status"], "PASS")
+            self.assertEqual(gates["gates"][2]["status"], "PASS")
+
+    def test_diag_gnss_fanout_standby_diag_busy_and_direct_cli_help(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            with self.assertRaises(ValueError):
+                SelfHealingDiagGnssCapture(tap_host="10.0.0.5", tap_port=10000, out_dir=out_dir)
+
+            # Bind an unused port and close it so fanout connection is refused
+            import socket as _socket
+
+            probe_sock = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+            probe_sock.bind(("127.0.0.1", 0))
+            unused_port = probe_sock.getsockname()[1]
+            probe_sock.close()
+
+            cap = SelfHealingDiagGnssCapture(
+                tap_host="127.0.0.1",
+                tap_port=unused_port,
+                out_dir=out_dir,
+                sleep_fn=lambda _s: None,
+            )
+            snap = cap.run(duration_seconds=0.0, max_cycles=1)
+            self.assertEqual(snap["state"], STATE_STANDBY_DIAG_BUSY)
+            self.assertIsNone(snap["lat"])
+            self.assertIsNone(snap["lon"])
+            self.assertIsNone(snap["alt"])
+            self.assertEqual(snap["synthetic_rows"], 0)
+            self.assertFalse((out_dir / "gnss.jsonl").exists())
+
+        # Direct chroot-style execution without PYTHONPATH
+        clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "deck" / "lab" / "gnss_probe" / "diag_gnss_decoder.py"),
+                "--help",
+            ],
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
 if __name__ == "__main__":

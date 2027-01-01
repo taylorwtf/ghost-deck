@@ -934,6 +934,187 @@ class TestHdlcAndPhyTap(unittest.TestCase):
                 st_thread.join(timeout=2.0)
                 srv.close()
 
+    def test_diag_gnss_log_mask_and_decode_0x1476_0x1477_0x1478(self):
+        from deck.lab.gnss_probe.diag_gnss_decoder import (
+            build_0x1476_payload,
+            build_0x1477_payload,
+            build_0x1478_payload,
+        )
+
+        masks = lte_phy_tap.build_diag_gnss_log_mask()
+        self.assertIn(1, masks)
+        self.assertEqual(masks[1]["codes"], ["0x1476", "0x1477", "0x1478"])
+        mbytes = masks[1]["mask_bytes"]
+        for code in (0x1476, 0x1477, 0x1478):
+            item = code & 0x0FFF
+            self.assertTrue(mbytes[item // 8] & (1 << (item % 8)))
+
+        qc_raw = ((1700000000 - lte_decode.QC_EPOCH) * 50) << 20
+        r_pos = lte_phy_tap.decode_log_record(0x1476, qc_raw, build_0x1476_payload(lat_deg=34.0522, lon_deg=-118.2437, alt_msl_m=89.0, sats_used=7))
+        self.assertIsNotNone(r_pos)
+        self.assertEqual(r_pos["type"], "gnss_0x1476")
+        self.assertEqual(r_pos["log_code"], "0x1476")
+        self.assertTrue(r_pos["fix_valid"])
+        self.assertAlmostEqual(r_pos["lat"], 34.0522, places=4)
+        self.assertAlmostEqual(r_pos["lon"], -118.2437, places=4)
+        self.assertAlmostEqual(r_pos["alt"], 89.0, places=1)
+
+        r_meas = lte_phy_tap.decode_log_record(
+            0x1477,
+            qc_raw,
+            build_0x1477_payload([(0, 4, 40.5, 15.0, 21234567.0), (0, 9, 36.5, -20.0, 22345678.0)]),
+        )
+        self.assertIsNotNone(r_meas)
+        self.assertEqual(r_meas["type"], "gnss_0x1477")
+        self.assertAlmostEqual(r_meas["cn0_mean"], 38.5, places=2)
+
+        r_clk = lte_phy_tap.decode_log_record(0x1478, qc_raw, build_0x1478_payload(clock_bias_ns=99.5))
+        self.assertIsNotNone(r_clk)
+        self.assertEqual(r_clk["type"], "gnss_0x1478")
+        self.assertAlmostEqual(r_clk["clock_bias_ns"], 99.5, places=2)
+
+        # Truncated GNSS payloads return None cleanly
+        self.assertIsNone(lte_phy_tap.decode_log_record(0x1476, qc_raw, b"\x01\x02"))
+        self.assertIsNone(lte_phy_tap.decode_log_record(0x1477, qc_raw, b"\x01\x03"))
+        self.assertIsNone(lte_phy_tap.decode_log_record(0x1478, qc_raw, b"\x01\x01"))
+
+    def test_end_to_end_bridge_fanout_diag_gnss_feeds_gnss_probe_and_verify_gate1(self):
+        from pathlib import Path
+        from deck.lab.gnss_probe import STATE_LIVE_MODEM_DIAG, STATE_STANDBY_DIAG_BUSY
+        from deck.lab.gnss_probe.diag_gnss_decoder import (
+            build_0x1476_payload,
+            build_0x1477_payload,
+            build_0x1478_payload,
+        )
+        from deck.lab.gnss_probe.verify import (
+            load_jsonl,
+            verify_consecutive_fixes,
+            verify_geojson_projection,
+        )
+
+        diag_bridge_sock, diag_peer_sock = socket.socketpair()
+        diag_bridge_sock.setblocking(False)
+        st = {}
+
+        with tempfile.TemporaryDirectory() as td:
+            sock_path = os.path.join(td, "lte_watch", "diag.sock")
+            bridge = lte_watch.DiagBridge(
+                diag_bridge_sock.fileno(),
+                st,
+                sock_path=sock_path,
+                allowed_uid=os.geteuid(),
+                tap_port=0,
+            )
+            bridge.start()
+            out_dir = os.path.join(td, "phy_tap")
+            gnss_out_dir = os.path.join(td, "gnss_out")
+            state_file = os.path.join(td, "state.json")
+            worker = lte_phy_tap.LtePhyTapWorker(
+                tap_host="127.0.0.1",
+                tap_port=bridge.bound_tap_port,
+                out_dir=out_dir,
+                state_file=state_file,
+                sidecar_file=os.path.join(td, "missing.json"),
+                silence_timeout_s=5.0,
+                backoff_min_s=0.05,
+                backoff_max_s=0.2,
+                enable_gnss=True,
+                gnss_out_dir=gnss_out_dir,
+            )
+            wt = threading.Thread(target=worker.run, daemon=True)
+            wt.start()
+            ctrl = _connect_unix(sock_path)
+
+            try:
+                self.assertTrue(_wait_for(lambda: st["bridge_clients"] == 1 and st["tap_clients"] == 1))
+
+                base_q = ((1700000000 - lte_decode.QC_EPOCH) * 50) << 20
+                frames = [
+                    _make_diag_log_hdlc(0xB112, base_q, _make_0xb112_payload(-85, -77)),
+                    _make_diag_log_hdlc(0xB0C0, base_q + (1 << 16), _make_0xb0c0_payload()),
+                    _make_diag_log_hdlc(
+                        0x1477,
+                        base_q + (2 << 16),
+                        build_0x1477_payload(
+                            [
+                                (0, 3, 41.0, 25.0, 21100000.0),
+                                (0, 8, 39.0, -15.0, 21900000.0),
+                                (2, 14, 42.0, 40.0, 22800000.0),
+                                (1, 6, 38.0, -50.0, 21500000.0),
+                            ]
+                        ),
+                    ),
+                    _make_diag_log_hdlc(0x1478, base_q + (3 << 16), build_0x1478_payload()),
+                ]
+                for i in range(10):
+                    frames.append(
+                        _make_diag_log_hdlc(
+                            0x1476,
+                            base_q + ((4 + i) << 16),
+                            build_0x1476_payload(
+                                gps_ms=345600000 + i * 1000,
+                                lat_deg=37.7749 + i * 0.0001,
+                                lon_deg=-122.4194 - i * 0.0001,
+                                alt_msl_m=20.0 + i * 0.1,
+                                sats_used=8,
+                            ),
+                        )
+                    )
+                wire = b"".join(frames)
+                diag_peer_sock.sendall(wire)
+
+                # Lossless control socket parity (0% QCSuper loss)
+                self.assertEqual(_recv_exact(ctrl, len(wire)), wire)
+
+                # Worker decodes all 14 frames (1 LTE PHY + 1 RRC + 1 0x1477 + 1 0x1478 + 10 0x1476)
+                self.assertTrue(_wait_for(lambda: worker.state["frames_total"] == 14))
+                self.assertEqual(worker.state["frames_0xb112"], 1)
+                self.assertEqual(worker.state["frames_0xb0c0"], 1)
+                self.assertEqual(worker.state["frames_0x1477"], 1)
+                self.assertEqual(worker.state["frames_0x1478"], 1)
+                self.assertEqual(worker.state["frames_0x1476"], 10)
+
+                # gnss_probe artifacts populated with LIVE_MODEM_DIAG and pass Gate 1 / GeoJSON checks
+                gnss_jsonl = Path(gnss_out_dir) / "gnss.jsonl"
+                self.assertTrue(gnss_jsonl.is_file())
+                records = load_jsonl(gnss_jsonl)
+                self.assertEqual(len(records), 10)
+                self.assertTrue(all(r["state"] == STATE_LIVE_MODEM_DIAG for r in records))
+                self.assertTrue(all(r["source"] == "modem_diag" for r in records))
+                self.assertTrue(verify_consecutive_fixes(records, min_consecutive=10)["passed"])
+                self.assertTrue(verify_geojson_projection(records)["passed"])
+
+                status_live = json.loads((Path(gnss_out_dir) / "status.json").read_text(encoding="utf-8"))
+                self.assertEqual(status_live["state"], STATE_LIVE_MODEM_DIAG)
+                self.assertEqual(status_live["synthetic_rows"], 0)
+                self.assertIsNotNone(status_live["lat"])
+
+                # Stop bridge -> gnss_probe status transitions strictly read-only to STANDBY_DIAG_BUSY
+                bridge.stop()
+                bridge = None
+                self.assertTrue(
+                    _wait_for(
+                        lambda: json.loads(
+                            (Path(gnss_out_dir) / "status.json").read_text(encoding="utf-8")
+                        )["state"]
+                        == STATE_STANDBY_DIAG_BUSY,
+                        timeout=3.0,
+                    )
+                )
+                status_standby = json.loads((Path(gnss_out_dir) / "status.json").read_text(encoding="utf-8"))
+                self.assertIsNone(status_standby["lat"])
+                self.assertIsNone(status_standby["lon"])
+                self.assertIsNone(status_standby["alt"])
+                self.assertEqual(status_standby["synthetic_rows"], 0)
+            finally:
+                worker.stop()
+                wt.join(timeout=2.0)
+                ctrl.close()
+                if bridge is not None:
+                    bridge.stop()
+                diag_bridge_sock.close()
+                diag_peer_sock.close()
+
 
 if __name__ == "__main__":
     unittest.main()
