@@ -45,12 +45,24 @@ VERIFY_UNVERIFIED = "unverified"
 # Default paths
 PACKAGE_DIR = Path(__file__).resolve().parent
 DEFAULT_OUT_DIR = str(lab_runtime_dir(MODULE_NAME))
+DEFAULT_LOCK_DIR_NAME = "locks"
+DEFAULT_LOCK_DIR = os.path.join(DEFAULT_OUT_DIR, DEFAULT_LOCK_DIR_NAME)
 DEFAULT_PROFILES_LOCK_NAME = "profiles.lock"
 DEFAULT_BATTERY_GUARD_LOCK_NAME = "battery_guard.lock"
 DEFAULT_PROFILES_LOCK_PATH = os.path.join(DEFAULT_OUT_DIR, DEFAULT_PROFILES_LOCK_NAME)
 DEFAULT_BATTERY_GUARD_LOCK_PATH = os.path.join(
     DEFAULT_OUT_DIR, DEFAULT_BATTERY_GUARD_LOCK_NAME
 )
+
+# Domain-keyed sysfs lock registry (independent writer domains)
+DOMAIN_LOCK_FILENAMES = {
+    "cpufreq": "cpufreq.lock",
+    "devfreq": "devfreq.lock",
+    "pmic": "pmic.lock",
+}
+LOCK_DOMAINS = tuple(sorted(DOMAIN_LOCK_FILENAMES))
+BATTERY_GUARD_LOCK_DOMAINS = ("pmic",)
+PROFILES_LOCK_DOMAINS = ("cpufreq", "devfreq")
 DEFAULT_MANIFEST_PATH = os.path.join(DEFAULT_OUT_DIR, "capability_manifest.json")
 DEFAULT_BENCHMARK_LOG_PATH = os.path.join(DEFAULT_OUT_DIR, "baseline_benchmark.jsonl")
 DEFAULT_SNAPSHOT_PATH = os.path.join(DEFAULT_OUT_DIR, "baseline_snapshot.json")

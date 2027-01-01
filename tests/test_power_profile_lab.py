@@ -19,13 +19,19 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from deck.lab.power_profile import (
+    BATTERY_GUARD_LOCK_DOMAINS,
     DEFAULT_BATTERY_GUARD_LOCK_NAME,
     DEFAULT_BATTERY_GUARD_LOCK_PATH,
+    DEFAULT_LOCK_DIR,
+    DEFAULT_LOCK_DIR_NAME,
     DEFAULT_OUT_DIR,
     DEFAULT_PROFILES_LOCK_NAME,
     DEFAULT_PROFILES_LOCK_PATH,
+    DOMAIN_LOCK_FILENAMES,
     ENV_OPT_IN,
+    LOCK_DOMAINS,
     PACKAGE_DIR,
+    PROFILES_LOCK_DOMAINS,
     STANDBY_LOCK_CONTENTION,
     STANDBY_NO_WRITABLE_CONTROLS,
     STANDBY_NO_WRITABLE_PMIC,
@@ -43,6 +49,7 @@ from deck.lab.power_profile import (
 from deck.lab.runtime import (
     ENV_RUNTIME_ROOT,
     STANDBY_LOCK_IO_ERROR_PREFIX,
+    STANDBY_LOCK_UNSAFE_SYMLINK,
     LockResult,
     is_lock_held,
 )
@@ -50,9 +57,12 @@ from deck.lab.power_profile.battery_guard import (
     BatteryGuard,
     evaluate_hysteresis,
     format_guard_state,
+    restore_paused_pmic_charging,
     write_guard_state,
 )
 from deck.lab.power_profile.io_utils import (
+    DomainLockSet,
+    LockBusyError,
     SingleInstanceLock,
     check_sysfs_available,
     safe_write_text,
@@ -3485,11 +3495,16 @@ class TestDaemonLocksAndRuntimeDir(unittest.TestCase):
         self.assertEqual(DEFAULT_BATTERY_GUARD_LOCK_NAME, "battery_guard.lock")
         self.assertNotEqual(DEFAULT_PROFILES_LOCK_NAME, DEFAULT_BATTERY_GUARD_LOCK_NAME)
         self.assertNotEqual(DEFAULT_PROFILES_LOCK_PATH, DEFAULT_BATTERY_GUARD_LOCK_PATH)
+        self.assertEqual(DEFAULT_LOCK_DIR_NAME, "locks")
+        self.assertEqual(LOCK_DOMAINS, ("cpufreq", "devfreq", "pmic"))
+        self.assertEqual(BATTERY_GUARD_LOCK_DOMAINS, ("pmic",))
+        self.assertEqual(PROFILES_LOCK_DOMAINS, ("cpufreq", "devfreq"))
 
         # When runtime root env is unset, defaults live under /data/local/lab/power_profile
         # rather than inside the source tree.
         if not os.environ.get(ENV_RUNTIME_ROOT):
             self.assertEqual(DEFAULT_OUT_DIR, "/data/local/lab/power_profile")
+            self.assertEqual(DEFAULT_LOCK_DIR, "/data/local/lab/power_profile/locks")
             self.assertEqual(
                 DEFAULT_PROFILES_LOCK_PATH,
                 "/data/local/lab/power_profile/profiles.lock",
@@ -3500,7 +3515,7 @@ class TestDaemonLocksAndRuntimeDir(unittest.TestCase):
             )
             self.assertFalse(DEFAULT_OUT_DIR.startswith(str(PACKAGE_DIR)))
 
-        # Unset env dict resolves to /data/local/lab/power_profile
+        # Unset env dict resolves to /data/local/lab/power_profile/locks/<domain>.lock
         session_default = PowerProfileSession(
             profile="balanced",
             deadman_seconds=5.0,
@@ -3513,17 +3528,28 @@ class TestDaemonLocksAndRuntimeDir(unittest.TestCase):
         )
         self.assertEqual(session_default.out_dir, "/data/local/lab/power_profile")
         self.assertEqual(
-            session_default.lock_path, "/data/local/lab/power_profile/profiles.lock"
+            session_default.lock_dir, "/data/local/lab/power_profile/locks"
+        )
+        self.assertEqual(session_default.lock_domains, ("cpufreq", "devfreq"))
+        self.assertEqual(
+            session_default.lock_paths,
+            {
+                "cpufreq": "/data/local/lab/power_profile/locks/cpufreq.lock",
+                "devfreq": "/data/local/lab/power_profile/locks/devfreq.lock",
+            },
         )
         self.assertEqual(guard_default.out_dir, "/data/local/lab/power_profile")
+        self.assertEqual(guard_default.lock_dir, "/data/local/lab/power_profile/locks")
+        self.assertEqual(guard_default.lock_domains, ("pmic",))
         self.assertEqual(
-            guard_default.lock_path, "/data/local/lab/power_profile/battery_guard.lock"
+            guard_default.lock_path, "/data/local/lab/power_profile/locks/pmic.lock"
         )
 
-        # Setting ENV_RUNTIME_ROOT redirects default outputs and lockfiles
+        # Setting ENV_RUNTIME_ROOT redirects default outputs and domain lockfiles
         with tempfile.TemporaryDirectory() as tmp:
             custom_env = {ENV_OPT_IN: "1", ENV_RUNTIME_ROOT: tmp}
             expected_dir = os.path.join(tmp, "power_profile")
+            expected_lock_dir = os.path.join(expected_dir, DEFAULT_LOCK_DIR_NAME)
             session_env = PowerProfileSession(
                 profile="balanced",
                 deadman_seconds=5.0,
@@ -3535,9 +3561,17 @@ class TestDaemonLocksAndRuntimeDir(unittest.TestCase):
                 install_signals=False,
             )
             self.assertEqual(session_env.out_dir, expected_dir)
+            self.assertEqual(session_env.lock_dir, expected_lock_dir)
             self.assertEqual(
-                session_env.lock_path,
-                os.path.join(expected_dir, DEFAULT_PROFILES_LOCK_NAME),
+                session_env.lock_paths,
+                {
+                    "cpufreq": os.path.join(
+                        expected_lock_dir, DOMAIN_LOCK_FILENAMES["cpufreq"]
+                    ),
+                    "devfreq": os.path.join(
+                        expected_lock_dir, DOMAIN_LOCK_FILENAMES["devfreq"]
+                    ),
+                },
             )
             self.assertEqual(
                 session_env.snapshot_path,
@@ -3548,9 +3582,10 @@ class TestDaemonLocksAndRuntimeDir(unittest.TestCase):
                 os.path.join(expected_dir, "profile_session.jsonl"),
             )
             self.assertEqual(guard_env.out_dir, expected_dir)
+            self.assertEqual(guard_env.lock_dir, expected_lock_dir)
             self.assertEqual(
                 guard_env.lock_path,
-                os.path.join(expected_dir, DEFAULT_BATTERY_GUARD_LOCK_NAME),
+                os.path.join(expected_lock_dir, DOMAIN_LOCK_FILENAMES["pmic"]),
             )
             self.assertEqual(
                 guard_env.log_path,
@@ -3569,10 +3604,14 @@ class TestDaemonLocksAndRuntimeDir(unittest.TestCase):
             )
             runtime_root = os.path.join(tmp, "runtime_root")
             expected_out_dir = os.path.join(runtime_root, "power_profile")
-            profiles_lock = os.path.join(expected_out_dir, DEFAULT_PROFILES_LOCK_NAME)
-            guard_lock = os.path.join(
-                expected_out_dir, DEFAULT_BATTERY_GUARD_LOCK_NAME
+            expected_lock_dir = os.path.join(expected_out_dir, DEFAULT_LOCK_DIR_NAME)
+            cpufreq_lock = os.path.join(
+                expected_lock_dir, DOMAIN_LOCK_FILENAMES["cpufreq"]
             )
+            devfreq_lock = os.path.join(
+                expected_lock_dir, DOMAIN_LOCK_FILENAMES["devfreq"]
+            )
+            pmic_lock = os.path.join(expected_lock_dir, DOMAIN_LOCK_FILENAMES["pmic"])
             state_path = os.path.join(tmp, "guard.state")
             cpu0_gov = sys_root / "devices/system/cpu/cpu0/cpufreq/scaling_governor"
             pmic_ctrl = sys_root / "class/power_supply/battery/charging_enabled"
@@ -3616,14 +3655,15 @@ class TestDaemonLocksAndRuntimeDir(unittest.TestCase):
                 text=True,
             )
             try:
-                # Wait until both daemons have applied their controls and hold separate locks
+                # Wait until both daemons have applied their controls and hold separate domain locks
                 deadline = time.monotonic() + 5.0
                 while time.monotonic() < deadline:
                     if (
                         cpu0_gov.read_text(encoding="utf-8").strip() == "powersave"
                         and pmic_ctrl.read_text(encoding="utf-8").strip() == "0"
-                        and is_lock_held(profiles_lock)
-                        and is_lock_held(guard_lock)
+                        and is_lock_held(cpufreq_lock)
+                        and is_lock_held(devfreq_lock)
+                        and is_lock_held(pmic_lock)
                     ):
                         break
                     time.sleep(0.05)
@@ -3632,14 +3672,15 @@ class TestDaemonLocksAndRuntimeDir(unittest.TestCase):
                     os.path.isdir(expected_out_dir),
                     "lab_runtime_dir should be created on demand",
                 )
-                self.assertTrue(is_lock_held(profiles_lock))
-                self.assertTrue(is_lock_held(guard_lock))
+                self.assertTrue(is_lock_held(cpufreq_lock))
+                self.assertTrue(is_lock_held(devfreq_lock))
+                self.assertTrue(is_lock_held(pmic_lock))
                 self.assertEqual(
                     cpu0_gov.read_text(encoding="utf-8").strip(), "powersave"
                 )
                 self.assertEqual(pmic_ctrl.read_text(encoding="utf-8").strip(), "0")
 
-                # A second profiles.py instance must still contend on profiles.lock
+                # A second profiles.py instance must contend on cpufreq domain with owner_pid
                 dup_prof = subprocess.run(
                     [
                         sys.executable,
@@ -3661,8 +3702,11 @@ class TestDaemonLocksAndRuntimeDir(unittest.TestCase):
                 dup_prof_payload = json.loads(dup_prof.stdout)
                 self.assertEqual(dup_prof_payload["status"], STATUS_STANDBY)
                 self.assertEqual(dup_prof_payload["reason"], STANDBY_LOCK_CONTENTION)
+                self.assertEqual(dup_prof_payload["lock_domain"], "cpufreq")
+                self.assertEqual(dup_prof_payload["lock_path"], cpufreq_lock)
+                self.assertEqual(dup_prof_payload["owner_pid"], prof_proc.pid)
 
-                # A second battery_guard.py instance must still contend on battery_guard.lock
+                # A second battery_guard.py instance must contend on pmic domain with owner_pid
                 dup_guard = subprocess.run(
                     [
                         sys.executable,
@@ -3683,6 +3727,9 @@ class TestDaemonLocksAndRuntimeDir(unittest.TestCase):
                 dup_guard_payload = json.loads(dup_guard.stdout)
                 self.assertEqual(dup_guard_payload["status"], STATUS_STANDBY)
                 self.assertEqual(dup_guard_payload["reason"], STANDBY_LOCK_CONTENTION)
+                self.assertEqual(dup_guard_payload["lock_domain"], "pmic")
+                self.assertEqual(dup_guard_payload["lock_path"], pmic_lock)
+                self.assertEqual(dup_guard_payload["owner_pid"], guard_proc.pid)
 
                 # Terminate both cleanly and verify both succeeded without lock contention
                 prof_proc.send_signal(signal.SIGTERM)
@@ -3719,12 +3766,14 @@ class TestDaemonLocksAndRuntimeDir(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             sys_root = _build_synthetic_sysfs(Path(tmp) / "sys", capacity="82")
             custom_out = os.path.join(tmp, "custom_out")
+            custom_lock_dir = os.path.join(tmp, "custom_locks")
             explicit_lock = os.path.join(tmp, "explicit.lock")
+            explicit_prof_lock = os.path.join(tmp, "explicit_prof.lock")
             state_path = os.path.join(tmp, "guard.state")
             env = dict(os.environ)
             env[ENV_OPT_IN] = "1"
 
-            # profiles.py --out-dir places snapshot, log, and profiles.lock in custom_out
+            # profiles.py --out-dir places snapshot, log, and domain locks under custom_out/locks
             prof_proc = subprocess.run(
                 [
                     sys.executable,
@@ -3752,11 +3801,90 @@ class TestDaemonLocksAndRuntimeDir(unittest.TestCase):
             prof_payload = json.loads(prof_proc.stdout)
             self.assertEqual(prof_payload["status"], STATUS_OK)
             self.assertTrue(
-                os.path.isfile(os.path.join(custom_out, DEFAULT_PROFILES_LOCK_NAME))
+                os.path.isfile(
+                    os.path.join(
+                        custom_out, DEFAULT_LOCK_DIR_NAME, DOMAIN_LOCK_FILENAMES["cpufreq"]
+                    )
+                )
+            )
+            self.assertTrue(
+                os.path.isfile(
+                    os.path.join(
+                        custom_out, DEFAULT_LOCK_DIR_NAME, DOMAIN_LOCK_FILENAMES["devfreq"]
+                    )
+                )
             )
             self.assertEqual(
                 prof_payload["snapshot_path"],
                 os.path.join(custom_out, "baseline_snapshot.json"),
+            )
+
+            # profiles.py --lock-dir redirects domain lockfiles independently of --out-dir
+            prof_lockdir_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "deck/lab/power_profile/profiles.py"),
+                    "--profile",
+                    "recon_low_heat",
+                    "--deadman-seconds",
+                    "5",
+                    "--duration-seconds",
+                    "0.05",
+                    "--interval",
+                    "0.05",
+                    "--sys-root",
+                    str(sys_root),
+                    "--out-dir",
+                    custom_out,
+                    "--lock-dir",
+                    custom_lock_dir,
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+            self.assertEqual(prof_lockdir_proc.returncode, 0)
+            self.assertEqual(json.loads(prof_lockdir_proc.stdout)["status"], STATUS_OK)
+            self.assertTrue(
+                os.path.isfile(
+                    os.path.join(custom_lock_dir, DOMAIN_LOCK_FILENAMES["cpufreq"])
+                )
+            )
+            self.assertTrue(
+                os.path.isfile(
+                    os.path.join(custom_lock_dir, DOMAIN_LOCK_FILENAMES["devfreq"])
+                )
+            )
+
+            # battery_guard.py --lock-dir places pmic.lock under custom_lock_dir
+            guard_lockdir_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "deck/lab/power_profile/battery_guard.py"),
+                    "--once",
+                    "--sys-root",
+                    str(sys_root),
+                    "--out-dir",
+                    custom_out,
+                    "--lock-dir",
+                    custom_lock_dir,
+                    "--guard-state-path",
+                    state_path,
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+            self.assertEqual(guard_lockdir_proc.returncode, 0)
+            self.assertEqual(json.loads(guard_lockdir_proc.stdout)["status"], STATUS_OK)
+            self.assertTrue(
+                os.path.isfile(
+                    os.path.join(custom_lock_dir, DOMAIN_LOCK_FILENAMES["pmic"])
+                )
             )
 
             # battery_guard.py --out-dir + explicit --lock-path honors explicit lock
@@ -3786,12 +3914,235 @@ class TestDaemonLocksAndRuntimeDir(unittest.TestCase):
             self.assertTrue(os.path.isfile(explicit_lock))
             self.assertFalse(
                 os.path.exists(
-                    os.path.join(custom_out, DEFAULT_BATTERY_GUARD_LOCK_NAME)
+                    os.path.join(
+                        custom_out, DEFAULT_LOCK_DIR_NAME, DOMAIN_LOCK_FILENAMES["pmic"]
+                    )
                 )
             )
             self.assertTrue(
                 os.path.isfile(os.path.join(custom_out, "battery_guard.jsonl"))
             )
+
+            # profiles.py --lock-path bypasses domain lock directory
+            isolated_lock_dir = os.path.join(tmp, "unused_locks")
+            prof_explicit_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "deck/lab/power_profile/profiles.py"),
+                    "--profile",
+                    "recon_low_heat",
+                    "--deadman-seconds",
+                    "5",
+                    "--duration-seconds",
+                    "0.05",
+                    "--interval",
+                    "0.05",
+                    "--sys-root",
+                    str(sys_root),
+                    "--out-dir",
+                    custom_out,
+                    "--lock-dir",
+                    isolated_lock_dir,
+                    "--lock-path",
+                    explicit_prof_lock,
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+            self.assertEqual(prof_explicit_proc.returncode, 0)
+            self.assertEqual(json.loads(prof_explicit_proc.stdout)["status"], STATUS_OK)
+            self.assertTrue(os.path.isfile(explicit_prof_lock))
+            self.assertFalse(os.path.exists(isolated_lock_dir))
+
+
+class TestDomainLockSet(unittest.TestCase):
+    def test_domain_validation_and_deterministic_sorted_order(self) -> None:
+        with self.assertRaises(TypeError):
+            DomainLockSet("pmic")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            DomainLockSet([])
+        with self.assertRaises(ValueError):
+            DomainLockSet(["pmic", "unknown_domain"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_dir = os.path.join(tmp, "locks")
+            lock_set = DomainLockSet(
+                ["pmic", "devfreq", "cpufreq", "devfreq"],
+                lock_dir=lock_dir,
+            )
+            self.assertEqual(lock_set.domains, ("cpufreq", "devfreq", "pmic"))
+
+            events: list[tuple[str, str]] = []
+            orig_acquire = SingleInstanceLock.acquire
+            orig_release = SingleInstanceLock.release
+
+            def tracked_acquire(self_lock: SingleInstanceLock) -> None:
+                events.append(("acquire", os.path.basename(self_lock.lock_path)))
+                orig_acquire(self_lock)
+
+            def tracked_release(self_lock: SingleInstanceLock) -> None:
+                events.append(("release", os.path.basename(self_lock.lock_path)))
+                orig_release(self_lock)
+
+            with mock.patch.object(SingleInstanceLock, "acquire", tracked_acquire), \
+                 mock.patch.object(SingleInstanceLock, "release", tracked_release):
+                with lock_set:
+                    self.assertTrue(lock_set.locked)
+                    self.assertEqual(
+                        lock_set.held_domains, ("cpufreq", "devfreq", "pmic")
+                    )
+                    # Idempotent acquire
+                    lock_set.acquire()
+                self.assertFalse(lock_set.locked)
+                self.assertEqual(lock_set.held_domains, ())
+
+            self.assertEqual(
+                events,
+                [
+                    ("acquire", "cpufreq.lock"),
+                    ("acquire", "devfreq.lock"),
+                    ("acquire", "pmic.lock"),
+                    ("release", "pmic.lock"),
+                    ("release", "devfreq.lock"),
+                    ("release", "cpufreq.lock"),
+                ],
+            )
+
+    def test_partial_acquisition_rollback_on_devfreq_contention(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys", capacity="82")
+            out_dir = os.path.join(tmp, "out")
+            lock_dir = os.path.join(out_dir, DEFAULT_LOCK_DIR_NAME)
+            cpufreq_lock = os.path.join(lock_dir, DOMAIN_LOCK_FILENAMES["cpufreq"])
+            devfreq_lock = os.path.join(lock_dir, DOMAIN_LOCK_FILENAMES["devfreq"])
+
+            # Hold devfreq.lock in a separate process so owner_pid is distinct
+            ready_file = os.path.join(tmp, "holder.ready")
+            holder_code = (
+                "import os, sys, time; "
+                f"sys.path.insert(0, {str(REPO_ROOT)!r}); "
+                "from pathlib import Path; "
+                "from deck.lab.power_profile.io_utils import SingleInstanceLock; "
+                f"lock = SingleInstanceLock({devfreq_lock!r}); "
+                "lock.acquire(); "
+                f"Path({ready_file!r}).write_text(str(os.getpid()), encoding='utf-8'); "
+                "time.sleep(30)"
+            )
+            holder = subprocess.Popen(
+                [sys.executable, "-c", holder_code],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and not os.path.isfile(ready_file):
+                    time.sleep(0.02)
+                self.assertTrue(os.path.isfile(ready_file))
+                self.assertTrue(is_lock_held(devfreq_lock))
+
+                # 1. DomainLockSet rolls back cpufreq when devfreq is busy
+                lock_set = DomainLockSet(("devfreq", "cpufreq"), lock_dir=lock_dir)
+                with self.assertRaises(LockBusyError) as ctx:
+                    lock_set.acquire()
+                self.assertEqual(ctx.exception.domain, "devfreq")
+                self.assertEqual(ctx.exception.lock_path, devfreq_lock)
+                self.assertEqual(ctx.exception.owner_pid, holder.pid)
+                self.assertFalse(lock_set.locked)
+                self.assertEqual(lock_set.held_domains, ())
+                self.assertFalse(is_lock_held(cpufreq_lock))
+
+                # 2. PowerProfileSession exits with STANDBY_LOCK_CONTENTION and leaves cpufreq unlocked
+                session = PowerProfileSession(
+                    profile="balanced",
+                    deadman_seconds=5.0,
+                    sys_root=str(sys_root),
+                    out_dir=out_dir,
+                    env={ENV_OPT_IN: "1"},
+                    install_signals=False,
+                )
+                res = session.run(duration_seconds=0.1)
+                self.assertEqual(res["status"], STATUS_STANDBY)
+                self.assertEqual(res["reason"], STANDBY_LOCK_CONTENTION)
+                self.assertEqual(res["lock_domain"], "devfreq")
+                self.assertEqual(res["lock_path"], devfreq_lock)
+                self.assertEqual(res["owner_pid"], holder.pid)
+                self.assertFalse(is_lock_held(cpufreq_lock))
+
+                # 3. restore_saved_baseline also reports lock_domain and owner_pid
+                res_restore = restore_saved_baseline(
+                    sys_root=str(sys_root),
+                    out_dir=out_dir,
+                    env={ENV_OPT_IN: "1"},
+                )
+                self.assertEqual(res_restore["status"], STATUS_STANDBY)
+                self.assertEqual(res_restore["reason"], STANDBY_LOCK_CONTENTION)
+                self.assertEqual(res_restore["lock_domain"], "devfreq")
+                self.assertEqual(res_restore["lock_path"], devfreq_lock)
+                self.assertEqual(res_restore["owner_pid"], holder.pid)
+                self.assertFalse(is_lock_held(cpufreq_lock))
+
+                # 4. BatteryGuard (pmic domain) is unaffected by devfreq contention
+                guard = BatteryGuard(
+                    sys_root=str(sys_root),
+                    out_dir=out_dir,
+                    guard_state_path=os.path.join(tmp, "guard.state"),
+                    env={ENV_OPT_IN: "1"},
+                    install_signals=False,
+                )
+                res_guard = guard.run(once=True)
+                self.assertEqual(res_guard["status"], STATUS_OK)
+            finally:
+                holder.kill()
+                holder.wait(timeout=5.0)
+
+    def test_domain_lock_symlink_rejection_and_0o600_permissions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_dir = os.path.join(tmp, "locks")
+            with DomainLockSet(("cpufreq", "devfreq", "pmic"), lock_dir=lock_dir) as ls:
+                for path in ls.lock_paths.values():
+                    mode = os.stat(path).st_mode & 0o777
+                    self.assertEqual(mode, 0o600)
+
+            # Replace devfreq.lock with a symlink -> rejected and cpufreq.lock rolled back
+            devfreq_lock = os.path.join(lock_dir, DOMAIN_LOCK_FILENAMES["devfreq"])
+            cpufreq_lock = os.path.join(lock_dir, DOMAIN_LOCK_FILENAMES["cpufreq"])
+            target = os.path.join(tmp, "target.txt")
+            Path(target).write_text("x", encoding="utf-8")
+            os.unlink(devfreq_lock)
+            os.symlink(target, devfreq_lock)
+
+            ls_bad = DomainLockSet(("cpufreq", "devfreq"), lock_dir=lock_dir)
+            with self.assertRaises(LockBusyError) as ctx:
+                ls_bad.acquire()
+            self.assertEqual(ctx.exception.domain, "devfreq")
+            self.assertEqual(ctx.exception.reason, STANDBY_LOCK_UNSAFE_SYMLINK)
+            self.assertFalse(ls_bad.locked)
+            self.assertFalse(is_lock_held(cpufreq_lock))
+
+    def test_restore_paused_pmic_charging_reports_pmic_domain_on_contention(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys", pmic_attr="charging_enabled", pmic_value="0"
+            )
+            out_dir = os.path.join(tmp, "out")
+            lock_dir = os.path.join(out_dir, DEFAULT_LOCK_DIR_NAME)
+            pmic_lock = os.path.join(lock_dir, DOMAIN_LOCK_FILENAMES["pmic"])
+            with DomainLockSet(("pmic",), lock_dir=lock_dir):
+                res = restore_paused_pmic_charging(
+                    sys_root=str(sys_root),
+                    out_dir=out_dir,
+                )
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["status"], STATUS_STANDBY)
+            self.assertEqual(res["reason"], STANDBY_LOCK_CONTENTION)
+            self.assertEqual(res["lock_domain"], "pmic")
+            self.assertEqual(res["lock_path"], pmic_lock)
+            self.assertEqual(res["owner_pid"], os.getpid())
 
 
 class TestFiniteTimingValidation(unittest.TestCase):

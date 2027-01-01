@@ -28,7 +28,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 if __package__ in (None, ""):
     sys.path.insert(
@@ -37,10 +37,12 @@ if __package__ in (None, ""):
     )
 
 from deck.lab.power_profile import (
-    DEFAULT_BATTERY_GUARD_LOCK_NAME,
+    BATTERY_GUARD_LOCK_DOMAINS,
     DEFAULT_GUARD_STATE_PATH,
     DEFAULT_HIGH_PCT,
+    DEFAULT_LOCK_DIR_NAME,
     DEFAULT_LOW_PCT,
+    DOMAIN_LOCK_FILENAMES,
     ENV_OPT_IN,
     MODULE_NAME,
     STANDBY_LOCK_CONTENTION,
@@ -54,6 +56,7 @@ from deck.lab.power_profile import (
     lab_runtime_dir,
 )
 from deck.lab.power_profile.io_utils import (
+    DomainLockSet,
     LockBusyError,
     SingleInstanceLock,
     append_jsonl,
@@ -211,6 +214,7 @@ def restore_paused_pmic_charging(
     *,
     sys_root: str = "/sys",
     out_dir: Optional[str] = None,
+    lock_dir: Optional[str] = None,
     lock_path: Optional[str] = None,
     env: Optional[Mapping[str, str]] = None,
     access_fn: Callable[[str, int], bool] = os.access,
@@ -228,13 +232,22 @@ def restore_paused_pmic_charging(
     resolved_out_dir = (
         out_dir if out_dir is not None else str(lab_runtime_dir(MODULE_NAME, env=env))
     )
+    resolved_lock_dir = (
+        lock_dir
+        if lock_dir is not None
+        else os.path.join(resolved_out_dir, DEFAULT_LOCK_DIR_NAME)
+    )
     resolved_lock_path = (
         lock_path
         if lock_path is not None
-        else os.path.join(resolved_out_dir, DEFAULT_BATTERY_GUARD_LOCK_NAME)
+        else os.path.join(resolved_lock_dir, DOMAIN_LOCK_FILENAMES["pmic"])
     )
 
-    lock = SingleInstanceLock(resolved_lock_path)
+    lock: Union[SingleInstanceLock, DomainLockSet]
+    if lock_path is not None:
+        lock = SingleInstanceLock(lock_path)
+    else:
+        lock = DomainLockSet(BATTERY_GUARD_LOCK_DOMAINS, lock_dir=resolved_lock_dir)
     try:
         lock.acquire()
     except LockBusyError as exc:
@@ -244,7 +257,9 @@ def restore_paused_pmic_charging(
             "reason": STANDBY_LOCK_CONTENTION,
             "error": str(exc),
             "sys_root": sys_root,
-            "lock_path": resolved_lock_path,
+            "lock_path": exc.lock_path,
+            "lock_domain": exc.domain,
+            "owner_pid": exc.owner_pid,
             "restored": [],
             "skipped": [],
             "failed": [],
@@ -442,6 +457,7 @@ class BatteryGuard:
         sys_root: str = "/sys",
         proc_root: str = "/proc",
         out_dir: Optional[str] = None,
+        lock_dir: Optional[str] = None,
         lock_path: Optional[str] = None,
         guard_state_path: str = DEFAULT_GUARD_STATE_PATH,
         log_path: Optional[str] = None,
@@ -461,17 +477,31 @@ class BatteryGuard:
         resolved_out_dir = (
             out_dir if out_dir is not None else str(lab_runtime_dir(MODULE_NAME, env=env))
         )
+        resolved_lock_dir = (
+            lock_dir
+            if lock_dir is not None
+            else os.path.join(resolved_out_dir, DEFAULT_LOCK_DIR_NAME)
+        )
         self.low_pct = int(low_pct)
         self.high_pct = int(high_pct)
         self.interval_seconds = max(0.05, validated_interval)
         self.sys_root = sys_root
         self.proc_root = proc_root
         self.out_dir = resolved_out_dir
+        self.lock_dir = resolved_lock_dir
+        self.lock_domains: Tuple[str, ...] = (
+            () if lock_path is not None else BATTERY_GUARD_LOCK_DOMAINS
+        )
+        self._explicit_lock_path: Optional[str] = lock_path
         self.lock_path = (
             lock_path
             if lock_path is not None
-            else os.path.join(resolved_out_dir, DEFAULT_BATTERY_GUARD_LOCK_NAME)
+            else os.path.join(resolved_lock_dir, DOMAIN_LOCK_FILENAMES["pmic"])
         )
+        self.lock_paths: Dict[str, str] = {
+            domain: os.path.join(resolved_lock_dir, DOMAIN_LOCK_FILENAMES[domain])
+            for domain in self.lock_domains
+        }
         self.guard_state_path = guard_state_path
         self.log_path = (
             log_path
@@ -589,7 +619,11 @@ class BatteryGuard:
                 "utc": now,
             }
 
-        lock = SingleInstanceLock(self.lock_path)
+        lock: Union[SingleInstanceLock, DomainLockSet]
+        if self._explicit_lock_path is not None:
+            lock = SingleInstanceLock(self._explicit_lock_path)
+        else:
+            lock = DomainLockSet(self.lock_domains, lock_dir=self.lock_dir)
         try:
             lock.acquire()
         except LockBusyError as exc:
@@ -599,6 +633,9 @@ class BatteryGuard:
                 "status": STATUS_STANDBY,
                 "reason": STANDBY_LOCK_CONTENTION,
                 "error": str(exc),
+                "lock_path": exc.lock_path,
+                "lock_domain": exc.domain,
+                "owner_pid": exc.owner_pid,
                 "utc": now,
             }
         except OSError as exc:
@@ -1000,17 +1037,22 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sys-root", default="/sys", help="Sysfs root path.")
     parser.add_argument("--proc-root", default="/proc", help="Procfs root path.")
     default_out_dir = str(lab_runtime_dir(MODULE_NAME))
-    default_lock_path = os.path.join(default_out_dir, DEFAULT_BATTERY_GUARD_LOCK_NAME)
+    default_lock_dir = os.path.join(default_out_dir, DEFAULT_LOCK_DIR_NAME)
     default_log_path = os.path.join(default_out_dir, "battery_guard.jsonl")
     parser.add_argument(
         "--out-dir",
         default=None,
-        help=f"Output directory for lockfile and logs (default: {default_out_dir}).",
+        help=f"Output directory for lockfiles and logs (default: {default_out_dir}).",
+    )
+    parser.add_argument(
+        "--lock-dir",
+        default=None,
+        help=f"Directory for domain lockfiles (default: {default_lock_dir}).",
     )
     parser.add_argument(
         "--lock-path",
         default=None,
-        help=f"Single-writer flock path (default: {default_lock_path}).",
+        help="Explicit single-writer flock path override (bypasses domain lock registry).",
     )
     parser.add_argument(
         "--guard-state-path",
@@ -1043,6 +1085,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             sys_root=args.sys_root,
             proc_root=args.proc_root,
             out_dir=args.out_dir,
+            lock_dir=args.lock_dir,
             lock_path=args.lock_path,
             guard_state_path=args.guard_state_path,
             log_path=args.log_path,
