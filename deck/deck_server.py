@@ -4069,23 +4069,32 @@ def ring_files(usb_entries=None):
     return [{"name": name, "size": size} for _mtime, name, size in out[:40]]
 
 HIST_PHY_MAX_POINTS = 400
+_VALID_PHY_SQL = (
+    "ts IS NOT NULL AND rssi IS NOT NULL "
+    "AND typeof(ts) IN ('integer','real') AND typeof(rssi) IN ('integer','real') "
+    "AND ABS(ts) < 1e308 AND ABS(rssi) < 1e308"
+)
+
+
+def _is_finite_number(val):
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
 
 
 def _query_hist_phy(conn, cutoff_ts, node_id=None, local_nid=None, max_points=HIST_PHY_MAX_POINTS):
     """Fetch up to max_points 24h phy [int(ts), rssi] points using SQLite time-bucketed decimation."""
     max_points = max(2, int(max_points))
     if node_id is not None and table_has_column(conn, "phy", "node_id"):
-        where_sql = "node_id=? AND ts>?"
+        where_sql = f"node_id=? AND ts>? AND {_VALID_PHY_SQL}"
         base_params = (node_id, cutoff_ts)
     elif node_id is not None:
         if local_nid is None:
             local_nid = get_local_node_id()
         if node_id != local_nid:
             return []
-        where_sql = "ts>?"
+        where_sql = f"ts>? AND {_VALID_PHY_SQL}"
         base_params = (cutoff_ts,)
     else:
-        where_sql = "ts>?"
+        where_sql = f"ts>? AND {_VALID_PHY_SQL}"
         base_params = (cutoff_ts,)
 
     count_row = conn.execute(
@@ -4103,6 +4112,7 @@ def _query_hist_phy(conn, cutoff_ts, node_id=None, local_nid=None, max_points=HI
                 f"SELECT ts, rssi FROM phy WHERE {where_sql} ORDER BY ts ASC, rowid ASC",
                 base_params,
             )
+            if _is_finite_number(ts) and _is_finite_number(rssi)
         ]
 
     first_row = conn.execute(
@@ -4118,6 +4128,13 @@ def _query_hist_phy(conn, cutoff_ts, node_id=None, local_nid=None, max_points=HI
 
     first_rowid, t_min, first_rssi = first_row
     last_rowid, t_max, last_rssi = last_row
+    if not (
+        _is_finite_number(t_min)
+        and _is_finite_number(first_rssi)
+        and _is_finite_number(t_max)
+        and _is_finite_number(last_rssi)
+    ):
+        return []
     if first_rowid == last_rowid:
         return [[int(t_min), first_rssi]]
 
@@ -4132,6 +4149,7 @@ def _query_hist_phy(conn, cutoff_ts, node_id=None, local_nid=None, max_points=HI
                 f"ORDER BY ts ASC, rowid ASC LIMIT ?",
                 base_params + (first_rowid, last_rowid, t_min, t_max, interior_buckets),
             )
+            if _is_finite_number(ts) and _is_finite_number(rssi)
         ]
     else:
         interior = [
@@ -4148,6 +4166,7 @@ def _query_hist_phy(conn, cutoff_ts, node_id=None, local_nid=None, max_points=HI
                 + base_params
                 + (first_rowid, last_rowid, t_min, t_max),
             )
+            if _is_finite_number(ts) and _is_finite_number(rssi)
         ]
 
     out = [[int(t_min), first_rssi]]
@@ -7707,8 +7726,15 @@ class H(BaseHTTPRequestHandler):
                         out["facts"] = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
                 elif lte_pci is not None:
                     out["facts"] = _lookup_lte_contact_facts(c, lte_pci, earfcn=lte_earfcn)
-                for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (key,)):
-                    out["hist"].append([round(ts), v])
+                for ts, v in c.execute(
+                    "SELECT ts,v FROM rssi_hist WHERE key=? AND ts IS NOT NULL AND v IS NOT NULL "
+                    "AND typeof(ts) IN ('integer','real') AND typeof(v) IN ('integer','real') "
+                    "AND ABS(ts) < 1e308 AND ABS(v) < 1e308 "
+                    "ORDER BY ts DESC LIMIT 720",
+                    (key,),
+                ):
+                    if _is_finite_number(ts) and _is_finite_number(v):
+                        out["hist"].append([round(ts), v])
                 out["hist"].reverse()
                 if lte_pci is not None:
                     n = c.execute(
