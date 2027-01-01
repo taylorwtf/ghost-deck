@@ -269,8 +269,19 @@ class TestAmapAriaAccessibilityAuditBrowser(unittest.TestCase):
             self.assertEqual(after_now, min(100, before_now + 5))
 
             # Pointer drag on #barB still works and updates aria-valuenow
+            page.wait_for_function(
+                """() => {
+                    const s = document.querySelector("#sheet");
+                    if (!s || !s.classList.contains("show")) return false;
+                    const tf = getComputedStyle(s).transform;
+                    return tf === "none" || tf === "matrix(1, 0, 0, 1, 0, 0)";
+                }"""
+            )
             self.mock_ha_store.clear_calls()
-            box = page.locator("#barB").bounding_box()
+            bar_b = page.locator("#barB")
+            bar_b.wait_for(state="visible")
+            bar_b.hover()
+            box = bar_b.bounding_box()
             self.assertIsNotNone(box)
             page.mouse.move(box["x"] + box["width"] * 0.25, box["y"] + box["height"] * 0.5)
             page.mouse.down()
