@@ -78,6 +78,13 @@ try:
         utc_iso,
         write_json_atomic,
     )
+    from deck.lab.validation import (
+        argparse_int,
+        require_bounded_float,
+        require_int,
+        require_non_negative_float,
+        require_positive_float,
+    )
 except ImportError:  # pragma: no cover - direct script execution inside chroot
     _lab_dir = os.path.dirname(os.path.abspath(__file__))
     if _lab_dir not in sys.path:
@@ -116,6 +123,13 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         lab_runtime_path,
         utc_iso,
         write_json_atomic,
+    )
+    from validation import (  # type: ignore
+        argparse_int,
+        require_bounded_float,
+        require_int,
+        require_non_negative_float,
+        require_positive_float,
     )
 
 MODULE_NAME = "wifi_monitor_probe"
@@ -649,9 +663,7 @@ class RssiBinAggregator:
     """Aggregates parsed radiotap frames into fixed-width per-BSSID RSSI bins."""
 
     def __init__(self, bin_ms: int = DEFAULT_BIN_MS) -> None:
-        if bin_ms <= 0:
-            raise ValueError("bin_ms must be > 0")
-        self.bin_ms = int(bin_ms)
+        self.bin_ms = require_int(bin_ms, "bin_ms", min_value=1)
         self._bin_us = self.bin_ms * 1000
         self._current_bin_idx: Optional[int] = None
         self._last_flushed_bin_idx: Optional[int] = None
@@ -894,8 +906,12 @@ class ConModeController:
         self.usb_state_path = os.fspath(usb_state_path)
         self.usb_functions_path = os.fspath(usb_functions_path)
         self.sys_net_dir = os.fspath(sys_net_dir)
-        self.sta_settle_timeout_s = float(sta_settle_timeout_s)
-        self.sta_settle_poll_s = float(sta_settle_poll_s)
+        self.sta_settle_timeout_s = require_non_negative_float(
+            sta_settle_timeout_s, "sta_settle_timeout_s"
+        )
+        self.sta_settle_poll_s = require_positive_float(
+            sta_settle_poll_s, "sta_settle_poll_s"
+        )
         self._original_mode: Optional[int] = None
         self._in_monitor: bool = False
         self._atexit_registered: bool = False
@@ -1275,9 +1291,13 @@ class RawPacketSource:
         sys_net_dir: Union[str, os.PathLike[str]] = DEFAULT_SYS_NET_DIR,
     ) -> None:
         self.iface = validate_interface_name(iface, name="iface")
-        self.bufsize = int(bufsize)
-        self.settle_timeout_s = float(settle_timeout_s)
-        self.settle_poll_s = float(settle_poll_s)
+        self.bufsize = require_int(bufsize, "bufsize", min_value=1)
+        self.settle_timeout_s = require_non_negative_float(
+            settle_timeout_s, "settle_timeout_s"
+        )
+        self.settle_poll_s = require_positive_float(
+            settle_poll_s, "settle_poll_s"
+        )
         self.sys_net_dir = os.fspath(sys_net_dir)
         self._sock: Optional[socket.socket] = None
         self._epoch_offset: Optional[float] = None
@@ -1370,10 +1390,11 @@ class RawPacketSource:
         self._epoch_offset = time.time() - time.monotonic()
 
     def recv(self, timeout_s: float = DEFAULT_POLL_TIMEOUT_S) -> Optional[Tuple[float, bytes]]:
+        timeout_s = require_non_negative_float(timeout_s, "timeout_s")
         if self._sock is None:
             return None
         try:
-            readable, _, _ = select.select([self._sock], [], [], max(0.0, timeout_s))
+            readable, _, _ = select.select([self._sock], [], [], timeout_s)
         except InterruptedError:
             return None
         if not readable:
@@ -1446,17 +1467,22 @@ def run_capture(
     iface = validate_interface_name(iface, name="iface")
     if mode not in ("binned", "frames"):
         raise ValueError(f"Unsupported capture mode: {mode!r}")
+    sta_settle_timeout_s = require_non_negative_float(
+        sta_settle_timeout_s, "sta_settle_timeout_s"
+    )
+    sta_settle_poll_s = require_positive_float(
+        sta_settle_poll_s, "sta_settle_poll_s"
+    )
+    jsonl_max_bytes = require_int(jsonl_max_bytes, "jsonl_max_bytes", min_value=1)
+    jsonl_backups = require_int(jsonl_backups, "jsonl_backups", min_value=0)
     if not watchdog_only:
-        if (
-            not math.isfinite(duration_s)
-            or duration_s <= 0.0
-            or duration_s > MAX_DURATION_S
-        ):
-            raise ValueError(
-                f"duration_s must be in (0, {MAX_DURATION_S}], got {duration_s}"
-            )
-        if mode == "binned" and bin_ms <= 0:
-            raise ValueError("bin_ms must be > 0")
+        duration_s = require_positive_float(duration_s, "duration_s")
+        duration_s = require_bounded_float(
+            duration_s, "duration_s", max_value=MAX_DURATION_S
+        )
+        poll_timeout_s = require_positive_float(poll_timeout_s, "poll_timeout_s")
+        if mode == "binned":
+            bin_ms = require_int(bin_ms, "bin_ms", min_value=1)
 
     source_env = os.environ if env is None else env
     if lockfile is None or os.fspath(lockfile) == DEFAULT_LOCKFILE:
@@ -1837,13 +1863,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--jsonl-max-bytes",
-        type=int,
+        type=argparse_int(min_value=1, name="jsonl_max_bytes"),
         default=DEFAULT_JSONL_MAX_BYTES,
         help="maximum aggregate byte cap for rotating JSONL output",
     )
     parser.add_argument(
         "--jsonl-backups",
-        type=int,
+        type=argparse_int(min_value=0, name="jsonl_backups"),
         default=DEFAULT_JSONL_BACKUPS_COUNT,
         help="number of rotated JSONL backup segments",
     )
