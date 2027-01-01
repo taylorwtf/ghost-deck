@@ -632,13 +632,14 @@ class TestRfCollectorRetention(unittest.TestCase):
         for _bssid, first_ts in self.db.execute("SELECT bssid, first FROM wifi").fetchall():
             self.assertAlmostEqual(first_ts, now - 5 * DAY)
 
-    def test_size_cap_evicts_only_stale_wifi_rows_when_telemetry_empty(self):
+    def test_size_cap_excludes_wifi_and_ring_manifest_while_retaining_30d_expiry(self):
         from lab import runtime as lab_runtime
 
+        self._create_lazy_lte_tables()
         now = 1_750_000_000.0
         recency_floor = rf_collector.WIFI_MIN_RECENCY_S
-        # Seed stale Wi-Fi rows (> 24h old, within 30d retention) with large payloads
-        stale_rows = [
+        # Seed Wi-Fi rows older than 24h but within 30d retention with large payloads
+        within_30d_stale_rows = [
             (
                 f"11:22:33:44:{i // 256:02x}:{i % 256:02x}",
                 f"StaleAP-{i:04d}-" + ("S" * 1024),
@@ -652,7 +653,7 @@ class TestRfCollectorRetention(unittest.TestCase):
             )
             for i in range(160)
         ]
-        # Seed 10 recent Wi-Fi rows (within 24h, including exact boundary now - 24h)
+        # Seed 10 recent Wi-Fi rows (within 24h)
         recent_rows = [
             (
                 f"aa:bb:cc:dd:ee:{i:02x}",
@@ -667,9 +668,32 @@ class TestRfCollectorRetention(unittest.TestCase):
             )
             for i in range(10)
         ]
+        # Seed 1 expired Wi-Fi row (> 30d old) that must still age out via time-based retention
+        expired_wifi = [
+            (
+                "ff:ee:dd:cc:bb:01",
+                "ExpiredAP",
+                6,
+                2437,
+                -85,
+                "[WPA2]",
+                "Vendor",
+                now - 60 * DAY,
+                now - 31 * DAY,
+            )
+        ]
         self.db.executemany(
             "INSERT INTO wifi(bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            stale_rows + recent_rows,
+            within_30d_stale_rows + recent_rows + expired_wifi,
+        )
+        # Seed ring_manifest rows: 5 within 30d (excluded from size-cap) + 1 expired (> 30d)
+        self.db.executemany(
+            "INSERT INTO ring_manifest VALUES(?, ?, ?, ?)",
+            [
+                (f"/tmp/ring_{i}.pcap", 4096, f"sha{i}", now - 5 * DAY - i)
+                for i in range(5)
+            ]
+            + [("/tmp/ring_expired.pcap", 4096, "oldsha", now - 31 * DAY)],
         )
         # Operator-managed tables must stay untouched
         self.db.execute("INSERT INTO watch VALUES(?, ?)", ("w:aa:bb:cc:dd:ee:00", now - 90 * DAY))
@@ -689,18 +713,97 @@ class TestRfCollectorRetention(unittest.TestCase):
             db_path=self.db_path,
         )
         self.assertTrue(ok)
-        self.assertLessEqual(lab_runtime.sqlite_db_bytes(self.db_path), ceiling)
 
         remaining_bssids = {
             r[0] for r in self.db.execute("SELECT bssid FROM wifi").fetchall()
         }
-        expected_recent = {f"aa:bb:cc:dd:ee:{i:02x}" for i in range(10)}
-        self.assertTrue(expected_recent.issubset(remaining_bssids))
-        # Stale rows were evicted to get under the ceiling
-        self.assertLess(len(remaining_bssids), 160 + 10)
+        # Expired (>30d) Wi-Fi row is removed by time-based retention
+        self.assertNotIn("ff:ee:dd:cc:bb:01", remaining_bssids)
+        # All 170 Wi-Fi rows within 30 days are preserved (never evicted by size-cap)
+        self.assertEqual(len(remaining_bssids), 160 + 10)
+        # Ring manifest rows within 30d are preserved; expired row is removed
+        remaining_manifests = {
+            r[0] for r in self.db.execute("SELECT path FROM ring_manifest").fetchall()
+        }
+        self.assertEqual(
+            remaining_manifests, {f"/tmp/ring_{i}.pcap" for i in range(5)}
+        )
         # Operator tables remain intact
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM watch").fetchone()[0], 1)
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM notes").fetchone()[0], 1)
+
+    def test_size_cap_preserves_wifi_and_ring_manifest_while_pruning_telemetry_proportionally(self):
+        from lab import runtime as lab_runtime
+
+        self._create_lazy_lte_tables()
+        now = 1_750_000_000.0
+        # Seed 50 live Wi-Fi rows and 10 ring_manifest rows
+        self.db.executemany(
+            "INSERT INTO wifi(bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    f"aa:bb:cc:dd:33:{i:02x}",
+                    f"LiveAP-{i:02d}",
+                    6,
+                    2437,
+                    -55,
+                    "[WPA2]",
+                    "Vendor",
+                    now - 5 * DAY,
+                    now - 60 - i,
+                )
+                for i in range(50)
+            ],
+        )
+        self.db.executemany(
+            "INSERT INTO ring_manifest VALUES(?, ?, ?, ?)",
+            [(f"/tmp/keep_{i}.pcap", 1024, f"sha{i}", now - 60 - i) for i in range(10)],
+        )
+        # Seed two telemetry tables in a 90% / 10% row ratio (450 events vs 50 cells)
+        self.db.executemany(
+            "INSERT INTO events(ts, src, kind, data) VALUES(?, ?, ?, ?)",
+            [(now - 1000 + i, "rf", "bulk", "E" * 1024) for i in range(450)],
+        )
+        self.db.executemany(
+            "INSERT INTO cells(ts, sim, data) VALUES(?, ?, ?)",
+            [(now - 1000 + i, "sim0", "C" * 1024) for i in range(50)],
+        )
+        self.db.commit()
+        self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+        ceiling = 262144
+        self.assertGreater(lab_runtime.sqlite_db_bytes(self.db_path), ceiling * 2)
+
+        # Single size-cap round of 100 rows should delete ~90 events and ~10 cells
+        ok = rf_collector.prune_db(
+            self.db,
+            now=now + 10,
+            batch_size=100,
+            max_batches=1,
+            max_db_bytes=ceiling,
+            db_path=self.db_path,
+        )
+        self.assertTrue(ok)
+        events_after_one = self.db.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        cells_after_one = self.db.execute("SELECT COUNT(*) FROM cells").fetchone()[0]
+        self.assertEqual(events_after_one, 360)
+        self.assertEqual(cells_after_one, 40)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM wifi").fetchone()[0], 50)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM ring_manifest").fetchone()[0], 10)
+
+        # Subsequent full prune brings DB below ceiling while preserving wifi and ring_manifest
+        ok2 = rf_collector.prune_db(
+            self.db,
+            now=now + 20,
+            batch_size=100,
+            max_batches=20,
+            max_db_bytes=ceiling,
+            db_path=self.db_path,
+        )
+        self.assertTrue(ok2)
+        self.assertLessEqual(lab_runtime.sqlite_db_bytes(self.db_path), ceiling)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM wifi").fetchone()[0], 50)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM ring_manifest").fetchone()[0], 10)
 
     def test_explain_query_plan_uses_indexes_for_recency_floor_size_cap_queries(self):
         self._create_lazy_lte_tables()

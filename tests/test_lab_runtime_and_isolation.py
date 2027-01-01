@@ -1332,6 +1332,123 @@ class TestRuntimeHelper(unittest.TestCase):
         )
         conn.close()
 
+    def test_sqlite_pruner_size_cap_exclude_tables_preserves_excluded_and_runs_retention(
+        self,
+    ) -> None:
+        db_path = os.path.join(self.tmpdir, "exclude_tables.db")
+        conn = sqlite3.connect(db_path)
+        conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE telemetry (ts REAL, payload TEXT)")
+        conn.execute("CREATE TABLE inventory (last REAL, payload TEXT)")
+        conn.execute("CREATE TABLE manifest (ts REAL, payload TEXT)")
+        now = 1_750_000_000.0
+        day = 86400.0
+        conn.executemany(
+            "INSERT INTO telemetry VALUES(?, ?)",
+            [(now - 500.0 + i, "T" * 2048) for i in range(200)],
+        )
+        # 20 recent + 2 expired (> 30d) rows in excluded tables
+        conn.executemany(
+            "INSERT INTO inventory VALUES(?, ?)",
+            [(now - 31 * day - i, "OLD") for i in range(2)]
+            + [(now - 5 * day - i, "INV" * 32) for i in range(20)],
+        )
+        conn.executemany(
+            "INSERT INTO manifest VALUES(?, ?)",
+            [(now - 31 * day - i, "OLD") for i in range(2)]
+            + [(now - 5 * day - i, "MAN" * 32) for i in range(20)],
+        )
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+        ceiling = 131072
+        self.assertGreater(runtime.sqlite_db_bytes(db_path), ceiling * 2)
+
+        res = runtime.prune_sqlite_tables(
+            conn,
+            [
+                ("telemetry", "ts", 7 * day),
+                ("inventory", "last", 30 * day),
+                ("manifest", "ts", 30 * day),
+            ],
+            now=now,
+            max_db_bytes=ceiling,
+            db_path=db_path,
+            batch_size=50,
+            max_batches=20,
+            size_cap_exclude_tables={"inventory", "manifest"},
+        )
+        self.assertFalse(res["skipped"])
+        # Time-based retention removed the 2 expired rows from each excluded table
+        self.assertEqual(res["per_table"]["inventory"], 2)
+        self.assertEqual(res["per_table"]["manifest"], 2)
+        # All 20 non-expired rows in each excluded table survived size-cap pruning
+        self.assertEqual(
+            conn.execute("SELECT COUNT(*) FROM inventory").fetchone()[0], 20
+        )
+        self.assertEqual(
+            conn.execute("SELECT COUNT(*) FROM manifest").fetchone()[0], 20
+        )
+        self.assertGreater(res["per_table"]["telemetry"], 0)
+        self.assertLessEqual(runtime.sqlite_db_bytes(db_path), ceiling)
+        conn.close()
+
+    def test_sqlite_pruner_proportional_batch_allocation_avoids_lockstep_wipe(
+        self,
+    ) -> None:
+        db_path = os.path.join(self.tmpdir, "proportional.db")
+        conn = sqlite3.connect(db_path)
+        conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE big_t (ts REAL, payload TEXT)")
+        conn.execute("CREATE TABLE small_t (ts REAL, payload TEXT)")
+        now = 1_750_000_000.0
+        # 90% big_t (900 rows) vs 10% small_t (100 rows)
+        conn.executemany(
+            "INSERT INTO big_t VALUES(?, ?)",
+            [(now - 2000.0 + i, "B" * 1024) for i in range(900)],
+        )
+        conn.executemany(
+            "INSERT INTO small_t VALUES(?, ?)",
+            [(now - 2000.0 + i, "S" * 1024) for i in range(100)],
+        )
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+        ceiling = 131072
+        self.assertGreater(runtime.sqlite_db_bytes(db_path), ceiling * 4)
+
+        # One round of batch_size=100 must allocate 90 to big_t and 10 to small_t
+        res1 = runtime.prune_sqlite_tables(
+            conn,
+            [("big_t", "ts", 86400.0), ("small_t", "ts", 86400.0)],
+            now=now,
+            max_db_bytes=ceiling,
+            db_path=db_path,
+            batch_size=100,
+            max_batches=1,
+        )
+        self.assertEqual(res1["per_table"]["big_t"], 90)
+        self.assertEqual(res1["per_table"]["small_t"], 10)
+        self.assertEqual(res1["size_pruned"], 100)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM big_t").fetchone()[0], 810)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM small_t").fetchone()[0], 90)
+
+        # Full run converges below ceiling while preserving proportional share
+        res2 = runtime.prune_sqlite_tables(
+            conn,
+            [("big_t", "ts", 86400.0), ("small_t", "ts", 86400.0)],
+            now=now,
+            max_db_bytes=ceiling,
+            db_path=db_path,
+            batch_size=100,
+            max_batches=20,
+        )
+        self.assertGreater(res2["per_table"]["big_t"], res2["per_table"]["small_t"])
+        self.assertLessEqual(runtime.sqlite_db_bytes(db_path), ceiling)
+        conn.close()
+
     def test_sqlite_pruner_rejects_invalid_numeric_parameters_without_touching_rows(
         self,
     ) -> None:
@@ -1391,6 +1508,13 @@ class TestRuntimeHelper(unittest.TestCase):
         for bad in invalid_pos_ints:
             cases.append((f"batch_size={bad!r}", {"batch_size": bad}))
             cases.append((f"max_batches={bad!r}", {"max_batches": bad}))
+        for bad_exclude in ("events", b"events", 123, [123], ["bad;table"]):
+            cases.append(
+                (
+                    f"size_cap_exclude_tables={bad_exclude!r}",
+                    {"size_cap_exclude_tables": bad_exclude},
+                )
+            )
 
         for label, overrides in cases:
             with self.subTest(case=label):
