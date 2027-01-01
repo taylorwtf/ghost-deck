@@ -367,6 +367,48 @@ class TestRfmapHttpAndIsolation(unittest.TestCase):
         self.assertNotIn("inset:", rfmap_css)
         self.assertNotIn(":focus-visible", rfmap_css)
 
+    def test_chrome56_es5_guards_for_rfmap_lamp_obstacle_layout(self) -> None:
+        js = (REPO_ROOT / "deck" / "amap_es56.js").read_text(encoding="utf-8")
+
+        paint_rooms_m = re.search(r"  paintRoomsDynamic\(\) \{.*?\n  paintFurn\(\) \{", js, re.DOTALL)
+        self.assertIsNotNone(paint_rooms_m, "Expected paintRoomsDynamic() in deck/amap_es56.js")
+        paint_rooms_body = paint_rooms_m.group(0)
+        self.assertIn("this._rfmapRenderSvg();", paint_rooms_body)
+
+        lamp_layout_m = re.search(r"  layoutLampLabels\(\) \{.*?\n  paintEntity\(e\) \{", js, re.DOTALL)
+        self.assertIsNotNone(lamp_layout_m, "Expected layoutLampLabels() in deck/amap_es56.js")
+        lamp_layout_body = lamp_layout_m.group(0)
+        self.assertIn('querySelectorAll(".rfmap-lbl")', lamp_layout_body)
+
+        rfmap_m = re.search(r"  toggleRfmap\(forceState\) \{.*?\n  bindHeader\(\) \{", js, re.DOTALL)
+        self.assertIsNotNone(rfmap_m, "Expected toggleRfmap.._rfmapRenderSvg block in deck/amap_es56.js")
+        rfmap_body = rfmap_m.group(0)
+        self.assertGreaterEqual(
+            rfmap_body.count("this.layoutLampLabels();"),
+            2,
+            "Expected this.layoutLampLabels() in both toggleRfmap hide branch and _rfmapRenderSvg",
+        )
+
+        for name, block in (
+            ("paintRoomsDynamic", paint_rooms_body),
+            ("layoutLampLabels", lamp_layout_body),
+            ("rfmap", rfmap_body),
+        ):
+            for forbidden, label in (
+                (r"\b(let|const|async|await)\b", "ES6+/async keyword"),
+                (r"=>", "arrow function"),
+                (r"`", "template literal"),
+                (r"\?\.", "optional chaining"),
+                (r"\?\?", "nullish coalescing"),
+                (r"\.\.\.", "spread/rest"),
+                (r"Number\.isFinite", "Number.isFinite"),
+                (r"ResizeObserver", "ResizeObserver"),
+            ):
+                self.assertIsNone(
+                    re.search(forbidden, block),
+                    f"Found non-Chrome-56 syntax ({label}) in {name}",
+                )
+
 
 @unittest.skipUnless(sync_playwright is not None, "playwright is not installed")
 class TestRfmapOverlayBrowser(unittest.TestCase):
@@ -481,6 +523,164 @@ class TestRfmapOverlayBrowser(unittest.TestCase):
             self.assertEqual(page.get_attribute("#bRfmap", "aria-pressed"), "false")
             self.assertTrue(page.eval_on_selector("#rfmapPanel", "el => el.classList.contains('hide')"))
             self.assertEqual(page.get_attribute("#gRfmap", "display"), "none")
+
+            browser.close()
+
+        self.assertEqual(console_errors, [], f"Unexpected console errors: {console_errors}")
+        self.assertEqual(page_errors, [], f"Unexpected page errors: {page_errors}")
+
+    def test_rfmap_labels_avoid_lamp_label_overlap_across_lifecycle(self) -> None:
+        console_errors = []
+        page_errors = []
+
+        overlap_js = """() => {
+          var out = [];
+          var lamps = document.querySelectorAll('#gLamps g.lamp');
+          var rfs = document.querySelectorAll('#gRfmap .rfmap-lbl');
+          for (var i = 0; i < lamps.length; i++) {
+            var lbl = lamps[i].querySelector('.lbl');
+            if (!lbl) continue;
+            var a = lbl.getBBox();
+            var eid = lamps[i].getAttribute('data-light');
+            for (var j = 0; j < rfs.length; j++) {
+              var b = rfs[j].getBBox();
+              var ix = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x);
+              var iy = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y);
+              if (ix > 0 && iy > 0) {
+                out.push({
+                  lamp: eid,
+                  lampText: lbl.textContent,
+                  rfRoom: rfs[j].getAttribute('data-rf-label'),
+                  rfText: rfs[j].textContent,
+                  area: Math.round(ix * iy * 100) / 100
+                });
+              }
+            }
+          }
+          return out;
+        }"""
+
+        hall_pos_js = """() => {
+          var lbl = document.querySelector("#gLamps g.lamp[data-light='light.hallway_hall'] .lbl");
+          if (!lbl) return null;
+          return {
+            x: lbl.getAttribute("x"),
+            y: lbl.getAttribute("y"),
+            anchor: lbl.getAttribute("text-anchor")
+          };
+        }"""
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            context = browser.new_context(viewport={"width": 1280, "height": 800})
+            page = context.new_page()
+            page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+            page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+            page.goto(f"http://127.0.0.1:{self.port}/map/?kiosk=1", wait_until="domcontentloaded")
+            page.wait_for_selector("#bRfmap", timeout=10000)
+            page.wait_for_selector("#gLamps g.lamp[data-light='light.hallway_hall'] .lbl", timeout=10000)
+
+            default_hall = page.evaluate(hall_pos_js)
+            self.assertIsNotNone(default_hall)
+
+            # 1. Toggle RF MAP ON (STANDBY) -> zero overlap with any .rfmap-lbl
+            page.click("#bRfmap")
+            page.wait_for_function(
+                "() => document.querySelectorAll('#gRfmap .rfmap-lbl').length === 8",
+                timeout=10000,
+            )
+            standby_overlaps = page.evaluate(overlap_js)
+            self.assertEqual(standby_overlaps, [], f"Unexpected overlap in STANDBY: {standby_overlaps}")
+            standby_hall = page.evaluate(hall_pos_js)
+            self.assertNotEqual(standby_hall, default_hall, "Hall lamp label should move clear of STANDBY .rfmap-lbl")
+
+            # 2. Update to active 5/8 fixture with hallway OCCUPIED -> zero overlap
+            now = time.time()
+            fp, cal, bssids = _build_5room_fixture()
+            write_json_atomic(self.tmpdir / "room_calibration.json", cal)
+            scorer = RoomOccupancyScorer(floorplan=fp, calibration=cal)
+            obs = {b: {"rssi_dbm": -60.0, "variance_dbm2": 0.02} for b in bssids}
+            obs[bssids[2]] = {"rssi_dbm": -52.5, "variance_dbm2": 32.0}  # hallway
+            state = scorer.score(obs, sample_ts=now - 1.2, now=now)
+            write_json_atomic(self.tmpdir / "occupancy_state.json", state)
+            write_json_atomic(
+                self.tmpdir / "latest_soak.json",
+                {
+                    "status": "PASS",
+                    "duration_nominal_sec": 1200.0,
+                    "elapsed_sec": 1205.0,
+                    "peak_total_rss_mb": 195.0,
+                    "new_oom_events": [],
+                    "production_restarts": 0,
+                },
+            )
+            deck_server.invalidate_rfmap_cache()
+
+            page.evaluate("() => { window.amap.core._rfmapPoll(); }")
+            page.wait_for_function(
+                "() => { var el = document.querySelector('#gRfmap .rfmap-lbl[data-rf-label=\"hallway\"]'); return el && el.textContent.indexOf('OCCUPIED') !== -1; }",
+                timeout=10000,
+            )
+            occupied_overlaps = page.evaluate(overlap_js)
+            self.assertEqual(occupied_overlaps, [], f"Unexpected overlap in OCCUPIED: {occupied_overlaps}")
+
+            # 3. Toggle RF MAP OFF -> lamp labels return to default slots
+            page.click("#bRfmap")
+            self.assertEqual(page.get_attribute("#gRfmap", "display"), "none")
+            restored_hall = page.evaluate(hall_pos_js)
+            self.assertEqual(
+                restored_hall,
+                default_hall,
+                f"Expected Hall lamp label to return to default slot {default_hall}, got {restored_hall}",
+            )
+
+            # 4. Toggle RF MAP ON again and change room status text in paintRoomsDynamic -> refreshes gRfmap & keeps zero overlap
+            page.click("#bRfmap")
+            page.wait_for_function(
+                "() => { var el = document.querySelector('#gRfmap .rfmap-lbl[data-rf-label=\"hallway\"]'); return el && el.textContent.indexOf('OCCUPIED') !== -1; }",
+                timeout=10000,
+            )
+            refresh_info = page.evaluate("""() => {
+              var core = window.amap.core;
+              var rfCalls = 0;
+              var lampCalls = 0;
+              var origRf = core._rfmapRenderSvg;
+              var origLamp = core.layoutLampLabels;
+              core._rfmapRenderSvg = function () { rfCalls += 1; return origRf.apply(this, arguments); };
+              core.layoutLampLabels = function () { lampCalls += 1; return origLamp.apply(this, arguments); };
+              try {
+                core.states["light.hallway_hall"] = { state: "on", attributes: { brightness: 204 } };
+                core.paintRoomsDynamic();
+                var statEl = core._roomEls.hallway.stat;
+                var rfEl = document.querySelector('#gRfmap .rfmap-lbl[data-rf-label="hallway"]');
+                return {
+                  rfCalls: rfCalls,
+                  lampCalls: lampCalls,
+                  statText: statEl ? statEl.textContent : "",
+                  statY: statEl ? parseFloat(statEl.getAttribute("y")) : NaN,
+                  rfY: rfEl ? parseFloat(rfEl.getAttribute("y")) : NaN,
+                  scale: core.rootTextScale()
+                };
+              } finally {
+                core._rfmapRenderSvg = origRf;
+                core.layoutLampLabels = origLamp;
+              }
+            }""")
+            self.assertEqual(refresh_info["rfCalls"], 1, "Expected paintRoomsDynamic() to refresh gRfmap on status change")
+            self.assertGreaterEqual(refresh_info["lampCalls"], 1, "Expected _rfmapRenderSvg() to re-run layoutLampLabels()")
+            self.assertIn("1/1", refresh_info["statText"])
+            self.assertAlmostEqual(
+                refresh_info["rfY"],
+                refresh_info["statY"] + 18.0 * refresh_info["scale"],
+                places=2,
+            )
+            post_status_overlaps = page.evaluate(overlap_js)
+            self.assertEqual(
+                post_status_overlaps,
+                [],
+                f"Unexpected overlap after room status text change: {post_status_overlaps}",
+            )
 
             browser.close()
 

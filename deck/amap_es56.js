@@ -2387,6 +2387,7 @@ class MapCore {
   paintRoomsDynamic() {
     if (!this._roomEls) this._roomEls = {};
     var i, j, r, els;
+    var statChanged = false;
     for (i = 0; i < this.L.rooms.length; i++) {
       if (!this._roomEls[this.L.rooms[i].id]) {
         this.paintRoomsStatic();
@@ -2431,10 +2432,13 @@ class MapCore {
       if (els.stat.textContent !== statTxt) {
         els.stat.textContent = statTxt;
         this._layoutRoomLabelPair(els, this.rootTextScale());
+        statChanged = true;
       }
     }
     if (this._lastRoomLabelScale !== this.rootTextScale()) {
       this.layoutRoomLabels();
+    } else if (statChanged && this._rfmapOn) {
+      this._rfmapRenderSvg();
     }
   }
   paintFurn() {
@@ -2766,6 +2770,23 @@ class MapCore {
         if (rels.stat && rels.stat.textContent && typeof rels.stat.getBBox === "function") {
           try {
             rb = rels.stat.getBBox();
+            if (rb && isFinite(rb.x) && isFinite(rb.y) && isFinite(rb.width) &&
+                isFinite(rb.height) && rb.width > 0 && rb.height > 0) {
+              obstacles.push({ x: rb.x, y: rb.y, w: rb.width, h: rb.height });
+            }
+          } catch (e) {}
+        }
+      }
+    }
+    if (this._rfmapOn && this.gRfmap && this.gRfmap.getAttribute("display") !== "none" &&
+        typeof this.gRfmap.querySelectorAll === "function") {
+      var rfLbls = this.gRfmap.querySelectorAll(".rfmap-lbl");
+      var rfEl;
+      for (i = 0; i < rfLbls.length; i++) {
+        rfEl = rfLbls[i];
+        if (rfEl && rfEl.textContent && typeof rfEl.getBBox === "function") {
+          try {
+            rb = rfEl.getBBox();
             if (rb && isFinite(rb.x) && isFinite(rb.y) && isFinite(rb.width) &&
                 isFinite(rb.height) && rb.width > 0 && rb.height > 0) {
               obstacles.push({ x: rb.x, y: rb.y, w: rb.width, h: rb.height });
@@ -4639,6 +4660,7 @@ class MapCore {
         this.gRfmap.setAttribute("display", "none");
         this.gRfmap.innerHTML = "";
       }
+      this.layoutLampLabels();
       return;
     }
     if (panel) panel.classList.remove("hide");
@@ -4872,6 +4894,7 @@ class MapCore {
       g.appendChild(lbl);
       this._fitRoomLabelEl(lbl, maxW);
     }
+    this.layoutLampLabels();
   }
   bindHeader() {
     var self = this;
