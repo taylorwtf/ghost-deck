@@ -51,6 +51,37 @@ DECK_LAB_POWER_PROFILE=1 python3 /root/deck/lab/power_profile/battery_guard.py \
   --low-pct 40 --high-pct 80 --interval 30
 ```
 
+## Android Host-Side Execution & Shared State Contract
+
+To preserve chroot isolation without exposing additional writable `/sys` paths
+inside the Linux chroot (`boot/99-deck.sh` mounts remain unchanged):
+
+1. **Host-Side Magisk Launcher (`boot/98-power-daemon.sh`)**:
+   - Runs in the Android host namespace with direct access to native `/sys`.
+   - Uses either host/chroot Python invoked from host namespace or its built-in
+     POSIX shell fallback when Python is unavailable on host.
+   - Fails closed on error or signal (`EXIT`/`INT`/`TERM`/`HUP`), restoring any
+     paused PMIC charging control (`charging_enabled=1`, `input_suspend=0`).
+2. **Shared File Contract (`/data/local/lab/power_profile/`)**:
+   - `capability_manifest.json` — Stage 1 host sysfs capability probe snapshot.
+   - `profile_status.json` — Active power profile status snapshot.
+   - `guard.state` — Battery guard state (`<state_token> <capacity> <unix_ts>`)
+     consumed read-only by `deck/deck_server.py`.
+   - `guard_status.json` — Structured JSON companion snapshot of battery guard state.
+   - `latest_soak.json` — Optional soak test report for Gate 3.
+3. **Chroot Gate Validation (`gates.py`)**:
+   - Reads only shared state files from `/data/local/lab/power_profile/` without
+     requiring `/sys` inside the chroot, validating all three hardware assumptions
+     and graduation criteria via `deck/lab/gates.py`:
+
+```sh
+# Validate all 3 hardware assumptions + shared state contract from inside chroot
+python3 /root/deck/lab/power_profile/gates.py --assumptions-only --json
+
+# Evaluate full graduation gates (Gates 1-4)
+python3 /root/deck/lab/power_profile/gates.py --json
+```
+
 ## Graduation Criteria
 
 Do **not** modify `deck/deck_server.py:L1055-L1077` or `boot/99-deck.sh:L482-L562` until a 60-minute on-device soak test passes with:

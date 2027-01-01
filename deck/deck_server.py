@@ -973,16 +973,44 @@ def zram_stats():
     return {"orig_mb": orig >> 20, "compr_mb": compr >> 20, "same_pages": same,
             "used_mb": mem_used >> 20, "ratio": round(orig / max(compr + same, 1), 2)}
 
+DEFAULT_POWER_PROFILE_STATE_DIR = os.environ.get(
+    "DECK_POWER_PROFILE_STATE_DIR", "/data/local/lab/power_profile"
+)
+
+
+def _read_shared_host_guard_state(state_dir=None):
+    """Read host-generated guard.state strictly read-only without touching /sys."""
+    target_dir = DEFAULT_POWER_PROFILE_STATE_DIR if state_dir is None else state_dir
+    if not target_dir:
+        return None
+    try:
+        from deck.lab.power_profile.state_contract import read_guard_state
+    except ImportError:
+        try:
+            from lab.power_profile.state_contract import read_guard_state
+        except ImportError:
+            return None
+    status, data, _err = read_guard_state(target_dir)
+    if status == "OK" and isinstance(data, dict):
+        return data.get("token")
+    return None
+
+
 def battery():
     d = {k: rd(f"{B}/{k}") for k in
          ("capacity", "voltage_now", "current_now", "temp", "status", "charge_full")}
     try:
         d["mW"] = int(int(d["current_now"]) * int(d["voltage_now"]) / 1e9)  # uV*uA -> mW
     except Exception: d["mW"] = None
+    from_local_sent = False
     try:
-        with open(f"{SENT}/guard.state") as f: d["guard"] = f.read().split()[0]
-    except Exception: d["guard"] = STATE["guard"]
-    if d["guard"] in ("charging", "paused"):
+        with open(f"{SENT}/guard.state") as f:
+            d["guard"] = f.read().split()[0]
+            from_local_sent = True
+    except Exception:
+        shared_token = _read_shared_host_guard_state()
+        d["guard"] = shared_token if shared_token is not None else STATE["guard"]
+    if from_local_sent and d["guard"] in ("charging", "paused"):
         pid = _parse_guard_pid(rd(f"{SENT}/guard-daemon.pid"))
         if pid is None or not _is_guard_pid_alive(pid):
             d["guard"] = "standby"
