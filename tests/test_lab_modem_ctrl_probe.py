@@ -218,6 +218,56 @@ class TestModemCtrlProbe(unittest.TestCase):
         for idx, target in enumerate(fd_targets, start=3):
             os.symlink(target, os.path.join(fd_dir, str(idx)))
 
+    def _write_fake_proc_net_unix(self, rows: list) -> str:
+        """Write a fake ``<proc_root>/net/unix`` table from raw lines or ``(inode, path)`` tuples."""
+        net_dir = os.path.join(self.proc_root, "net")
+        os.makedirs(net_dir, exist_ok=True)
+        unix_path = os.path.join(net_dir, "unix")
+        with open(unix_path, "w", encoding="utf-8") as fh:
+            fh.write("Num       RefCount Protocol Flags    Type St Inode Path\n")
+            for row in rows:
+                if isinstance(row, str):
+                    fh.write(row.rstrip("\n") + "\n")
+                else:
+                    inode, sock_path = row
+                    if sock_path:
+                        fh.write(
+                            f"0000000000000000: 00000002 00000000 00010000 0001 01 {inode} {sock_path}\n"
+                        )
+                    else:
+                        fh.write(
+                            f"0000000000000000: 00000002 00000000 00000000 0001 03 {inode}\n"
+                        )
+        return unix_path
+
+    def _add_fake_unix_socket_proc(
+        self,
+        pid: int,
+        comm: str,
+        cmdline: list,
+        socket_bindings: list,
+        extra_fd_targets: list = (),
+    ) -> None:
+        """Create realistic ``socket:[<inode>]`` FD symlinks and ``<proc_root>/net/unix`` rows."""
+        net_dir = os.path.join(self.proc_root, "net")
+        os.makedirs(net_dir, exist_ok=True)
+        unix_path = os.path.join(net_dir, "unix")
+        write_header = not os.path.exists(unix_path)
+        with open(unix_path, "a", encoding="utf-8") as fh:
+            if write_header:
+                fh.write("Num       RefCount Protocol Flags    Type St Inode Path\n")
+            for inode, sock_path in socket_bindings:
+                if sock_path:
+                    fh.write(
+                        f"0000000000000000: 00000002 00000000 00010000 0001 01 {inode} {sock_path}\n"
+                    )
+                else:
+                    fh.write(
+                        f"0000000000000000: 00000002 00000000 00000000 0001 03 {inode}\n"
+                    )
+        fd_targets = [f"socket:[{inode}]" for inode, _ in socket_bindings] + list(extra_fd_targets)
+        self._add_fake_proc(pid, comm, cmdline, fd_targets)
+
     def _base_config(self, **overrides) -> probe.ProbeConfig:
         kwargs = dict(
             lockfile=self.lockfile,
@@ -824,7 +874,9 @@ class TestModemCtrlProbe(unittest.TestCase):
             fh.write(b"")
 
         srv_thread, stop_flag, state = _start_mock_qmux_server(sock_path)
-        self._add_fake_proc(2101, "qmuxd", ["/vendor/bin/qmuxd"], [sock_path])
+        self._add_fake_unix_socket_proc(
+            2101, "qmuxd", ["/vendor/bin/qmuxd"], [(91001, sock_path)]
+        )
         self._add_fake_proc(2102, "rild", ["/vendor/bin/hw/rild"], [smdcntl0])
 
         try:
@@ -875,7 +927,9 @@ class TestModemCtrlProbe(unittest.TestCase):
         s_busy = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         s_busy.bind(busy_sock)
         s_busy.close()
-        self._add_fake_proc(2201, "rild", ["/vendor/bin/hw/rild"], [busy_sock])
+        self._add_fake_unix_socket_proc(
+            2201, "rild", ["/vendor/bin/hw/rild"], [(92001, busy_sock)]
+        )
 
         cfg = self._base_config()
         with mock.patch.object(
@@ -895,6 +949,7 @@ class TestModemCtrlProbe(unittest.TestCase):
         # Clean up busy_sock and proc entry before testing stale socket with no listener.
         os.unlink(busy_sock)
         shutil.rmtree(os.path.join(self.proc_root, "2201"))
+        shutil.rmtree(os.path.join(self.proc_root, "net"), ignore_errors=True)
 
         # B. Stale socket with exists=True and no listener -> ECONNREFUSED -> STANDBY_NO_LISTENER.
         stale_sock = os.path.join(self.qmux_dir, "qmux_stale_socket")
@@ -1450,6 +1505,116 @@ class TestModemCtrlProbe(unittest.TestCase):
         )
         with self.assertRaises(TimeoutError):
             timeout_session.query_dms_operating_mode(active_cid)
+
+    # 21. Live Linux AF_UNIX bound socket resolved against real /proc via /proc/net/unix
+    def test_find_node_holders_live_linux_unix_socket_via_real_proc(self):
+        if not os.path.isfile("/proc/net/unix"):
+            self.skipTest("/proc/net/unix not available on this platform")
+
+        sock_path = os.path.join(self.qmux_dir, "live_qmux_socket")
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            srv.bind(sock_path)
+            srv.listen(1)
+
+            holders_map = inventory.find_node_holders(
+                [sock_path], proc_root="/proc", self_pid=-1
+            )
+            holders = holders_map[sock_path]
+            pids = [h["pid"] for h in holders]
+            self.assertIn(os.getpid(), pids)
+
+            # Default self_pid=None excludes our own process.
+            holders_default = inventory.find_node_holders(
+                [sock_path], proc_root="/proc"
+            )[sock_path]
+            self.assertNotIn(os.getpid(), [h["pid"] for h in holders_default])
+        finally:
+            srv.close()
+            if os.path.exists(sock_path):
+                os.unlink(sock_path)
+
+    # 22. /proc/net/unix inode resolution edge cases: symlinks, spaces, deleted, abstract, malformed, missing
+    def test_find_node_holders_unix_socket_edge_cases(self):
+        # Symlinked directory (e.g., /var/run -> /run) in both directions.
+        real_dir = os.path.join(self.tmpdir, "real_run")
+        link_dir = os.path.join(self.tmpdir, "var_run")
+        os.makedirs(real_dir, exist_ok=True)
+        os.symlink(real_dir, link_dir)
+
+        real_sock_a = os.path.join(real_dir, "qmux_a")
+        link_sock_a = os.path.join(link_dir, "qmux_a")
+        real_sock_b = os.path.join(real_dir, "qmux_b")
+        link_sock_b = os.path.join(link_dir, "qmux_b")
+        spaced_sock = os.path.join(self.qmux_dir, "qmux radio socket")
+        deleted_sock = os.path.join(self.qmux_dir, "qmux_deleted")
+        abstract_target = os.path.join(self.qmux_dir, "abstract_name")
+
+        self._write_fake_proc_net_unix(
+            [
+                # Candidate is link_sock_a, /proc/net/unix records real_sock_a.
+                (40001, real_sock_a),
+                # Candidate is real_sock_b, /proc/net/unix records link_sock_b.
+                (40002, link_sock_b),
+                # Multiple inodes sharing the same bound socket path (listen + accepted).
+                (40003, real_sock_a),
+                # Socket path containing spaces.
+                (40004, spaced_sock),
+                # Socket path with trailing " (deleted)".
+                (40005, f"{deleted_sock} (deleted)"),
+                # Abstract socket (starts with @) must be ignored.
+                (40006, f"@{abstract_target}"),
+                # Unnamed socket (7 columns, no path) must be ignored.
+                (40007, ""),
+                # Malformed rows: too few columns, non-digit inode, zero inode.
+                "malformed_short_line 1 2",
+                "0000000000000000: 00000002 00000000 00010000 0001 01 notanint " + real_sock_a,
+                "0000000000000000: 00000002 00000000 00010000 0001 01 0 " + real_sock_a,
+                "0000000000000000: 00000002 00000000 00010000 0001 01 00 " + real_sock_a,
+            ]
+        )
+
+        # PID 4101 holds two distinct inodes (40001, 40003) and a duplicate FD to 40001 -> deduplicated.
+        self._add_fake_proc(
+            4101,
+            "qmuxd",
+            ["/vendor/bin/qmuxd"],
+            ["socket:[40001]", "socket:[40001]", "socket:[40003]"],
+        )
+        # PID 4102 holds symlink-bound socket, spaced socket, and deleted socket.
+        self._add_fake_proc(
+            4102,
+            "rild",
+            ["/vendor/bin/hw/rild"],
+            ["socket:[40002]", "socket:[40004]", "socket:[40005]"],
+        )
+        # PID 4103 holds abstract, unnamed, and zero-inode sockets -> must match nothing.
+        self._add_fake_proc(
+            4103,
+            "other_daemon",
+            ["/usr/bin/other_daemon"],
+            ["socket:[40006]", "socket:[40007]", "socket:[0]", "socket:[notanint]"],
+        )
+
+        candidates = [link_sock_a, real_sock_b, spaced_sock, deleted_sock, abstract_target]
+        holders = inventory.find_node_holders(
+            candidates, proc_root=self.proc_root, self_pid=-1
+        )
+
+        self.assertEqual([h["pid"] for h in holders[link_sock_a]], [4101])
+        self.assertEqual(holders[link_sock_a][0]["comm"], "qmuxd")
+        self.assertEqual([h["pid"] for h in holders[real_sock_b]], [4102])
+        self.assertEqual([h["pid"] for h in holders[spaced_sock]], [4102])
+        self.assertEqual([h["pid"] for h in holders[deleted_sock]], [4102])
+        self.assertEqual(holders[abstract_target], [])
+
+        # Missing /proc/net/unix must fail safely and return empty socket holders without raising.
+        os.unlink(os.path.join(self.proc_root, "net", "unix"))
+        holders_missing = inventory.find_node_holders(
+            candidates, proc_root=self.proc_root, self_pid=-1
+        )
+        for cand in candidates:
+            self.assertEqual(holders_missing[cand], [])
 
 
 if __name__ == "__main__":
