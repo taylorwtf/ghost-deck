@@ -373,7 +373,8 @@ class TestExportBundle(unittest.TestCase):
 
         self.assertFalse(res["ok"])
         self.assertIn("errors", res)
-        self.assertIn("database is locked", res["err"])
+        self.assertEqual(res["err"], "export failed")
+        self.assertNotIn("database is locked", res["err"])
         self.assertEqual(m_prune.call_count, 0)
         self.assertEqual(sorted(os.listdir(self.export_dir)), ["20261217_100001"])
 
@@ -383,7 +384,8 @@ class TestExportBundle(unittest.TestCase):
 
         self.assertFalse(res2["ok"])
         self.assertIn("errors", res2)
-        self.assertIn("disk full", res2["err"])
+        self.assertEqual(res2["err"], "export failed")
+        self.assertNotIn("disk full", res2["err"])
         self.assertEqual(m_prune2.call_count, 0)
         self.assertEqual(sorted(os.listdir(self.export_dir)), ["20261217_100001"])
 

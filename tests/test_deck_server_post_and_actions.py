@@ -73,7 +73,8 @@ class TestDoActionHardening(unittest.TestCase):
              mock.patch.object(deck_server, "evt") as mock_evt:
             res = deck_server.do_action({"action": "restart_chroot"}, auth_token=self.token)
         self.assertFalse(res["ok"])
-        self.assertIn("disk full", res["err"])
+        self.assertEqual(res["err"], "restart_chroot failed")
+        self.assertNotIn("disk full", res["err"])
         mock_evt.assert_not_called()
 
     def test_restart_chroot_requires_auth_and_omits_legacy_pkill_or_chroot_up(self):
@@ -292,7 +293,8 @@ class TestDoActionHardening(unittest.TestCase):
             res = deck_server.do_action({"action": "governor", "value": "powersave"}, auth_token=self.token)
 
         self.assertFalse(res["ok"])
-        self.assertIn("cpu2 read-only", res["err"])
+        self.assertEqual(res["err"], "governor update failed")
+        self.assertNotIn("cpu2 read-only", res["err"])
         self.assertEqual(res["rolled_back"], 2)
         mock_evt.assert_not_called()
         # Sorted forward writes: cpu0, cpu1, cpu2 (fails); reverse rollback: cpu1, cpu0
@@ -334,7 +336,8 @@ class TestDoActionHardening(unittest.TestCase):
             res = deck_server.do_action({"action": "governor", "value": "performance"}, auth_token=self.token)
 
         self.assertFalse(res["ok"])
-        self.assertIn("cpu3 write failed", res["err"])
+        self.assertEqual(res["err"], "governor update failed")
+        self.assertNotIn("cpu3 write failed", res["err"])
         # cpu2 had no prior snapshot, cpu1 rollback failed, cpu0 rolled back -> 1
         self.assertEqual(res["rolled_back"], 1)
         mock_evt.assert_not_called()
@@ -354,7 +357,8 @@ class TestDoActionHardening(unittest.TestCase):
         with mock.patch("builtins.open", side_effect=PermissionError("sysfs read-only")):
             res = deck_server.do_action({"action": "brightness", "value": 150}, auth_token=self.token)
         self.assertFalse(res["ok"])
-        self.assertIn("sysfs read-only", res["err"])
+        self.assertEqual(res["err"], "brightness update failed")
+        self.assertNotIn("sysfs read-only", res["err"])
 
     def test_brightness_clamps_and_writes_cleanly(self):
         bright_file = os.path.join(self.tmpdir, "brightness")

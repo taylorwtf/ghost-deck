@@ -556,7 +556,7 @@ class TestOperatorAssets(unittest.TestCase):
                 self.assertEqual(fh.read(), before)
 
         # Oversize HTTPS response must be rejected without modifying active.json
-        https_url = "https://cdn.example/too_big.png"
+        https_url = "https://imgen.x.ai/too_big.png"
         api_reply = json.dumps({"data": [{"url": https_url}]}).encode("utf-8")
         oversize_bytes = b"A" * (deck_server.OP_IMAGE_MAX_BYTES + 1)
 
@@ -566,7 +566,15 @@ class TestOperatorAssets(unittest.TestCase):
             return self._make_fake_url_resp(api_reply)
 
         patcher, calls = self._patch_external_urlopen(_oversize_handler)
-        with patcher:
+        real_getaddrinfo = deck_server.socket.getaddrinfo
+        public_addrinfo = [(2, 1, 6, "", ("93.184.216.34", 443))]
+        with mock.patch.object(
+            deck_server.socket,
+            "getaddrinfo",
+            side_effect=lambda host, port, *a, **kw: (
+                public_addrinfo if host == "imgen.x.ai" else real_getaddrinfo(host, port, *a, **kw)
+            ),
+        ), patcher:
             status, payload = self._request(
                 "POST",
                 "/api/operator/generate",
@@ -881,8 +889,13 @@ class TestOperatorAssets(unittest.TestCase):
         self.assertEqual(len(calls), 1)
 
         # 3) Image download URL raises 302 HTTPError
-        img_url = "https://cdn.example/redirect.png"
+        img_url = "https://imgen.x.ai/redirect.png"
         api_reply = json.dumps({"data": [{"url": img_url}]}).encode("utf-8")
+        real_getaddrinfo = deck_server.socket.getaddrinfo
+        public_addrinfo = [(2, 1, 6, "", ("93.184.216.34", 443))]
+        dns_side_effect = lambda host, port, *a, **kw: (
+            public_addrinfo if host == "imgen.x.ai" else real_getaddrinfo(host, port, *a, **kw)
+        )
 
         def _img_302_err(target, req, *a, **kw):
             if target == img_url:
@@ -890,7 +903,7 @@ class TestOperatorAssets(unittest.TestCase):
             return self._make_fake_url_resp(api_reply)
 
         patcher, calls = self._patch_external_urlopen(_img_302_err)
-        with patcher:
+        with mock.patch.object(deck_server.socket, "getaddrinfo", side_effect=dns_side_effect), patcher:
             st, payload = self._request(
                 "POST",
                 "/api/operator/generate",
@@ -908,7 +921,7 @@ class TestOperatorAssets(unittest.TestCase):
             return self._make_fake_url_resp(api_reply)
 
         patcher, calls = self._patch_external_urlopen(_img_301_resp)
-        with patcher:
+        with mock.patch.object(deck_server.socket, "getaddrinfo", side_effect=dns_side_effect), patcher:
             st, payload = self._request(
                 "POST",
                 "/api/operator/generate",
@@ -1007,8 +1020,13 @@ class TestOperatorAssets(unittest.TestCase):
             self.assertFalse(payload["ok"])
             self.assertIn("image", payload["err"].lower())
 
-        img_url = "https://cdn.example/not_an_image.png"
+        img_url = "https://imgen.x.ai/not_an_image.png"
         api_reply = json.dumps({"data": [{"url": img_url}]}).encode("utf-8")
+        real_getaddrinfo = deck_server.socket.getaddrinfo
+        public_addrinfo = [(2, 1, 6, "", ("93.184.216.34", 443))]
+        dns_side_effect = lambda host, port, *a, **kw: (
+            public_addrinfo if host == "imgen.x.ai" else real_getaddrinfo(host, port, *a, **kw)
+        )
         patcher, _ = self._patch_external_urlopen(
             lambda target, req, *a, **kw: (
                 self._make_fake_url_resp(b"<svg></svg>", url=img_url)
@@ -1016,7 +1034,7 @@ class TestOperatorAssets(unittest.TestCase):
                 else self._make_fake_url_resp(api_reply)
             )
         )
-        with patcher:
+        with mock.patch.object(deck_server.socket, "getaddrinfo", side_effect=dns_side_effect), patcher:
             st, payload = self._request(
                 "POST",
                 "/api/operator/generate",
@@ -1050,7 +1068,7 @@ class TestOperatorAssets(unittest.TestCase):
 
         # Valid WebP payload via HTTPS URL must save with .webp extension
         webp_bytes = b"RIFF\x18\x00\x00\x00WEBPVP8 FAKEWEBPDATA"
-        webp_url = "https://cdn.example/operator.webp"
+        webp_url = "https://imgen.x.ai/operator.webp"
         webp_reply = json.dumps({"data": [{"url": webp_url}]}).encode("utf-8")
         patcher, _ = self._patch_external_urlopen(
             lambda target, req, *a, **kw: (
@@ -1059,7 +1077,7 @@ class TestOperatorAssets(unittest.TestCase):
                 else self._make_fake_url_resp(webp_reply)
             )
         )
-        with patcher:
+        with mock.patch.object(deck_server.socket, "getaddrinfo", side_effect=dns_side_effect), patcher:
             st, payload = self._request(
                 "POST",
                 "/api/operator/generate",

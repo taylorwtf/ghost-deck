@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """Unit and integration tests for Ghost Deck API JSON error serialization and HTTP 500 handling."""
 
+import hashlib
+import io
 import json
 import os
+import shutil
+import socket
 import sqlite3
 import sys
 import tempfile
@@ -274,6 +278,376 @@ class TestDeckServerErrorSerialization(unittest.TestCase):
         self._assert_security_and_json_headers(headers, cache_control="no-cache")
         hists = json.loads(body)
         self.assertIsInstance(hists, dict)
+
+
+    def _post(self, path, payload, raw=False):
+        data = payload if raw else json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            self.base_url + path,
+            data=data,
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Origin": self.base_url,
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, resp.read().decode("utf-8"), dict(resp.headers)
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode("utf-8"), dict(e.headers)
+
+    def test_post_handlers_sanitize_internal_exceptions_and_preserve_400_validation(self):
+        secret = "SECRET_INTERNAL_PATH_/data/adb/secret.key_boom"
+        malicious_exc = RuntimeError(secret)
+
+        # /api/operator/select: validation errors return 400 with fixed string; unexpected errors return 500
+        status, body, headers = self._post("/api/operator/select", {"portrait": "https://evil.example/x.png"})
+        self.assertEqual(status, 400)
+        self._assert_security_and_json_headers(headers)
+        self.assertEqual(json.loads(body), {"ok": False, "err": "invalid operator selection"})
+
+        with mock.patch.object(deck_server.H, "_op_active", side_effect=malicious_exc):
+            with self.assertLogs("deck_server", level="ERROR") as cm:
+                status, body, headers = self._post("/api/operator/select", {"name": "OP"})
+        self.assertEqual(status, 500)
+        self._assert_security_and_json_headers(headers)
+        self.assertEqual(json.loads(body), {"ok": False, "err": "operator selection failed"})
+        self.assertNotIn(secret, body)
+        self.assertTrue(any("/api/operator/select" in msg for msg in cm.output))
+
+        # /api/operator/generate: 500 sanitized
+        with mock.patch.object(deck_server.H, "_op_generate", side_effect=malicious_exc):
+            with self.assertLogs("deck_server", level="ERROR") as cm:
+                status, body, headers = self._post("/api/operator/generate", {"prompt": "recon"})
+        self.assertEqual(status, 500)
+        self._assert_security_and_json_headers(headers)
+        self.assertEqual(json.loads(body), {"ok": False, "err": "operator generation failed"})
+        self.assertNotIn(secret, body)
+        self.assertTrue(any("/api/operator/generate" in msg for msg in cm.output))
+
+        # /api/ack: 500 sanitized
+        with mock.patch.object(deck_server, "acks_set", side_effect=malicious_exc):
+            with self.assertLogs("deck_server", level="ERROR") as cm:
+                status, body, headers = self._post("/api/ack", {"id": "evt-1", "state": "ACK"})
+        self.assertEqual(status, 500)
+        self._assert_security_and_json_headers(headers)
+        self.assertEqual(json.loads(body), {"ok": False, "err": "ack_write_failed"})
+        self.assertNotIn(secret, body)
+        self.assertTrue(any("/api/ack" in msg for msg in cm.output))
+
+        # /api/verify: invalid JSON -> 400 fixed; unexpected error -> 500 sanitized
+        status, body, _ = self._post("/api/verify", b"{bad-json", raw=True)
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(body), {"ok": False, "err": "invalid_payload"})
+
+        with mock.patch.object(deck_server, "vault_verify", side_effect=malicious_exc):
+            with self.assertLogs("deck_server", level="ERROR") as cm:
+                status, body, headers = self._post("/api/verify", {"name": "seg.dlf", "sha": "abc"})
+        self.assertEqual(status, 500)
+        self._assert_security_and_json_headers(headers)
+        self.assertEqual(json.loads(body), {"ok": False, "err": "verify_failed"})
+        self.assertNotIn(secret, body)
+        self.assertTrue(any("/api/verify" in msg for msg in cm.output))
+
+        # /api/action: invalid JSON -> 400 fixed; unexpected error -> 500 sanitized
+        status, body, _ = self._post("/api/action", b"{bad-json", raw=True)
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(body), {"ok": False, "err": "invalid payload"})
+
+        with mock.patch.object(deck_server, "do_action", side_effect=malicious_exc):
+            with self.assertLogs("deck_server", level="ERROR") as cm:
+                status, body, headers = self._post("/api/action", {"action": "baseline"})
+        self.assertEqual(status, 500)
+        self._assert_security_and_json_headers(headers)
+        self.assertEqual(json.loads(body), {"ok": False, "err": "action failed"})
+        self.assertNotIn(secret, body)
+        self.assertTrue(any("/api/action" in msg for msg in cm.output))
+
+    def test_ha_proxy_and_map_js_sanitize_exceptions(self):
+        secret = "SECRET_HA_UPSTREAM_HOST_10.99.88.77"
+        with mock.patch.object(deck_server, "_read_ha_token", return_value="ha-tok"), \
+             mock.patch.object(deck_server._HA_PROXY_OPENER, "open", side_effect=RuntimeError(secret)):
+            with self.assertLogs("deck_server", level="ERROR") as cm:
+                status, body, headers = self._get("/ham/api/states")
+        self.assertEqual(status, 502)
+        self._assert_security_and_json_headers(headers)
+        self.assertEqual(json.loads(body), {"ok": False, "err": "Home Assistant upstream error"})
+        self.assertNotIn(secret, body)
+        self.assertTrue(any("HA proxy request failed" in msg for msg in cm.output))
+
+        with mock.patch.object(deck_server, "MAP_CORE", self.tmpdir):
+            with self.assertLogs("deck_server", level="ERROR") as cm:
+                status, body, _ = self._get("/map/apartment-map.js")
+        self.assertEqual(status, 500)
+        self.assertEqual(body, "failed to read apartment-map.js")
+        self.assertNotIn(self.tmpdir, body)
+        self.assertTrue(any("Failed to read MAP_CORE" in msg for msg in cm.output))
+
+    def test_readf_exports_and_do_action_branches_sanitize_exceptions(self):
+        secret = "SECRET_RAW_EXC_/data/adb/private/path"
+
+        # _read_allowed_state_file
+        edge_dir = os.path.join(self.tmpdir, "edge-core")
+        os.makedirs(edge_dir, exist_ok=True)
+        with mock.patch.object(deck_server.os, "open", side_effect=PermissionError(secret)):
+            with self.assertLogs("deck_server", level="ERROR") as cm:
+                res = deck_server._read_allowed_state_file("edge-core/lte_state.json", base_dir=self.tmpdir)
+        self.assertEqual(res, {"ok": False, "err": "failed to read state file"})
+        self.assertNotIn(secret, json.dumps(res))
+        self.assertTrue(any("Failed to read allowed state file" in msg for msg in cm.output))
+
+        # iter_csv_export and iter_geojson_export
+        with mock.patch.object(deck_server, "s2_db", side_effect=RuntimeError(secret)):
+            with self.assertLogs("deck_server", level="ERROR"):
+                csv_out = "".join(deck_server.iter_csv_export("wifi"))
+            with self.assertLogs("deck_server", level="ERROR"):
+                geo_out = "".join(deck_server.iter_geojson_export())
+        self.assertEqual(csv_out, "# export unavailable")
+        self.assertNotIn(secret, csv_out)
+        self.assertEqual(json.loads(geo_out)["meta"]["err"], "export unavailable")
+        self.assertNotIn(secret, geo_out)
+
+        # do_action branches
+        action_cases = [
+            ({"action": "baseline"}, "builtins.open", OSError(secret), "baseline reset failed"),
+            ({"action": "decode"}, "deck_server.subprocess.run", OSError(secret), "decode failed"),
+            ({"action": "persist_decode"}, "builtins.open", OSError(secret), "persist_decode failed"),
+            ({"action": "reload_kiosk"}, "deck_server.subprocess.Popen", OSError(secret), "reload_kiosk failed"),
+            ({"action": "restart_chroot"}, "deck_server._write_op_file_atomic", OSError(secret), "restart_chroot failed"),
+        ]
+        for payload, patch_target, exc, expected_err in action_cases:
+            with self.subTest(action=payload["action"]):
+                with mock.patch(patch_target, side_effect=exc):
+                    with self.assertLogs("deck_server", level="ERROR"):
+                        res = deck_server.do_action(payload, auth_token=self.token)
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["err"], expected_err)
+                self.assertNotIn(secret, json.dumps(res))
+
+        # export per-table error keeps table key without leaking raw exception text
+        export_dir = os.path.join(self.tmpdir, "exports")
+        os.makedirs(export_dir, exist_ok=True)
+        with mock.patch.object(deck_server, "EXPORT_DIR", export_dir), \
+             mock.patch.object(deck_server, "s2_db", side_effect=lambda: sqlite3.connect(self.db_path)):
+            with self.assertLogs("deck_server", level="ERROR"):
+                res = deck_server.do_action({"action": "export"}, auth_token=self.token)
+        self.assertTrue(res["ok"])
+        self.assertIn("paging", res["errors"])
+        self.assertEqual(res["errors"]["paging"], "table export failed")
+        self.assertNotIn("no such table", res["errors"]["paging"])
+
+    def test_guard_toggle_rejects_pid_0_1_negative_and_non_numeric_and_sanitizes_errors(self):
+        for bad_pid in ("", "0", "1", "-1", "-42", "abc", "123; rm -rf /"):
+            self.assertIsNone(deck_server._parse_guard_pid(bad_pid), f"Expected None for {bad_pid!r}")
+        self.assertEqual(deck_server._parse_guard_pid("2"), 2)
+        self.assertFalse(deck_server._is_guard_pid_alive(1))
+        self.assertFalse(deck_server._is_guard_pid_alive(0))
+
+        sent_dir = os.path.join(self.tmpdir, "guard_sent")
+        os.makedirs(sent_dir, exist_ok=True)
+        pid_file = os.path.join(sent_dir, "guard-daemon.pid")
+        for bad_pid in ("0", "1", "-1", "not-a-pid"):
+            with open(pid_file, "w", encoding="utf-8") as fh:
+                fh.write(bad_pid)
+            with mock.patch.object(deck_server, "SENT", sent_dir), \
+                 mock.patch.object(deck_server.os, "kill") as mock_kill, \
+                 mock.patch.object(
+                     deck_server,
+                     "_import_restore_paused_pmic_charging",
+                     return_value=lambda **kw: {"ok": True},
+                 ), \
+                 mock.patch.object(
+                     deck_server,
+                     "_import_write_guard_state",
+                     return_value=lambda *a, **kw: (True, None),
+                 ):
+                res = deck_server.do_action({"action": "guard_toggle", "value": "off"}, auth_token=self.token)
+            self.assertTrue(res["ok"])
+            mock_kill.assert_not_called()
+            with open(pid_file, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "")
+
+        # PermissionError on kill and OSError on Popen must not leak raw exception strings
+        secret = "SECRET_PROC_DETAIL_EPERM"
+        with open(pid_file, "w", encoding="utf-8") as fh:
+            fh.write("4321")
+        with mock.patch.object(deck_server, "SENT", sent_dir), \
+             mock.patch.object(deck_server, "_is_guard_pid_alive", return_value=True), \
+             mock.patch.object(deck_server.os, "kill", side_effect=PermissionError(secret)):
+            with self.assertLogs("deck_server", level="ERROR"):
+                res_perm = deck_server.do_action({"action": "guard_toggle", "value": "off"}, auth_token=self.token)
+        self.assertEqual(res_perm, {"ok": False, "err": "permission denied stopping guard"})
+        self.assertNotIn(secret, json.dumps(res_perm))
+
+        with mock.patch.object(deck_server, "SENT", sent_dir), \
+             mock.patch.object(deck_server, "_is_guard_pid_alive", return_value=False), \
+             mock.patch.object(deck_server.subprocess, "Popen", side_effect=OSError(secret)):
+            with self.assertLogs("deck_server", level="ERROR"):
+                res_spawn = deck_server.do_action({"action": "guard_toggle", "value": "on"}, auth_token=self.token)
+        self.assertEqual(res_spawn, {"ok": False, "err": "failed to start guard daemon"})
+        self.assertNotIn(secret, json.dumps(res_spawn))
+
+    def test_op_generate_validates_image_url_ssrf_size_and_sanitizes_xai_error(self):
+        # 1. Raw xAI request exception is sanitized
+        secret = "SECRET_XAI_SOCKET_PATH_/tmp/sock"
+        with mock.patch.object(deck_server._OP_GEN_OPENER, "open", side_effect=RuntimeError(secret)):
+            with self.assertLogs("deck_server", level="ERROR"):
+                status, body, _ = self._post(
+                    "/api/operator/generate",
+                    {"prompt": "recon", "api_key": "xai-test", "save_key": False},
+                )
+        self.assertEqual(status, 200)
+        parsed = json.loads(body)
+        self.assertEqual(parsed, {"ok": False, "err": "xAI request failed"})
+        self.assertNotIn(secret, body)
+
+        # 2. Disallowed hosts and schemes are rejected before network fetch
+        for bad_url in (
+            "http://imgen.x.ai/a.png",
+            "https://evil.example/a.png",
+            "https://127.0.0.1/a.png",
+            "https://[::1]/a.png",
+            "https://user:pass@imgen.x.ai/a.png",
+            "https://imgen.x.ai:8443/a.png",
+        ):
+            self.assertIsNone(deck_server._validate_op_image_url(bad_url), f"Should reject {bad_url!r}")
+
+        # 3. Allowlisted host resolving to loopback/private/link-local/IPv4-mapped-loopback is rejected
+        for bad_ip in ("127.0.0.1", "10.0.0.5", "192.168.1.10", "169.254.169.254", "::1", "::ffff:127.0.0.1", "fe80::1"):
+            addrinfo = [(socket.AF_INET6 if ":" in bad_ip else socket.AF_INET, socket.SOCK_STREAM, 6, "", (bad_ip, 443))]
+            with mock.patch.object(deck_server.socket, "getaddrinfo", return_value=addrinfo):
+                self.assertIsNone(
+                    deck_server._validate_op_image_url("https://imgen.x.ai/op.png"),
+                    f"Should reject resolved IP {bad_ip!r}",
+                )
+
+        # 4. DNS resolution failure is rejected
+        with mock.patch.object(deck_server.socket, "getaddrinfo", side_effect=socket.gaierror("dns fail")):
+            self.assertIsNone(deck_server._validate_op_image_url("https://imgen.x.ai/op.png"))
+
+        # 5. Allowlisted host resolving to a public IP passes validation
+        public_addrinfo = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+        with mock.patch.object(deck_server.socket, "getaddrinfo", return_value=public_addrinfo):
+            self.assertEqual(
+                deck_server._validate_op_image_url("https://imgen.x.ai/op.png"),
+                "https://imgen.x.ai/op.png",
+            )
+
+    def test_selfpull_hardening_opt_in_manifest_hash_size_limit_and_atomic_write(self):
+        deck_dir = os.path.join(self.tmpdir, "deck_selfpull")
+        os.makedirs(deck_dir, exist_ok=True)
+        for name in deck_server.SELFPULL_FILES:
+            with open(os.path.join(deck_dir, name), "wb") as fh:
+                fh.write(b"ORIGINAL_" + name.encode("utf-8"))
+
+        # 1. Disabled by default
+        with mock.patch.object(deck_server, "SELFPULL_ENABLED", False), \
+             mock.patch.object(deck_server._SELFPULL_OPENER, "open") as mock_open:
+            res = deck_server.do_action({"action": "selfpull"}, auth_token=self.token)
+        self.assertEqual(res, {"ok": False, "err": "selfpull disabled"})
+        mock_open.assert_not_called()
+
+        # 2. Missing manifest_sha256 when enabled
+        with mock.patch.object(deck_server, "SELFPULL_ENABLED", True), \
+             mock.patch.object(deck_server, "SELFPULL_MANIFEST_SHA256", ""), \
+             mock.patch.object(deck_server._SELFPULL_OPENER, "open") as mock_open:
+            res = deck_server.do_action({"action": "selfpull"}, auth_token=self.token)
+        self.assertEqual(res, {"ok": False, "err": "manifest sha256 required"})
+        mock_open.assert_not_called()
+
+        # Build valid payloads + manifest
+        new_files = {name: (b"UPDATED_" + name.encode("utf-8")) for name in deck_server.SELFPULL_FILES}
+        manifest_dict = {
+            "files": {name: hashlib.sha256(content).hexdigest() for name, content in new_files.items()}
+        }
+        manifest_raw = json.dumps(manifest_dict).encode("utf-8")
+        manifest_sha = hashlib.sha256(manifest_raw).hexdigest()
+
+        class _FakeResp(io.BytesIO):
+            def __init__(self, data, status=200):
+                super().__init__(data)
+                self.status = status
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                self.close()
+                return False
+
+        # 3. Manifest hash mismatch does not touch any files
+        with mock.patch.object(deck_server, "DECK_DIR", deck_dir), \
+             mock.patch.object(deck_server, "SELFPULL_ENABLED", True), \
+             mock.patch.object(deck_server, "SELFPULL_MANIFEST_SHA256", ""), \
+             mock.patch.object(deck_server._SELFPULL_OPENER, "open", return_value=_FakeResp(manifest_raw)):
+            res = deck_server.do_action(
+                {"action": "selfpull", "manifest_sha256": "0" * 64},
+                auth_token=self.token,
+            )
+        self.assertEqual(res, {"ok": False, "err": "manifest sha256 mismatch"})
+
+        # 4. File hash mismatch rejects update and preserves all original files
+        def _tampered_open(url, timeout=20):
+            fname = url.rsplit("/", 1)[-1]
+            if fname == deck_server.SELFPULL_MANIFEST_NAME:
+                return _FakeResp(manifest_raw)
+            if fname == "index.html":
+                return _FakeResp(b"TAMPERED_HTML")
+            return _FakeResp(new_files[fname])
+
+        with mock.patch.object(deck_server, "DECK_DIR", deck_dir), \
+             mock.patch.object(deck_server, "SELFPULL_ENABLED", True), \
+             mock.patch.object(deck_server, "SELFPULL_MANIFEST_SHA256", ""), \
+             mock.patch.object(deck_server._SELFPULL_OPENER, "open", side_effect=_tampered_open):
+            res = deck_server.do_action(
+                {"action": "selfpull", "manifest_sha256": manifest_sha},
+                auth_token=self.token,
+            )
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["err"], "selfpull hash mismatch")
+        for name in deck_server.SELFPULL_FILES:
+            with open(os.path.join(deck_dir, name), "rb") as fh:
+                self.assertEqual(fh.read(), b"ORIGINAL_" + name.encode("utf-8"))
+
+        # 5. Oversized file rejects update and preserves all original files
+        with mock.patch.object(deck_server, "DECK_DIR", deck_dir), \
+             mock.patch.object(deck_server, "SELFPULL_ENABLED", True), \
+             mock.patch.object(deck_server, "SELFPULL_MANIFEST_SHA256", ""), \
+             mock.patch.object(deck_server, "SELFPULL_MAX_FILE_BYTES", 4), \
+             mock.patch.object(deck_server._SELFPULL_OPENER, "open", side_effect=_tampered_open):
+            res = deck_server.do_action(
+                {"action": "selfpull", "manifest_sha256": manifest_sha},
+                auth_token=self.token,
+            )
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["err"], "selfpull file too large")
+        for name in deck_server.SELFPULL_FILES:
+            with open(os.path.join(deck_dir, name), "rb") as fh:
+                self.assertEqual(fh.read(), b"ORIGINAL_" + name.encode("utf-8"))
+
+        # 6. Verified manifest + matching files succeed via atomic os.replace
+        def _valid_open(url, timeout=20):
+            fname = url.rsplit("/", 1)[-1]
+            if fname == deck_server.SELFPULL_MANIFEST_NAME:
+                return _FakeResp(manifest_raw)
+            return _FakeResp(new_files[fname])
+
+        with mock.patch.object(deck_server, "DECK_DIR", deck_dir), \
+             mock.patch.object(deck_server, "SELFPULL_ENABLED", True), \
+             mock.patch.object(deck_server, "SELFPULL_MANIFEST_SHA256", manifest_sha), \
+             mock.patch.object(deck_server._SELFPULL_OPENER, "open", side_effect=_valid_open), \
+             mock.patch.object(deck_server.os, "replace", wraps=os.replace) as mock_replace:
+            res = deck_server.do_action({"action": "selfpull"}, auth_token=self.token)
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(res["pulled"]), len(deck_server.SELFPULL_FILES))
+        self.assertEqual(mock_replace.call_count, len(deck_server.SELFPULL_FILES))
+        for name in deck_server.SELFPULL_FILES:
+            with open(os.path.join(deck_dir, name), "rb") as fh:
+                self.assertEqual(fh.read(), new_files[name])
+        leftovers = [f for f in os.listdir(deck_dir) if f.endswith(".tmp")]
+        self.assertEqual(leftovers, [])
 
 
 if __name__ == "__main__":
