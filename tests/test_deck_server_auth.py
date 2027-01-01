@@ -315,6 +315,165 @@ class TestDeckServerAuth(unittest.TestCase):
         resp = self._raw_http(raw)
         self.assertTrue(resp.startswith(b"HTTP/1.0 403") or resp.startswith(b"HTTP/1.1 403"), resp[:80])
 
+    def test_protected_get_routes_reject_cross_site_and_mismatched_origin(self):
+        bad_header_sets = (
+            {"Sec-Fetch-Site": "cross-site", "Authorization": f"Bearer {self.token}"},
+            {"Origin": "https://evil.example", "Authorization": f"Bearer {self.token}"},
+            {"Origin": "null", "Authorization": f"Bearer {self.token}"},
+            {"Origin": f"http://127.0.0.1:{self.port + 1}", "Authorization": f"Bearer {self.token}"},
+            {"Sec-Fetch-Site": "cross-site", "Cookie": f"deck_token={self.token}"},
+            {"Origin": "https://evil.example", "Cookie": f"deck_token={self.token}"},
+        )
+        for path in ("/api/meta", "/api/version", "/ring/sample.pcap"):
+            for headers in bad_header_sets:
+                code, body, _ = self._request("GET", path, headers=headers)
+                self.assertEqual(code, 403, f"Expected 403 for GET {path} headers={headers}, got {code}")
+                self.assertEqual(json.loads(body), {"ok": False, "err": "forbidden origin"})
+
+        # Same-origin browser requests and CLI requests without Origin/Sec-Fetch-Site still succeed
+        for headers in (
+            {
+                "Authorization": f"Bearer {self.token}",
+                "Origin": f"http://127.0.0.1:{self.port}",
+                "Sec-Fetch-Site": "same-origin",
+            },
+            {"Authorization": f"Bearer {self.token}"},
+        ):
+            code, _, _ = self._request("GET", "/api/meta", headers=headers)
+            self.assertEqual(code, 200, f"Expected 200 for GET /api/meta headers={headers}, got {code}")
+            code, body, _ = self._request("GET", "/ring/sample.pcap", headers=headers)
+            self.assertEqual(code, 200, f"Expected 200 for GET /ring/sample.pcap headers={headers}, got {code}")
+            self.assertEqual(body, b"PCAPDATA")
+
+        # Unprotected GET routes (e.g. top-level /) still allow cross-site navigation when Host is valid
+        code, _, _ = self._request("GET", "/", headers={"Sec-Fetch-Site": "cross-site"})
+        self.assertEqual(code, 200)
+
+    def test_portless_and_wrong_port_host_headers_rejected_on_http_and_ws(self):
+        def _raw_http_full(raw_request):
+            with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+                sock.sendall(raw_request.encode("utf-8"))
+                sock.settimeout(2)
+                chunks = []
+                try:
+                    while True:
+                        chunk = sock.recv(4096)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                except socket.timeout:
+                    pass
+                return b"".join(chunks)
+
+        bad_hosts = (
+            "127.0.0.1",
+            "localhost",
+            "[::1]",
+            f"127.0.0.1:{self.port + 1}",
+            f"localhost:{self.port + 1}",
+            f"[::1]:{self.port + 1}",
+        )
+        for bad_host in bad_hosts:
+            for path in ("/", "/api/meta", "/ring/sample.pcap"):
+                raw = (
+                    f"GET {path} HTTP/1.1\r\n"
+                    f"Host: {bad_host}\r\n"
+                    f"Authorization: Bearer {self.token}\r\n"
+                    f"Connection: close\r\n\r\n"
+                )
+                resp = _raw_http_full(raw)
+                self.assertTrue(
+                    resp.startswith(b"HTTP/1.0 403") or resp.startswith(b"HTTP/1.1 403"),
+                    f"Expected 403 for GET {path} Host={bad_host}, got {resp[:120]!r}",
+                )
+                body = resp.split(b"\r\n\r\n", 1)[1]
+                self.assertEqual(json.loads(body), {"ok": False, "err": "forbidden host"})
+
+            payload = json.dumps({"action": "watch_add", "key": "bad-host"}).encode("utf-8")
+            raw_post = (
+                f"POST /api/action HTTP/1.1\r\n"
+                f"Host: {bad_host}\r\n"
+                f"Authorization: Bearer {self.token}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {len(payload)}\r\n"
+                f"Connection: close\r\n\r\n"
+                f"{payload.decode('utf-8')}"
+            )
+            resp_post = _raw_http_full(raw_post)
+            self.assertTrue(
+                resp_post.startswith(b"HTTP/1.0 403") or resp_post.startswith(b"HTTP/1.1 403"),
+                f"Expected 403 for POST /api/action Host={bad_host}, got {resp_post[:120]!r}",
+            )
+            body_post = resp_post.split(b"\r\n\r\n", 1)[1]
+            self.assertEqual(json.loads(body_post), {"ok": False, "err": "forbidden host"})
+
+            ws_key = base64.b64encode(b"0123456789abcdef").decode("ascii")
+            raw_ws = (
+                f"GET /ws?token={self.token} HTTP/1.1\r\n"
+                f"Host: {bad_host}\r\n"
+                f"Origin: http://{bad_host}\r\n"
+                f"Upgrade: websocket\r\n"
+                f"Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {ws_key}\r\n"
+                f"Sec-WebSocket-Version: 13\r\n\r\n"
+            )
+            resp_ws = _raw_http_full(raw_ws)
+            self.assertTrue(
+                resp_ws.startswith(b"HTTP/1.0 403") or resp_ws.startswith(b"HTTP/1.1 403"),
+                f"Expected 403 for WS Host={bad_host}, got {resp_ws[:120]!r}",
+            )
+            body_ws = resp_ws.split(b"\r\n\r\n", 1)[1]
+            self.assertEqual(json.loads(body_ws), {"ok": False, "err": "forbidden host"})
+
+        # Explicit matching ports (including bracketed IPv6) continue to succeed
+        for good_host in (f"127.0.0.1:{self.port}", f"localhost:{self.port}", f"[::1]:{self.port}"):
+            raw = (
+                f"GET /api/meta HTTP/1.1\r\n"
+                f"Host: {good_host}\r\n"
+                f"Authorization: Bearer {self.token}\r\n"
+                f"Connection: close\r\n\r\n"
+            )
+            resp = _raw_http_full(raw)
+            self.assertTrue(
+                resp.startswith(b"HTTP/1.0 200") or resp.startswith(b"HTTP/1.1 200"),
+                f"Expected 200 for GET /api/meta Host={good_host}, got {resp[:120]!r}",
+            )
+
+    def test_check_host_allows_portless_only_on_standard_ports_80_and_443(self):
+        def _run_check(srv_port, host_hdr):
+            handler = object.__new__(deck_server.H)
+            handler.headers = {"Host": host_hdr}
+            handler.server = mock.Mock(server_address=("127.0.0.1", srv_port))
+            handler.connection = mock.Mock()
+            handler.connection.getsockname.return_value = ("127.0.0.1", srv_port)
+            sent = []
+            handler._send = lambda code, body="", *a, **kw: sent.append((code, body))
+            ok = handler._check_host()
+            return ok, sent
+
+        for std_port in (80, 443):
+            for host_hdr in ("127.0.0.1", "localhost", "[::1]", f"127.0.0.1:{std_port}", f"[::1]:{std_port}"):
+                ok, sent = _run_check(std_port, host_hdr)
+                self.assertTrue(ok, f"Expected {host_hdr} to pass on port {std_port}")
+                self.assertEqual(sent, [])
+
+            ok, sent = _run_check(std_port, f"127.0.0.1:{std_port + 1}")
+            self.assertFalse(ok)
+            self.assertEqual(sent[0][0], 403)
+            self.assertEqual(json.loads(sent[0][1]), {"ok": False, "err": "forbidden host"})
+
+        for non_std_port in (deck_server.DEFAULT_PORT, 8080):
+            for host_hdr in ("127.0.0.1", "localhost", "[::1]"):
+                ok, sent = _run_check(non_std_port, host_hdr)
+                self.assertFalse(ok, f"Expected portless {host_hdr} to fail on port {non_std_port}")
+                self.assertEqual(sent[0][0], 403)
+                self.assertEqual(json.loads(sent[0][1]), {"ok": False, "err": "forbidden host"})
+
+            for host_hdr in (f"127.0.0.1:{non_std_port}", f"localhost:{non_std_port}", f"[::1]:{non_std_port}"):
+                ok, sent = _run_check(non_std_port, host_hdr)
+                self.assertTrue(ok, f"Expected explicit {host_hdr} to pass on port {non_std_port}")
+                self.assertEqual(sent, [])
+
     def test_authenticated_api_and_action_succeed(self):
         hdrs = {
             "Authorization": f"Bearer {self.token}",
