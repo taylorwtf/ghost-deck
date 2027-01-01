@@ -345,6 +345,8 @@ def _validate_ha_proxy_request(method, raw_target):
 
 DEFAULT_BIND_HOST = "127.0.0.1"
 DEFAULT_PORT = 8400
+DEFAULT_TLS_PORT = 8443
+HSTS_HEADER_VALUE = "max-age=31536000"
 DEFAULT_REQUEST_TIMEOUT = 15.0
 DEFAULT_MAX_CONCURRENT_REQUESTS = 32
 DEFAULT_MAX_WS_CLIENTS = 32
@@ -591,7 +593,51 @@ def is_loopback_host(host):
         return False
 
 
+def is_tls_proxy_enabled():
+    raw = (os.environ.get("DECK_TLS_PROXY") or "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def get_tls_proxy_port():
+    try:
+        port = int(os.environ.get("DECK_TLS_PORT", str(DEFAULT_TLS_PORT)))
+        if 1 <= port <= 65535:
+            return port
+    except ValueError:
+        pass
+    return DEFAULT_TLS_PORT
+
+
+def _local_interface_ips():
+    ips = set()
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None):
+            addr = info[4][0]
+            if addr.startswith("::ffff:"):
+                addr = addr[7:]
+            if "%" in addr:
+                addr = addr.split("%", 1)[0]
+            ips.add(addr.lower())
+    except Exception:
+        pass
+    try:
+        with open("/proc/net/fib_trie", "r", encoding="utf-8", errors="ignore") as fh:
+            prev = None
+            for line in fh:
+                s = line.strip()
+                if s.startswith("|-- "):
+                    prev = s[4:].strip()
+                elif prev and "/32 host LOCAL" in s:
+                    ips.add(prev.lower())
+                    prev = None
+    except Exception:
+        pass
+    return ips
+
+
 def get_bind_host():
+    if is_tls_proxy_enabled():
+        return DEFAULT_BIND_HOST
     return (os.environ.get("DECK_BIND_HOST") or DEFAULT_BIND_HOST).strip() or DEFAULT_BIND_HOST
 
 
@@ -781,6 +827,43 @@ def verify_fleet_ingest_token(candidate):
     if verify_auth_token(candidate):
         return True, None
     return False, None
+
+
+_SCRIPT_TAG_RE = re.compile(rb"<script(?P<attrs>(?:\s+[^>]*)?)>", re.IGNORECASE)
+_SCRIPT_NONCE_ATTR_RE = re.compile(rb"\bnonce\s*=", re.IGNORECASE)
+
+
+def _generate_csp_nonce():
+    return secrets.token_urlsafe(18)
+
+
+def _build_html_csp(nonce):
+    return (
+        f"default-src 'self'; "
+        f"script-src 'self' 'nonce-{nonce}' blob:; "
+        f"style-src 'self' 'unsafe-inline'; "
+        f"img-src 'self' data: blob:; "
+        f"font-src 'self' data:; "
+        f"media-src 'self' blob:; "
+        f"connect-src 'self' ws: wss:; "
+        f"object-src 'none'; "
+        f"base-uri 'self'; "
+        f"frame-ancestors 'self'"
+    )
+
+
+def _inject_script_nonce(raw_html, nonce):
+    if not nonce or not raw_html:
+        return raw_html
+    nonce_attr = (' nonce="' + html.escape(nonce, quote=True) + '"').encode("ascii")
+
+    def _repl(match):
+        attrs = match.group("attrs") or b""
+        if _SCRIPT_NONCE_ATTR_RE.search(attrs):
+            return match.group(0)
+        return b"<script" + nonce_attr + attrs + b">"
+
+    return _SCRIPT_TAG_RE.sub(_repl, raw_html)
 
 
 def _inject_deck_token_meta(raw_html, token):
@@ -6716,6 +6799,43 @@ class H(BaseHTTPRequestHandler):
         except Exception:
             return False
 
+    def _is_trusted_https_proxy(self):
+        if not self._client_is_loopback():
+            return False
+        hdrs = getattr(self, "headers", None)
+        if not hdrs:
+            return False
+        xfp = (hdrs.get("X-Forwarded-Proto") or "").split(",", 1)[0].strip().lower()
+        return xfp == "https"
+
+    def _is_direct_loopback_client(self):
+        if not self._client_is_loopback():
+            return False
+        hdrs = getattr(self, "headers", None)
+        if not hdrs:
+            return True
+        if (hdrs.get("X-Forwarded-Proto") or "").strip():
+            return False
+        for hname in ("X-Forwarded-For", "X-Real-IP"):
+            val = (hdrs.get(hname) or "").split(",", 1)[0].strip()
+            if val and not is_loopback_host(val):
+                return False
+        return True
+
+    def _format_deck_token_cookie(self, token):
+        cookie = f"deck_token={token}; Path=/; SameSite=Strict"
+        if self._is_trusted_https_proxy():
+            cookie += "; Secure"
+        return cookie
+
+    def _should_emit_html_csp(self, ctype):
+        if not isinstance(ctype, str):
+            return False
+        if ctype.lower().split(";", 1)[0].strip() != "text/html":
+            return False
+        path_only = (getattr(self, "path", "") or "").split("?", 1)[0]
+        return path_only in ("/", "/index.html") or path_only.startswith("/map/")
+
     def _allowed_hostnames(self):
         allowed = set()
         try:
@@ -6735,6 +6855,8 @@ class H(BaseHTTPRequestHandler):
                 allowed.update(("127.0.0.1", "localhost", "::1"))
         except Exception:
             pass
+        if self._is_trusted_https_proxy():
+            allowed.update(_local_interface_ips())
         extra = os.environ.get("DECK_ALLOWED_HOSTS", "")
         for item in extra.split(","):
             item = item.strip().lower()
@@ -6774,7 +6896,10 @@ class H(BaseHTTPRequestHandler):
             srv_port = self.server.server_address[1]
         except Exception:
             srv_port = DEFAULT_PORT
-        if port is not None and port != srv_port:
+        allowed_ports = {srv_port}
+        if self._is_trusted_https_proxy():
+            allowed_ports.update((get_tls_proxy_port(), 443))
+        if port is not None and port not in allowed_ports:
             self._send(403, json.dumps({"ok": False, "err": "forbidden host"}))
             return False
         if hostname not in self._allowed_hostnames():
@@ -7044,6 +7169,12 @@ class H(BaseHTTPRequestHandler):
                 ws_sem.release()
     def _send(self, code, body, ctype="application/json", extra_headers=None):
         b = body.encode() if isinstance(body, str) else body
+        has_csp = bool(extra_headers) and any(k.lower() == "content-security-policy" for k in extra_headers)
+        csp_header = None
+        if code != 304 and not has_csp and self._should_emit_html_csp(ctype):
+            nonce = _generate_csp_nonce()
+            b = _inject_script_nonce(b, nonce)
+            csp_header = _build_html_csp(nonce)
         self.send_response(code)
         if code != 304:
             self.send_header("Content-Type", ctype)
@@ -7052,6 +7183,11 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "SAMEORIGIN")
+        if csp_header is not None:
+            self.send_header("Content-Security-Policy", csp_header)
+        has_hsts = bool(extra_headers) and any(k.lower() == "strict-transport-security" for k in extra_headers)
+        if not has_hsts and self._is_trusted_https_proxy():
+            self.send_header("Strict-Transport-Security", HSTS_HEADER_VALUE)
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)
@@ -7075,6 +7211,9 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "SAMEORIGIN")
+        has_hsts = bool(extra_headers) and any(k.lower() == "strict-transport-security" for k in extra_headers)
+        if not has_hsts and self._is_trusted_https_proxy():
+            self.send_header("Strict-Transport-Security", HSTS_HEADER_VALUE)
         self.send_header("Connection", "close")
         if extra_headers:
             for k, v in extra_headers.items():
@@ -7110,6 +7249,8 @@ class H(BaseHTTPRequestHandler):
             self.send_header('ETag', etag)
             self.send_header('Cache-Control', 'public, max-age=86400')
             self.send_header('X-Content-Type-Options', 'nosniff')
+            if self._is_trusted_https_proxy():
+                self.send_header('Strict-Transport-Security', HSTS_HEADER_VALUE)
             self.end_headers()
             return
         start, end = 0, sz - 1
@@ -7130,6 +7271,8 @@ class H(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header('Content-Type', ctype)
         self.send_header('X-Content-Type-Options', 'nosniff')
+        if self._is_trusted_https_proxy():
+            self.send_header('Strict-Transport-Security', HSTS_HEADER_VALUE)
         self.send_header('ETag', etag)
         self.send_header('Accept-Ranges', 'bytes')
         self.send_header('Cache-Control', 'public, max-age=86400')
@@ -7365,7 +7508,7 @@ class H(BaseHTTPRequestHandler):
         if path_only == "/ws":
             self._ws()
             return
-        is_loopback_map_doc = path_only in ("/map", "/map/") and self._client_is_loopback()
+        is_loopback_map_doc = path_only in ("/map", "/map/") and self._is_direct_loopback_client()
         authed_tok = None
         if self._is_protected_path(path_only):
             if is_loopback_map_doc:
@@ -7387,11 +7530,11 @@ class H(BaseHTTPRequestHandler):
                 body = open(f"{DECK_DIR}/index.html", "rb").read()
                 extra = {}
                 tok = self._extract_auth_token(allow_query_token=False)
-                if not tok and self._client_is_loopback():
+                if not tok and self._is_direct_loopback_client():
                     tok = get_active_auth_token()
                 if tok:
                     body = _inject_deck_token_meta(body, tok)
-                    extra["Set-Cookie"] = f"deck_token={tok}; Path=/; SameSite=Strict"
+                    extra["Set-Cookie"] = self._format_deck_token_cookie(tok)
                 self._send(200, body, "text/html", extra_headers=extra)
             except Exception: self._send(500, b"index.html missing")
         elif path_only == "/api/telemetry":
@@ -7411,8 +7554,10 @@ class H(BaseHTTPRequestHandler):
                 return
             self.send_response(302)
             self.send_header("Cache-Control", "no-store")
+            if self._is_trusted_https_proxy():
+                self.send_header("Strict-Transport-Security", HSTS_HEADER_VALUE)
             if authed_tok:
-                self.send_header("Set-Cookie", f"deck_token={authed_tok}; Path=/; SameSite=Strict")
+                self.send_header("Set-Cookie", self._format_deck_token_cookie(authed_tok))
             self.send_header("Location", HA_MAP_PATH)
             self.end_headers()
         elif path_only == "/api/wifi":
@@ -7658,7 +7803,7 @@ class H(BaseHTTPRequestHandler):
                 try:
                     body = open(f"{DECK_DIR}/map_es56.html", "rb").read()
                     body = _inject_deck_token_meta(body, authed_tok)
-                    extra = {"Set-Cookie": f"deck_token={authed_tok}; Path=/; SameSite=Strict"} if authed_tok else None
+                    extra = {"Set-Cookie": self._format_deck_token_cookie(authed_tok)} if authed_tok else None
                     self._send(200, body, "text/html", extra_headers=extra)
                 except Exception: self._send(500, b"map_es56.html missing")
         elif path_only.startswith("/ham/"):

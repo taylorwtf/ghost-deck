@@ -1301,5 +1301,103 @@ else
 fi
 rm -rf "$WD_OWN_LOCK" "$WD_DECOY_OWNER"
 
+# 18. TLS reverse proxy trust checks and crash-relaunch within one supervisor pass
+TLS_DECK_DIR="$TMPDIR_ROOT/tls_deck"
+TLS_CONF_DIR="$TLS_DECK_DIR/tls"
+TLS_LOG_DIR="$TLS_DECK_DIR/logs"
+mkdir -p "$TLS_CONF_DIR" "$TLS_LOG_DIR"
+chmod 700 "$TLS_DECK_DIR" "$TLS_CONF_DIR" "$TLS_LOG_DIR"
+
+MOCK_NGINX="$TLS_DECK_DIR/mock_nginx"
+cat > "$MOCK_NGINX" <<'EOF'
+#!/bin/sh
+sleep 30
+EOF
+chmod 700 "$MOCK_NGINX"
+
+MOCK_CONF="$TLS_CONF_DIR/nginx-deck.conf"
+printf '# mock nginx conf\n' > "$MOCK_CONF"
+chmod 644 "$MOCK_CONF"
+
+MOCK_CERT="$TLS_CONF_DIR/deck.crt"
+printf 'MOCKCERT\n' > "$MOCK_CERT"
+chmod 644 "$MOCK_CERT"
+
+MOCK_KEY="$TLS_CONF_DIR/deck.key"
+printf 'MOCKKEY\n' > "$MOCK_KEY"
+chmod 600 "$MOCK_KEY"
+
+assert_pass "verify_trusted_tls_proxy accepts trusted bin, conf, cert, and 0600 key" \
+  verify_trusted_tls_proxy "$MOCK_NGINX" "$MOCK_CONF" "$MOCK_CERT" "$MOCK_KEY" "$CURRENT_UID"
+
+if [ "$CURRENT_UID" != "0" ]; then
+  assert_fail "verify_trusted_tls_proxy rejects non-root files under default uid 0 check" \
+    verify_trusted_tls_proxy "$MOCK_NGINX" "$MOCK_CONF" "$MOCK_CERT" "$MOCK_KEY" 0
+  assert_err_contains "verify_trusted_tls_proxy non-root error mentions expected 0" "expected 0"
+fi
+
+chmod 640 "$MOCK_KEY"
+assert_fail "verify_trusted_tls_proxy rejects group-readable 0640 key" \
+  verify_trusted_tls_proxy "$MOCK_NGINX" "$MOCK_CONF" "$MOCK_CERT" "$MOCK_KEY" "$CURRENT_UID"
+assert_err_contains "verify_trusted_tls_proxy key mode error mentions unsafe mode" "unsafe mode"
+chmod 600 "$MOCK_KEY"
+
+chmod 664 "$MOCK_CONF"
+assert_fail "verify_trusted_tls_proxy rejects group-writable config" \
+  verify_trusted_tls_proxy "$MOCK_NGINX" "$MOCK_CONF" "$MOCK_CERT" "$MOCK_KEY" "$CURRENT_UID"
+chmod 644 "$MOCK_CONF"
+
+SYM_BIN="$TLS_DECK_DIR/sym_nginx"
+ln -s "$MOCK_NGINX" "$SYM_BIN"
+assert_fail "verify_trusted_tls_proxy rejects symlinked proxy binary" \
+  verify_trusted_tls_proxy "$SYM_BIN" "$MOCK_CONF" "$MOCK_CERT" "$MOCK_KEY" "$CURRENT_UID"
+rm -f "$SYM_BIN"
+
+# Supervise launch -> kill -> relaunch within one supervisor pass
+_saved_deck="$DECK"
+_saved_log_dir="$LOG_DIR"
+_saved_log="$LOG"
+_saved_tls_mode="$DECK_TLS_PROXY"
+DECK="$TLS_DECK_DIR"
+LOG_DIR="$TLS_LOG_DIR"
+LOG="$TLS_LOG_DIR/deck.log"
+DECK_TLS_PROXY=1
+
+assert_pass "supervise_tls_proxy_once launches proxy when not running" \
+  supervise_tls_proxy_once "$CURRENT_UID" "$MOCK_NGINX" "$MOCK_CONF" "$MOCK_CERT" "$MOCK_KEY"
+sleep 0.2
+_proxy_pid1=$(pgrep -f "$MOCK_NGINX -c $MOCK_CONF" | head -n 1 || true)
+if [ -n "$_proxy_pid1" ]; then
+  PASS=$((PASS + 1))
+  printf 'PASS: tls_proxy process launched (pid=%s)\n' "$_proxy_pid1"
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: tls_proxy process not found after supervise_tls_proxy_once\n' >&2
+fi
+
+if [ -n "$_proxy_pid1" ]; then
+  kill "$_proxy_pid1" 2>/dev/null || true
+  sleep 0.2
+  assert_pass "supervise_tls_proxy_once relaunches killed proxy within one pass" \
+    supervise_tls_proxy_once "$CURRENT_UID" "$MOCK_NGINX" "$MOCK_CONF" "$MOCK_CERT" "$MOCK_KEY"
+  sleep 0.2
+  _proxy_pid2=$(pgrep -f "$MOCK_NGINX -c $MOCK_CONF" | head -n 1 || true)
+  if [ -n "$_proxy_pid2" ] && [ "$_proxy_pid2" != "$_proxy_pid1" ]; then
+    PASS=$((PASS + 1))
+    printf 'PASS: tls_proxy relaunched with new pid=%s after kill of pid=%s\n' "$_proxy_pid2" "$_proxy_pid1"
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL: tls_proxy did not relaunch after kill (pid1=%s pid2=%s)\n' "$_proxy_pid1" "${_proxy_pid2:-none}" >&2
+  fi
+  if [ -n "$_proxy_pid2" ]; then
+    kill "$_proxy_pid2" 2>/dev/null || true
+  fi
+fi
+
+DECK="$_saved_deck"
+LOG_DIR="$_saved_log_dir"
+LOG="$_saved_log"
+DECK_TLS_PROXY="$_saved_tls_mode"
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

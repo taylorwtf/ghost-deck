@@ -58,6 +58,10 @@ SNTP_TIMEOUT = _parse_sntp_timeout(
 )
 
 PYTHON_BIN = "/usr/bin/python3"
+TLS_PROXY_BIN = os.environ.get("TLS_PROXY_BIN", "/usr/sbin/nginx")
+TLS_PROXY_CONF_REL = "tls/nginx-deck.conf"
+TLS_CERT_REL = "tls/deck.crt"
+TLS_KEY_REL = "tls/deck.key"
 ANDROID_SYSTEM_BIN = "/system/bin"
 SH_BIN = "/system/bin/sh"
 AM_BIN = "/system/bin/am"
@@ -1122,20 +1126,76 @@ def _run_android_cmd(cmd, timeout=None, env=None, max_stderr=ANDROID_CMD_MAX_STD
                 pass
 
 
-def _spawn_daemon(cmd, log_path, kmsg_path, expected_uid):
+def _spawn_daemon(cmd, log_path, kmsg_path, expected_uid, env=None):
     lf = open_daemon_log(log_path=log_path, kmsg_path=kmsg_path, expected_uid=expected_uid)
     try:
         out = lf if lf is not None else subprocess.DEVNULL
-        return subprocess.Popen(
-            cmd,
-            stdout=out,
-            stderr=out,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        kwargs = {
+            "stdout": out,
+            "stderr": out,
+            "stdin": subprocess.DEVNULL,
+            "start_new_session": True,
+        }
+        if env is not None:
+            kwargs["env"] = env
+        return subprocess.Popen(cmd, **kwargs)
     finally:
         if lf is not None:
             lf.close()
+
+
+def is_tls_proxy_enabled(base_deck, enable_tls_proxy=None, cert_path=None, key_path=None):
+    if enable_tls_proxy is not None:
+        return bool(enable_tls_proxy)
+    raw = os.environ.get("DECK_TLS_PROXY", "auto").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return False
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    cert = cert_path or os.environ.get("TLS_CERT") or os.path.join(base_deck, TLS_CERT_REL)
+    key = key_path or os.environ.get("TLS_KEY") or os.path.join(base_deck, TLS_KEY_REL)
+    return os.path.lexists(cert) or os.path.lexists(key)
+
+
+def verify_trusted_tls_proxy(proxy_bin, conf_path, cert_path, key_path, expected_uid=0):
+    ok, err = verify_trusted_script(proxy_bin, expected_uid=expected_uid)
+    if not ok:
+        return False, "tls_proxy binary %s" % err
+    if not os.access(proxy_bin, os.X_OK):
+        return False, "tls_proxy binary %s is not executable" % proxy_bin
+    ok, err = verify_trusted_script(conf_path, expected_uid=expected_uid)
+    if not ok:
+        return False, "tls_proxy config %s" % err
+    ok, err = verify_trusted_script(cert_path, expected_uid=expected_uid)
+    if not ok:
+        return False, "tls_proxy cert %s" % err
+    ok, err = verify_trusted_script(key_path, expected_uid=expected_uid)
+    if not ok:
+        return False, "tls_proxy key %s" % err
+    try:
+        key_mode = stat.S_IMODE(os.lstat(key_path).st_mode)
+    except OSError as exc:
+        return False, "failed to stat mode for tls_proxy key %s: %s" % (key_path, exc)
+    if (key_mode & 0o077) != 0:
+        return False, "tls_proxy key %s has unsafe mode %04o (group/world-accessible)" % (
+            key_path, key_mode)
+    return True, ""
+
+
+def is_tls_proxy_alive(proxy_bin, conf_path, snapshot):
+    norm_bin = os.path.normpath(proxy_bin)
+    norm_conf = os.path.normpath(conf_path)
+    bin_base = os.path.basename(norm_bin)
+    for _pid, argv in snapshot:
+        if not argv:
+            continue
+        exe = os.path.normpath(argv[0])
+        if exe != norm_bin and os.path.basename(exe) != bin_base:
+            continue
+        for arg in argv[1:]:
+            if os.path.normpath(arg) == norm_conf:
+                return True
+    return False
 
 
 def maybe_daily_export(now=None):
@@ -1243,6 +1303,11 @@ def run_cycle(
     enable_sensor_daemon=None,
     input_devices_path=None,
     input_dev_dir=None,
+    enable_tls_proxy=None,
+    tls_proxy_bin=None,
+    tls_proxy_conf=None,
+    tls_cert=None,
+    tls_key=None,
 ):
     """Execute one supervision cycle using a single /proc snapshot and in-process trust checks."""
     global last_sntp
@@ -1288,6 +1353,16 @@ def run_cycle(
     }
 
     # 1. Core Python daemons
+    proxy_bin = tls_proxy_bin or os.environ.get("TLS_PROXY_BIN") or TLS_PROXY_BIN
+    proxy_conf = tls_proxy_conf or os.environ.get("TLS_PROXY_CONF") or os.path.join(base_deck, TLS_PROXY_CONF_REL)
+    proxy_cert = tls_cert or os.environ.get("TLS_CERT") or os.path.join(base_deck, TLS_CERT_REL)
+    proxy_key = tls_key or os.environ.get("TLS_KEY") or os.path.join(base_deck, TLS_KEY_REL)
+    tls_enabled = is_tls_proxy_enabled(
+        base_deck,
+        enable_tls_proxy=enable_tls_proxy,
+        cert_path=proxy_cert,
+        key_path=proxy_key,
+    )
     for path in daemon_list:
         if bstate.get("shed_daemons") and os.path.normpath(path) in shed_daemon_paths:
             continue
@@ -1298,13 +1373,47 @@ def run_cycle(
         if not ok:
             _record_refusal(path, path, err, state, log_line)
             continue
+        spawn_env = None
+        if tls_enabled and os.path.basename(path) == "deck_server.py":
+            spawn_env = dict(os.environ)
+            spawn_env["DECK_BIND_HOST"] = "127.0.0.1"
+            spawn_env["DECK_TLS_PROXY"] = "1"
         try:
-            p = _spawn_daemon([PYTHON_BIN, "-u", path], target_log, kmsg_path, uid)
+            if spawn_env is not None:
+                p = _spawn_daemon([PYTHON_BIN, "-u", path], target_log, kmsg_path, uid, env=spawn_env)
+            else:
+                p = _spawn_daemon([PYTHON_BIN, "-u", path], target_log, kmsg_path, uid)
         except OSError as exc:
             _record_refusal(path, path, "spawn failed: %s" % exc, state, log_line)
             continue
         _clear_refusal(path, state)
         log_line("[SUP] relaunched %s pid=%d" % (path, p.pid))
+
+    # 1b. TLS-terminating reverse proxy (nginx-light -> 127.0.0.1:8400)
+    if tls_enabled:
+        if is_tls_proxy_alive(proxy_bin, proxy_conf, snapshot):
+            _clear_refusal("tls_proxy", state)
+        else:
+            ok, err = verify_trusted_tls_proxy(
+                proxy_bin, proxy_conf, proxy_cert, proxy_key, expected_uid=uid
+            )
+            if ok:
+                try:
+                    p = _spawn_daemon(
+                        [proxy_bin, "-c", proxy_conf, "-g", "daemon off;"],
+                        target_log,
+                        kmsg_path,
+                        uid,
+                    )
+                except OSError as exc:
+                    _record_refusal("tls_proxy", proxy_bin, "spawn failed: %s" % exc, state, log_line)
+                else:
+                    _clear_refusal("tls_proxy", state)
+                    log_line("[SUP] relaunched tls_proxy pid=%d" % p.pid)
+            else:
+                _record_refusal("tls_proxy", proxy_bin, err, state, log_line)
+    else:
+        _clear_refusal("tls_proxy", state)
 
     # 2. Optional capability-gated sensor daemon (sensor_daemon.py)
     sensor_script = os.path.join(base_deck, "sensor_daemon.py")

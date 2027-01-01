@@ -72,7 +72,8 @@ partition names) — audit them before transplanting to other hardware.
 │                                                                  │
 │   deck_watchdog.sh  ──>  python3 daemons from /root/deck         │
 │                                                                  │
-│     deck_server      :8400   deck UI + telemetry API             │
+│     nginx-light      :8443   TLS 1.2+ proxy -> 127.0.0.1:8400    │
+│     deck_server      :8400   deck UI + API (127.0.0.1 loopback)  │
 │     qcsuper          :9999   LTE DIAG capture (pcap / dlf)       │
 │     sshd             :2222   key-auth shell                      │
 │     rf_collector / rf_watchdog / lte_decode / gnss / modem ...   │
@@ -91,7 +92,8 @@ things — never bare `kill` / `pgrep`.
 
 | Component | Role |
 |---|---|
-| `deck_server.py` | Telemetry web server. Serves the deck UI on `:8400` and the `/api/stage2` state feed; CSV + GeoJSON export; one-click baseline reset. |
+| `deck_server.py` | Telemetry web server. Bound to `127.0.0.1:8400` behind the TLS proxy (also reachable locally by the Chrome 56 kiosk); serves the deck UI, `/api/stage2`, CSV + GeoJSON export, and baseline reset with `Secure` cookies, HSTS, and per-request nonce CSP. |
+| `deck/tls/nginx-deck.conf` | Lightweight `nginx-light` TLS 1.2+ reverse proxy config on `:8443` forwarding LAN HTTPS and `wss://` upgrades to `127.0.0.1:8400` with `X-Forwarded-Proto: https`. Supervised with root-ownership trust checks alongside Python daemons; offline self-signed certs generated via `deck/tls/gen_self_signed_cert.sh`. |
 | `rf_collector.py` | Fusion collector. Wifi / BLE / GNSS scans and LTE state land in a SQLite WAL database (`rf.db`). Absent sensors report `STANDBY`. |
 | `rf_watchdog.py` | Alert engine. `NEW_BSSID` / `EVIL_TWIN` / `OPEN_CIPHER` detection armed on the live feeds. |
 | `lte_watch.py` | LTE supervisor. Holds sole ownership of `/dev/diag`, launches qcsuper, enforces the ring-buffer cap. |
@@ -115,10 +117,11 @@ things — never bare `kill` / `pgrep`.
 
 ## The deck UI
 
-A single-file offline web app (`deck/index.html`) served at `http://<tablet>:8400/`, built to a
-strict **Chrome 56 ES5/CSS baseline** (strict ES5 JavaScript, flexbox layout without CSS `gap` or
-grid, zero gradients, and local JetBrains Mono `woff2` assets) so it renders identically on the
-kiosk WebView with the WAN down.
+A single-file offline web app (`deck/index.html`) served locally at `http://127.0.0.1:8400/` for
+the on-device Chrome 56 kiosk WebView and over LAN HTTPS at `https://<tablet>:8443/` via the chroot
+`nginx-light` TLS reverse proxy. Built to a strict **Chrome 56 ES5/CSS baseline** (strict ES5
+JavaScript, flexbox layout without CSS `gap` or grid, zero gradients, and local JetBrains Mono
+`woff2` assets) so it renders identically on the kiosk WebView with the WAN down.
 
 The primary `01 HUD` view is anchored by the **LIVE RF SPECTRUM & EMITTER SCOPE** (`700 MHz –
 5.88 GHz` real-time carrier lock canvas and activity timeline) above an estate telemetry bar and a
@@ -168,16 +171,29 @@ LineageOS 18.1 (Android 11) for TB-X704   +   Magisk 27.0 rooted boot image
 
 ### 2 — Build the chroot
 
-Provision an Ubuntu 22.04 arm64 rootfs at `/data/local/linux`. Three directories are required beyond
-a stock rootfs and are the classic restore failure point:
+Provision an Ubuntu 22.04 arm64 rootfs at `/data/local/linux` with `python3`, `openssh-server`,
+`nginx-light`, and `openssl` installed offline (no ACME or external certificate fetches). Three
+directories plus the TLS proxy binary and its shared libraries are required beyond a stock rootfs
+and are the classic restore failure point:
 
 ```
-usr/lib/aarch64-linux-gnu    # libc + dynamic loader
+usr/sbin/nginx               # nginx-light TLS 1.2+ reverse proxy binary
+usr/lib/aarch64-linux-gnu    # libc, dynamic loader, libssl/libcrypto/libpcre*
 usr/lib/python3.10           # stdlib, including _sqlite3
 etc/                         # real directory: passwd, group, ssh host keys
 ```
 
 A backup that skips any of these produces a chroot where every dynamic binary fails silently.
+
+Generate the offline self-signed LAN certificate and private key inside the chroot (root-owned,
+`deck.key` mode `0600`, `deck.crt` and `nginx-deck.conf` mode `0644`):
+
+```sh
+# inside the chroot (replace <tablet-ip> with the device's LAN IP)
+/root/deck/tls/gen_self_signed_cert.sh <tablet-ip>
+# writes /root/deck/tls/deck.crt (0644) and /root/deck/tls/deck.key (0600)
+# proxy config lives at /root/deck/tls/nginx-deck.conf (0644)
+```
 
 ### 3 — Deploy
 
@@ -223,8 +239,16 @@ steps.
 ### Verify
 
 ```sh
-# from any machine on the LAN
-curl http://<tablet-ip>:8400/api/stage2
+# from any machine on the LAN (HTTPS via chroot nginx-light on :8443)
+curl --cacert deck.crt -H "Authorization: Bearer <token>" \
+  https://<tablet-ip>:8443/api/stage2
+
+# or with -k before copying /root/deck/tls/deck.crt to the workstation
+curl -k -H "Authorization: Bearer <token>" \
+  https://<tablet-ip>:8443/api/stage2
+
+# on-device kiosk loopback check (inside the chroot)
+curl -H "Authorization: Bearer <token>" http://127.0.0.1:8400/api/stage2
 
 # shell access into the deck
 ssh -p 2222 root@<tablet-ip>
@@ -271,6 +295,7 @@ ls -la /root/deck/logs/pstore/
 ├── deck/                             # deployed to /root/deck (inside chroot)
 │   ├── VERSION
 │   ├── deck_server.py                # telemetry server + API (:8400)
+│   ├── tls/                          # nginx TLS proxy (:8443) + cert helper
 │   ├── index.html                    # 9-tab deck UI (offline, Chrome 56 ES5)
 │   ├── map_es56.html · amap_es56.js  # Chrome 56 kiosk map shell + projection
 │   ├── rf_collector.py               # sensor fusion -> rf.db

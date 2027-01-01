@@ -2076,14 +2076,18 @@ main_loop() {
         _ml_wd_err=""
         if ! pgrep -f "/usr/bin/python3 -u /root/deck/deck_supervisor.py" >/dev/null 2>&1; then
           if verify_trusted_script "$DECK_DIR/deck_supervisor.py" 0; then
+            _ml_deck_bind_env="DECK_BIND_HOST=0.0.0.0"
+            if [ "${DECK_TLS_PROXY:-}" = "1" ] || { [ -f "$DECK_DIR/tls/deck.crt" ] && [ -f "$DECK_DIR/tls/deck.key" ]; }; then
+              _ml_deck_bind_env="DECK_BIND_HOST=127.0.0.1 DECK_TLS_PROXY=1"
+            fi
             if prepare_host_log; then
               if [ ! -e "$HOST_LOG" ]; then
                 ( umask 077 && : >> "$HOST_LOG" )
               fi
-              chroot "$CH" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin DECK_BIND_HOST=0.0.0.0; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >> $CHROOT_LOG 2>&1 </dev/null &"
+              chroot "$CH" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin ${_ml_deck_bind_env}; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >> $CHROOT_LOG 2>&1 </dev/null &"
             else
               boot_log "[BOOT] WARNING: host log untrusted ($TRUST_ERR); launching deck_supervisor.py without log file"
-              chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin DECK_BIND_HOST=0.0.0.0; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >/dev/null 2>&1 </dev/null &'
+              chroot "$CH" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin ${_ml_deck_bind_env}; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >/dev/null 2>&1 </dev/null &"
             fi
             _ml_wd_rc=$?
             if [ "$_ml_wd_rc" -ne 0 ]; then

@@ -11,6 +11,11 @@ LOG_ROTATE_LOCK_STALE_SECS="${LOG_ROTATE_LOCK_STALE_SECS:-30}"
 LOG_ROTATE_LOCK_WAIT_SECS="${LOG_ROTATE_LOCK_WAIT_SECS:-5}"
 INPUT_DEVICES="${INPUT_DEVICES:-/proc/bus/input/devices}"
 INPUT_DEV_DIR="${INPUT_DEV_DIR:-/dev/input}"
+DECK_TLS_PROXY="${DECK_TLS_PROXY:-auto}"
+TLS_PROXY_BIN="${TLS_PROXY_BIN:-/usr/sbin/nginx}"
+TLS_PROXY_CONF="${TLS_PROXY_CONF:-$DECK/tls/nginx-deck.conf}"
+TLS_CERT="${TLS_CERT:-$DECK/tls/deck.crt}"
+TLS_KEY="${TLS_KEY:-$DECK/tls/deck.key}"
 FILES="deck_server rf_collector rf_watchdog lte/lte_watch lte_decode usb_pull modem_log gnss_log talk_ptt"
 TRUST_ERR=""
 
@@ -633,6 +638,92 @@ sensor_daemon_enabled() {
   has_evdev_sensors "$_devfile" "$_devdir"
 }
 
+tls_proxy_enabled() {
+  _cert="${1:-$TLS_CERT}"
+  _key="${2:-$TLS_KEY}"
+  case "${DECK_TLS_PROXY:-auto}" in
+    0|false|FALSE|no|NO|off|OFF)
+      return 1
+      ;;
+    1|true|TRUE|yes|YES|on|ON)
+      return 0
+      ;;
+  esac
+  if [ -e "$_cert" ] || [ -L "$_cert" ] || [ -e "$_key" ] || [ -L "$_key" ]; then
+    return 0
+  fi
+  return 1
+}
+
+verify_trusted_tls_proxy() {
+  _bin="${1:-$TLS_PROXY_BIN}"
+  _conf="${2:-$TLS_PROXY_CONF}"
+  _cert="${3:-$TLS_CERT}"
+  _key="${4:-$TLS_KEY}"
+  _expected_uid="${5:-0}"
+  TRUST_ERR=""
+
+  if ! verify_trusted_script "$_bin" "$_expected_uid"; then
+    TRUST_ERR="tls_proxy binary $TRUST_ERR"
+    return 1
+  fi
+  if [ ! -x "$_bin" ]; then
+    TRUST_ERR="tls_proxy binary $_bin is not executable"
+    return 1
+  fi
+  if ! verify_trusted_script "$_conf" "$_expected_uid"; then
+    TRUST_ERR="tls_proxy config $TRUST_ERR"
+    return 1
+  fi
+  if ! verify_trusted_script "$_cert" "$_expected_uid"; then
+    TRUST_ERR="tls_proxy cert $TRUST_ERR"
+    return 1
+  fi
+  if ! verify_trusted_script "$_key" "$_expected_uid"; then
+    TRUST_ERR="tls_proxy key $TRUST_ERR"
+    return 1
+  fi
+  _key_mode=$(get_mode "$_key") || {
+    TRUST_ERR="failed to stat mode for tls_proxy key $_key"
+    return 1
+  }
+  case "$_key_mode" in
+    *00) ;;
+    *)
+      TRUST_ERR="tls_proxy key $_key has unsafe mode $_key_mode (group/world-accessible)"
+      return 1
+      ;;
+  esac
+  return 0
+}
+
+supervise_tls_proxy_once() {
+  _expected_uid="${1:-0}"
+  _bin="${2:-$TLS_PROXY_BIN}"
+  _conf="${3:-$TLS_PROXY_CONF}"
+  _cert="${4:-$TLS_CERT}"
+  _key="${5:-$TLS_KEY}"
+
+  if ! tls_proxy_enabled "$_cert" "$_key"; then
+    return 0
+  fi
+
+  if ! pgrep -f "$_bin -c $_conf" >/dev/null 2>&1; then
+    if verify_trusted_tls_proxy "$_bin" "$_conf" "$_cert" "$_key" "$_expected_uid"; then
+      if prepare_log_dir "$_expected_uid" && verify_trusted_log "$LOG" "$_expected_uid"; then
+        ( umask 077 && exec setsid "$_bin" -c "$_conf" -g "daemon off;" >> "$LOG" 2>&1 </dev/null ) &
+      else
+        setsid "$_bin" -c "$_conf" -g "daemon off;" >/dev/null 2>&1 </dev/null &
+      fi
+      log_msg "[SUP] relaunched tls_proxy pid=$!" "$_expected_uid"
+    else
+      log_msg "[SUP] REFUSED tls_proxy ($_bin): $TRUST_ERR" "$_expected_uid"
+      return 1
+    fi
+  fi
+  return 0
+}
+
 main_loop() {
   if ! prepare_log_dir; then
     kmsg_log "[SUP] WARNING: log dir $LOG_DIR untrusted: $TRUST_ERR"
@@ -643,11 +734,21 @@ main_loop() {
     if prepare_log_dir && verify_trusted_log "$LOG" 0; then
       rotate_log "$LOG" "$LOG_MAX_BYTES" "$LOG_MAX_BACKUPS"
     fi
+    _tls_on=0
+    if tls_proxy_enabled "$TLS_CERT" "$TLS_KEY"; then
+      _tls_on=1
+    fi
     for f in $FILES; do
       _script=$(resolve_daemon_script "$f" "$DECK")
       if ! pgrep -f "$_script" >/dev/null 2>&1; then
         if verify_trusted_script "$_script" 0; then
-          if prepare_log_dir && verify_trusted_log "$LOG" 0; then
+          if [ "$f" = "deck_server" ] && [ "$_tls_on" -eq 1 ]; then
+            if prepare_log_dir && verify_trusted_log "$LOG" 0; then
+              ( umask 077 && export DECK_BIND_HOST=127.0.0.1 DECK_TLS_PROXY=1 && exec setsid /usr/bin/python3 -u "$_script" >> "$LOG" 2>&1 </dev/null ) &
+            else
+              ( export DECK_BIND_HOST=127.0.0.1 DECK_TLS_PROXY=1 && exec setsid /usr/bin/python3 -u "$_script" >/dev/null 2>&1 </dev/null ) &
+            fi
+          elif prepare_log_dir && verify_trusted_log "$LOG" 0; then
             ( umask 077 && exec setsid /usr/bin/python3 -u "$_script" >> "$LOG" 2>&1 </dev/null ) &
           else
             setsid /usr/bin/python3 -u "$_script" >/dev/null 2>&1 </dev/null &
@@ -658,6 +759,8 @@ main_loop() {
         fi
       fi
     done
+
+    supervise_tls_proxy_once 0 "$TLS_PROXY_BIN" "$TLS_PROXY_CONF" "$TLS_CERT" "$TLS_KEY" || true
 
     _sensor_script=$(resolve_daemon_script "sensor_daemon" "$DECK")
     if sensor_daemon_enabled "$DECK" "$INPUT_DEVICES" 0 "$INPUT_DEV_DIR"; then
