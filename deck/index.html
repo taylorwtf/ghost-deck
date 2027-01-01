@@ -7269,7 +7269,6 @@ var BOOT_RAF=0;
   var x=cv.getContext("2d"),t0=Date.now(),frame=0;
   syncBootLayout();
   function tick(){
-   if(exiting)return;
    var isHalted=(typeof isMotionHalted==="function"&&isMotionHalted());
    frame++;var nowMs=Date.now(),t=isHalted?1.6:((nowMs-t0)*0.001);
    var mU=morphing?Math.min(1,(nowMs-morphStart)/420):0,mE=easeOut3(mU);
@@ -8269,7 +8268,7 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
   var bt=$("bootOpTag");if(bt)bt.textContent="OP // "+nm;
   var ot=$("opTitle");if(ot)ot.textContent="OP · "+nm;
   var os=$("opSrc");if(os)os.textContent=(op.source==="grok"?"GROK SYNTH":"LOCAL RIG")+" · 2D CANVAS";
-  syncBootVideo();
+  if(typeof syncBootVideo==="function")syncBootVideo();
   if(op.portrait&&op.portrait===OP_STATE.imgSrc&&!OP_STATE.imgError){
    if(typeof scheduleOpRig==="function")scheduleOpRig();
    return;
