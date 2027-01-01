@@ -44,6 +44,7 @@ from deck.lab.power_profile import (
     PMIC_CONTROL_ATTRS,
     STANDBY_OPT_IN_DISABLED,
     STANDBY_SYSFS_UNAVAILABLE,
+    STANDBY_WRITE_ERROR,
     STATUS_OK,
     STATUS_STANDBY,
     UNVERIFIED_HARDWARE_ASSUMPTIONS,
@@ -408,8 +409,8 @@ def run_capability_probe(
         if manifest_out:
             try:
                 atomic_write_json(manifest_out, manifest)
-            except OSError:
-                pass
+            except OSError as exc:
+                manifest["manifest_write_error"] = f"{type(exc).__name__}: {exc}"
         return manifest
 
     cpufreq = probe_cpufreq(sys_root=sys_root, access_fn=access_fn, sysfs_available=True)
@@ -452,6 +453,8 @@ def run_capability_probe(
         try:
             atomic_write_json(manifest_out, manifest)
         except OSError as exc:
+            manifest["status"] = STATUS_STANDBY
+            manifest["reason"] = STANDBY_WRITE_ERROR
             manifest["manifest_write_error"] = f"{type(exc).__name__}: {exc}"
 
     return manifest
@@ -534,10 +537,11 @@ def run_benchmark(
         remaining = deadline - now_mono
         sleep_fn(min(interval, remaining))
 
+    has_write_errors = bool(write_errors)
     return {
         "stage": "stage1_benchmark",
-        "status": STATUS_OK,
-        "reason": "benchmark_complete",
+        "status": STATUS_STANDBY if has_write_errors else STATUS_OK,
+        "reason": STANDBY_WRITE_ERROR if has_write_errors else "benchmark_complete",
         "utc": utc_iso(),
         "log_path": log_path,
         "duration_seconds": round(monotonic_fn() - start, 3),
@@ -630,6 +634,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         manifest_out=args.manifest_out,
     )
     output: Dict[str, Any] = manifest
+    persistence_failed = bool(
+        manifest.get("manifest_write_error")
+        or manifest.get("reason") == STANDBY_WRITE_ERROR
+    )
     if args.benchmark_seconds > 0 and manifest["status"] == STATUS_OK:
         bench = run_benchmark(
             duration_seconds=args.benchmark_seconds,
@@ -639,13 +647,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             log_path=args.log_path,
             max_samples=args.max_samples,
         )
+        if bench.get("reason") == STANDBY_WRITE_ERROR:
+            persistence_failed = True
         output = {
             "status": bench["status"],
             "probe": manifest,
             "benchmark": bench,
         }
     print(json.dumps(output, indent=2, sort_keys=True))
-    return 0
+    return 1 if persistence_failed else 0
 
 
 if __name__ == "__main__":
