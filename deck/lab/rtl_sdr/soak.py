@@ -128,6 +128,7 @@ def run_soak(
     oom_fn: Callable[[], Dict[str, Any]] = _check_dmesg_oom,
     sleep_fn: Callable[[float], None] = time.sleep,
     tracked_processes: Sequence[str] = DEFAULT_PRODUCTION_RESTART_PROCESSES,
+    monotonic_fn: Callable[[], float] = time.monotonic,
 ) -> Dict[str, Any]:
     """Run an RSS soak test (default: 21 samples @ 60s = 20 minutes elapsed)."""
     samples_count = require_int(samples_count, "samples_count", min_value=1)
@@ -136,7 +137,7 @@ def run_soak(
 
     ts_start = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     ts_slug = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-    t0 = time.monotonic()
+    t0 = monotonic_fn()
 
     oom_pre = oom_fn()
     samples: List[Dict[str, Any]] = []
@@ -241,7 +242,7 @@ def run_soak(
         new_oom_count = 0
         new_oom = []
 
-    elapsed_sec = round(time.monotonic() - t0, 2)
+    elapsed_sec = round(monotonic_fn() - t0, 2)
     duration_nominal_sec = round(max(0, samples_count - 1) * interval_sec, 2)
     restarted_processes = [
         proc for proc in tracked_processes if production_restarts[proc] > 0

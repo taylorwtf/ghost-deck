@@ -19,11 +19,20 @@ Enforces:
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import Dict, Tuple
 
+try:
+    from deck.lab.runtime import lab_runtime_dir
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _lab_dir = Path(__file__).resolve().parent.parent
+    if str(_lab_dir) not in sys.path:
+        sys.path.append(str(_lab_dir))
+    from runtime import lab_runtime_dir  # type: ignore
+
 LAB_DIR = Path(__file__).resolve().parent
-DEFAULT_OUT_DIR = LAB_DIR / "out"
+DEFAULT_OUT_DIR = lab_runtime_dir("vault_sentinel")
 DEFAULT_STATUS_PATH = DEFAULT_OUT_DIR / "status.json"
 DEFAULT_PROBE_REPORT_PATH = DEFAULT_OUT_DIR / "latest_probe.json"
 DEFAULT_LEDGER_PATH = DEFAULT_OUT_DIR / "vault_ledger.jsonl"

@@ -2442,6 +2442,7 @@ class TestExpandedRuntimeAndGates(unittest.TestCase):
             {
                 "status": "PASS",
                 "duration_nominal_sec": 1200.0,
+                "elapsed_sec": 1200.0,
                 "peak_total_rss_mb": 180.0,
                 "new_oom_events": [],
             },
@@ -2597,13 +2598,51 @@ class TestExpandedRuntimeAndGates(unittest.TestCase):
         out_dir = Path(self.tmpdir) / "soak_strict"
         out_dir.mkdir()
 
-        # Default behavior remains backward-compatible for 0.0 MB RSS and omitted restarts
+        # Default evaluate_soak_gate enforces actual elapsed_sec and rejects short runs
+        # even when duration_nominal_sec=1200.0
         runtime.write_json_atomic(
             out_dir / "latest_soak.json",
             {
                 "status": "PASS",
                 "duration_nominal_sec": 1200.0,
-                "elapsed_sec": 1.0,
+                "elapsed_sec": 0.5,
+                "peak_total_rss_mb": 140.0,
+                "new_oom_events": [],
+            },
+        )
+        short_default = lab_gates.evaluate_soak_gate(
+            out_dir, gate_number=3, gate_name="short_soak"
+        )
+        self.assertEqual(short_default["status"], "FAIL")
+        self.assertIn("0.5s < required 1200.0s", short_default["reason"])
+
+        # Missing required metrics fail closed by default
+        runtime.write_json_atomic(out_dir / "latest_soak.json", {"status": "PASS"})
+        missing_metrics = lab_gates.evaluate_soak_gate(
+            out_dir,
+            gate_number=3,
+            gate_name="missing_metrics",
+            max_cpu_pct=2.0,
+            require_zero_tracepoints=True,
+        )
+        self.assertEqual(missing_metrics["status"], "FAIL")
+        for expected_field in (
+            "elapsed_sec",
+            "lab_cpu_pct",
+            "peak_total_rss_mb",
+            "enabled_after_teardown",
+            "new_oom_events",
+        ):
+            self.assertIn(expected_field, missing_metrics["reason"])
+
+        # Default behavior remains backward-compatible for 0.0 MB RSS and omitted restarts
+        # when actual elapsed_sec meets the 20-minute minimum
+        runtime.write_json_atomic(
+            out_dir / "latest_soak.json",
+            {
+                "status": "PASS",
+                "duration_nominal_sec": 1200.0,
+                "elapsed_sec": 1200.0,
                 "peak_total_rss_mb": 0.0,
                 "new_oom_events": [],
             },
@@ -3052,6 +3091,190 @@ class TestLabStructuralDriftGuard(unittest.TestCase):
         )
         self.assertEqual(len(jsonl_violations), 1)
         self.assertIn("unbounded open", jsonl_violations[0])
+
+
+def _find_pytest_imports(source: str, rel_path: str) -> list[str]:
+    tree = ast.parse(source, filename=rel_path)
+    hits: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "pytest" or alias.name.startswith("pytest."):
+                    hits.append(f"{rel_path}:{node.lineno}: import {alias.name}")
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if mod == "pytest" or mod.startswith("pytest."):
+                hits.append(f"{rel_path}:{node.lineno}: from {mod} import ...")
+    return hits
+
+
+def _module_imports_lab_gates(path: Path) -> bool:
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "deck.lab.gates":
+                    return True
+        elif isinstance(node, ast.ImportFrom):
+            if node.module == "deck.lab.gates":
+                return True
+    return False
+
+
+class TestLabRegistryAndGraduationGovernance(unittest.TestCase):
+    def test_registry_matches_all_discovered_deck_lab_packages(self) -> None:
+        from deck.lab import registry as lab_registry
+
+        discovered = lab_registry.discover_lab_packages()
+        registered = tuple(spec.package for spec in lab_registry.iter_lab_packages())
+        self.assertEqual(
+            registered,
+            discovered,
+            f"Lab registry mismatch: registered={registered}, discovered={discovered}",
+        )
+        self.assertEqual(len(registered), 13)
+
+        # Verify directory discovery catches an unregistered package directory
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_lab = Path(tmp)
+            for name in (*discovered, "unregistered_spike"):
+                pkg_dir = fake_lab / name
+                pkg_dir.mkdir()
+                (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+            with_extra = lab_registry.discover_lab_packages(fake_lab)
+            self.assertNotEqual(registered, with_extra)
+            self.assertIn("unregistered_spike", set(with_extra) - set(registered))
+
+    def test_all_registered_packages_default_under_data_local_lab(self) -> None:
+        from deck.lab import chronometer, power_profile, ultrasonic_modem
+        from deck.lab import registry as lab_registry
+
+        repo_prefix = str(REPO_ROOT.resolve())
+        for spec in lab_registry.iter_lab_packages():
+            with self.subTest(package=spec.package):
+                default_dir = spec.resolve_default_out_dir()
+                default_str = str(default_dir)
+                expected_dir = f"/data/local/lab/{spec.runtime_slug}"
+                self.assertEqual(
+                    default_str,
+                    expected_dir,
+                    f"{spec.package}.{spec.default_out_dir_attr} expected {expected_dir!r}, got {default_str!r}",
+                )
+                self.assertFalse(
+                    default_str.startswith(repo_prefix),
+                    f"{spec.package} defaulted inside repository tree: {default_str!r}",
+                )
+
+        # Cross-package reference and preserved isolation / hardware lock contracts
+        self.assertEqual(
+            str(chronometer.DEFAULT_GNSS_OUT_DIR),
+            "/data/local/lab/gnss_probe",
+        )
+        self.assertEqual(
+            str(power_profile.DEFAULT_OUT_DIR),
+            "/data/local/lab/power_profile",
+        )
+        self.assertEqual(acoustic_probe.ALSA_LOCK, "/root/deck/alsa_pcm0c8.lock")
+        self.assertEqual(ultrasonic_modem.ALSA_LOCK, "/root/deck/alsa_pcm0c8.lock")
+
+    def test_all_registered_packages_expose_shared_gates_and_fail_closed_pending(
+        self,
+    ) -> None:
+        from deck.lab import registry as lab_registry
+
+        env = dict(os.environ)
+        env.pop("PYTHONPATH", None)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            empty_root = Path(tmp)
+            for spec in lab_registry.iter_lab_packages():
+                with self.subTest(package=spec.package):
+                    self.assertTrue(
+                        spec.gates_file.is_file(),
+                        f"Missing gates.py for {spec.package}: {spec.gates_file}",
+                    )
+                    self.assertTrue(
+                        _module_imports_lab_gates(spec.gates_file),
+                        f"{spec.gates_file} must import deck.lab.gates",
+                    )
+
+                    evaluator = spec.get_gates_evaluator()
+                    pkg_empty_dir = empty_root / spec.runtime_slug
+                    pkg_empty_dir.mkdir(parents=True, exist_ok=True)
+                    report = evaluator(pkg_empty_dir)
+                    self.assertFalse(report["graduation_ready"])
+                    gates = report["gates"]
+                    self.assertGreaterEqual(len(gates), 2)
+                    self.assertEqual(gates[-1]["status"], "BLOCKED")
+                    self.assertTrue(
+                        any(g["status"] == "PENDING" for g in gates[:-1]),
+                        f"{spec.package} should report PENDING on empty dir: {gates}",
+                    )
+
+                    proc = subprocess.run(
+                        [sys.executable, str(spec.gates_file), "--help"],
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                        env=env,
+                        check=False,
+                    )
+                    self.assertEqual(
+                        proc.returncode,
+                        0,
+                        f"Direct CLI --help failed for {spec.gates_file}: {proc.stderr}",
+                    )
+
+    def test_top_level_lab_gate_audit_cli_evaluates_all_thirteen_packages(self) -> None:
+        from deck.lab import registry as lab_registry
+
+        env = dict(os.environ)
+        env.pop("PYTHONPATH", None)
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "deck" / "lab" / "gates.py"),
+                    "--runtime-root",
+                    tmp,
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            payload = json.loads(proc.stdout)
+            self.assertFalse(payload["all_graduation_ready"])
+            self.assertEqual(payload["total_packages"], 13)
+            self.assertEqual(payload["ready_packages"], 0)
+            self.assertEqual(
+                set(payload["packages"].keys()),
+                set(lab_registry.discover_lab_packages()),
+            )
+            for pkg_name, entry in payload["packages"].items():
+                self.assertFalse(entry["graduation_ready"], pkg_name)
+                self.assertIn(entry["status"], ("PENDING", "BLOCKED"), pkg_name)
+                self.assertEqual(entry["gates"][-1]["status"], "BLOCKED", pkg_name)
+
+    def test_no_pytest_imports_in_tests_directory(self) -> None:
+        tests_dir = REPO_ROOT / "tests"
+        violations: list[str] = []
+        for py_file in sorted(tests_dir.rglob("*.py")):
+            rel_path = py_file.relative_to(REPO_ROOT).as_posix()
+            source = py_file.read_text(encoding="utf-8")
+            violations.extend(_find_pytest_imports(source, rel_path))
+        self.assertEqual(
+            violations,
+            [],
+            "Found forbidden pytest imports in tests/:\n" + "\n".join(violations),
+        )
+
+        # Negative self-check: ensure AST guard catches both import forms
+        synthetic = "import pytest\nfrom pytest import MonkeyPatch\n"
+        self.assertEqual(len(_find_pytest_imports(synthetic, "tests/synthetic.py")), 2)
 
 
 if __name__ == "__main__":

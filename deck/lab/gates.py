@@ -190,7 +190,7 @@ def evaluate_soak_gate(
     soak_filename: str = "latest_soak.json",
     min_duration_sec: float = DEFAULT_MIN_SOAK_DURATION_SEC,
     rss_budget_mb: float = DEFAULT_RSS_BUDGET_MB,
-    use_nominal_duration: bool = True,
+    use_nominal_duration: bool = False,
     max_cpu_pct: Optional[float] = None,
     require_zero_tracepoints: bool = False,
     require_positive_rss: bool = False,
@@ -482,6 +482,109 @@ def run_gates_cli(
     return 0 if result["graduation_ready"] else 1
 
 
+def _summarize_package_status(report: Dict[str, Any]) -> str:
+    """Derive a single top-level status (PASS/FAIL/PENDING/BLOCKED) for a package report."""
+    if report.get("graduation_ready") is True:
+        return "PASS"
+    gates = report.get("gates") or []
+    non_final = gates[:-1] if len(gates) > 1 else gates
+    statuses = {g.get("status") for g in non_final}
+    if "FAIL" in statuses:
+        return "FAIL"
+    if "PENDING" in statuses:
+        return "PENDING"
+    return "BLOCKED"
+
+
+def evaluate_all_lab_packages(
+    *,
+    runtime_root: Optional[Union[str, Path]] = None,
+    packages: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """Evaluate graduation gates across all registered ``deck/lab/`` packages."""
+    try:
+        from deck.lab.registry import get_package_spec, iter_lab_packages
+    except ImportError:  # pragma: no cover - direct script execution inside chroot
+        _lab_dir = os.path.dirname(os.path.abspath(__file__))
+        if _lab_dir not in sys.path:
+            sys.path.append(_lab_dir)
+        from registry import get_package_spec, iter_lab_packages  # type: ignore
+
+    specs = (
+        tuple(get_package_spec(name) for name in packages)
+        if packages
+        else iter_lab_packages()
+    )
+    results: Dict[str, Dict[str, Any]] = {}
+    ready_count = 0
+    for spec in specs:
+        report = spec.evaluate_gates(runtime_root=runtime_root)
+        summary_status = _summarize_package_status(report)
+        if report.get("graduation_ready") is True:
+            ready_count += 1
+        results[spec.package] = {
+            "package": spec.package,
+            "runtime_slug": spec.runtime_slug,
+            "opt_in_env": spec.opt_in_env,
+            "status": summary_status,
+            "graduation_ready": bool(report.get("graduation_ready")),
+            "out_dir": report.get("out_dir"),
+            "gates": report.get("gates", []),
+        }
+
+    return {
+        "runtime_root": str(runtime_root) if runtime_root is not None else None,
+        "total_packages": len(specs),
+        "ready_packages": ready_count,
+        "all_graduation_ready": ready_count == len(specs) and len(specs) > 0,
+        "packages": results,
+    }
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    """Top-level CLI to audit graduation readiness across all registered lab packages."""
+    parser = argparse.ArgumentParser(
+        description="Audit graduation gates across all registered deck/lab packages."
+    )
+    parser.add_argument(
+        "--runtime-root",
+        type=Path,
+        default=None,
+        help="Override base runtime directory (default: each package's /data/local/lab/<slug>).",
+    )
+    parser.add_argument(
+        "--package",
+        action="append",
+        dest="packages",
+        default=None,
+        help="Audit only the named lab package (repeatable).",
+    )
+    parser.add_argument("--json", action="store_true", help="Emit JSON audit report.")
+    args = parser.parse_args(argv)
+
+    audit = evaluate_all_lab_packages(
+        runtime_root=args.runtime_root,
+        packages=args.packages,
+    )
+    if args.json:
+        print(json.dumps(audit, indent=2, sort_keys=True))
+    else:
+        print(
+            f"[LAB-GATES AUDIT] ready={audit['ready_packages']}/{audit['total_packages']} "
+            f"all_graduation_ready={audit['all_graduation_ready']}"
+        )
+        for pkg_name, entry in audit["packages"].items():
+            print(
+                f"  {pkg_name}: {entry['status']} "
+                f"(graduation_ready={entry['graduation_ready']}, out_dir={entry['out_dir']})"
+            )
+            for g in entry["gates"]:
+                print(
+                    f"    Gate {g['gate']} ({g['name']}): {g['status']} — {g['reason']}"
+                )
+    return 0 if audit["all_graduation_ready"] else 1
+
+
 __all__ = [
     "DEFAULT_MIN_SOAK_DURATION_SEC",
     "DEFAULT_RSS_BUDGET_MB",
@@ -490,8 +593,14 @@ __all__ = [
     "as_positive_int",
     "as_strict_int",
     "assemble_gate_report",
+    "evaluate_all_lab_packages",
     "evaluate_soak_gate",
     "is_strict_false",
     "is_strict_true",
+    "main",
     "run_gates_cli",
 ]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
