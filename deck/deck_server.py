@@ -3726,6 +3726,54 @@ HISTS_KEY_LIMIT = 60
 HISTS_FULL_RES_MINS = 40
 HISTS_MAX_BUCKETS = 288
 HISTS_MAX_BUCKET_S = 300
+HISTS_ROLLUP_BUCKET_S = 300
+
+_HISTS_ROLLUP_READY_EXPR = """(
+    (SELECT MIN(bucket) FROM rssi_hist_5m WHERE bucket >= ?) IS NOT NULL
+    AND (
+        (SELECT MIN(ts) FROM rssi_hist WHERE ts >= ?) IS NULL
+        OR (SELECT MIN(bucket) FROM rssi_hist_5m WHERE bucket >= ?)
+           <= CAST((SELECT MIN(ts) FROM rssi_hist WHERE ts >= ?) / 300 AS INTEGER) * 300
+    )
+    AND (
+        (SELECT MAX(ts) FROM rssi_hist WHERE ts >= ?) IS NULL
+        OR (SELECT MAX(bucket) FROM rssi_hist_5m WHERE bucket >= ?)
+           >= CAST((SELECT MAX(ts) FROM rssi_hist WHERE ts >= ?) / 300 AS INTEGER) * 300
+    )
+)"""
+
+_HISTS_ROLLUP_OR_BUCKETED_SQL = f"""
+WITH rollup_keys AS (
+    SELECT key
+    FROM rssi_hist_5m
+    WHERE {_HISTS_ROLLUP_READY_EXPR} AND bucket >= ? AND bucket <= ?
+    GROUP BY +key
+    ORDER BY MAX(bucket) DESC
+    LIMIT ?
+),
+fallback_keys AS (
+    SELECT key
+    FROM rssi_hist_keys
+    WHERE NOT {_HISTS_ROLLUP_READY_EXPR} AND last_ts >= ?
+    GROUP BY key
+    ORDER BY MAX(last_ts) DESC
+    LIMIT ?
+)
+SELECT m.key, m.bucket AS ts, ROUND(m.v_sum / m.v_cnt, 1) AS v
+FROM rollup_keys rk
+JOIN rssi_hist_5m m ON m.key = rk.key AND m.bucket >= ? AND m.bucket <= ? AND m.v_cnt > 0
+UNION ALL
+SELECT key, ? + (bkt * ?) AS ts, v FROM (
+    SELECT
+        r.key AS key,
+        MIN(?, CAST(r.ts - ? AS INTEGER) / ?) AS bkt,
+        ROUND(AVG(r.v), 1) AS v
+    FROM fallback_keys fk
+    CROSS JOIN rssi_hist r ON r.key = fk.key AND r.ts >= ?
+    GROUP BY r.key, bkt
+)
+ORDER BY 1, 2
+"""
 
 _HISTS_FULL_SQL = """
 WITH top_keys AS (
@@ -3795,7 +3843,19 @@ def _hists_bucket_params(mins):
     return bucket_s, max_buckets
 
 
-def _hists_query_spec(mins, t0, node_id=None, *, legacy=False):
+def _hists_rollup_bounds(mins, t0):
+    """Return (min_bkt, now_bkt) covering at most HISTS_MAX_BUCKETS 5-minute rollup buckets."""
+    now_ts = float(t0) + mins * 60.0
+    now_bkt = int(math.floor(now_ts / float(HISTS_ROLLUP_BUCKET_S))) * HISTS_ROLLUP_BUCKET_S
+    max_rollup_buckets = min(
+        HISTS_MAX_BUCKETS,
+        max(1, int(math.ceil((mins * 60.0) / float(HISTS_ROLLUP_BUCKET_S)))),
+    )
+    min_bkt = now_bkt - (max_rollup_buckets - 1) * HISTS_ROLLUP_BUCKET_S
+    return min_bkt, now_bkt
+
+
+def _hists_query_spec(mins, t0, node_id=None, *, legacy=False, use_rollup=True):
     """Return (sql, params) for a single indexed /api/hists query."""
     bucket_s, max_buckets = _hists_bucket_params(mins)
     if node_id is not None:
@@ -3805,6 +3865,16 @@ def _hists_query_spec(mins, t0, node_id=None, *, legacy=False):
         return sql, (node_id, t0, HISTS_KEY_LIMIT, t0, bucket_s, max_buckets - 1, t0, bucket_s, t0, node_id)
     if bucket_s <= 0:
         return _HISTS_FULL_SQL, (t0, HISTS_KEY_LIMIT, t0)
+    if not legacy and use_rollup:
+        min_bkt, now_bkt = _hists_rollup_bounds(mins, t0)
+        ready_params = (min_bkt,) * 7
+        params = (
+            ready_params
+            + (min_bkt, now_bkt, HISTS_KEY_LIMIT)
+            + ready_params
+            + (t0, HISTS_KEY_LIMIT, min_bkt, now_bkt, t0, bucket_s, max_buckets - 1, t0, bucket_s, t0)
+        )
+        return _HISTS_ROLLUP_OR_BUCKETED_SQL, params
     sql = _HISTS_BUCKETED_LEGACY_SQL if legacy else _HISTS_BUCKETED_SQL
     return sql, (t0, HISTS_KEY_LIMIT, t0, bucket_s, max_buckets - 1, t0, bucket_s, t0)
 
@@ -3823,7 +3893,18 @@ def query_hists(conn, mins=40, now=None, node_id=None):
         cur = conn.execute(sql, params)
     except sqlite3.OperationalError as exc:
         msg = str(exc).lower()
-        if "no such table" in msg and "rssi_hist_keys" in msg:
+        if "no such table" in msg and "rssi_hist_5m" in msg:
+            sql, params = _hists_query_spec(mins, t0, node_id=effective_node, use_rollup=False)
+            try:
+                cur = conn.execute(sql, params)
+            except sqlite3.OperationalError as exc2:
+                msg2 = str(exc2).lower()
+                if "no such table" in msg2 and "rssi_hist_keys" in msg2:
+                    sql, params = _hists_query_spec(mins, t0, node_id=effective_node, legacy=True)
+                    cur = conn.execute(sql, params)
+                else:
+                    raise
+        elif "no such table" in msg and "rssi_hist_keys" in msg:
             sql, params = _hists_query_spec(mins, t0, node_id=effective_node, legacy=True)
             cur = conn.execute(sql, params)
         else:
@@ -6309,8 +6390,251 @@ class _GraphSnapshotCache:
 _GRAPH_SNAPSHOT_CACHE = _GraphSnapshotCache()
 
 
+HISTS_CACHE_TTL_SHORT = 20.0
+HISTS_CACHE_TTL_LONG = 60.0
+HISTS_CACHE_MAX_ENTRIES = 16
+HISTS_WINDOW_MAX_AGE = FIELD_WINDOW_MAX_AGE
+_HISTS_CACHE_LOCK = threading.Lock()
+_HISTS_CACHE = {
+    "entries": OrderedDict(),
+    "inflight": {},
+    "refreshing": {},
+    "generation": 0,
+}
+
+
+def _hists_cache_ttl(mins):
+    return HISTS_CACHE_TTL_SHORT if mins <= HISTS_FULL_RES_MINS else HISTS_CACHE_TTL_LONG
+
+
+def invalidate_hists_cache():
+    with _HISTS_CACHE_LOCK:
+        _HISTS_CACHE["entries"].clear()
+        _HISTS_CACHE["inflight"].clear()
+        _HISTS_CACHE["refreshing"].clear()
+        _HISTS_CACHE["generation"] += 1
+
+
+def _build_hists_snapshot(mins, node_id=None):
+    with contextlib.closing(s2_db()) as c:
+        payload_obj = query_hists(c, mins, node_id=node_id)
+    return _serialize_json_snapshot(payload_obj)
+
+
+def _build_hists_snapshot_with_fp(db_path, mins, node_id=None):
+    fp_before_raw = _field_source_fingerprint(db_path)
+    payload_bytes, etag = _build_hists_snapshot(mins, node_id=node_id)
+    fp_after_raw = _field_source_fingerprint(db_path)
+    if _field_only_self_wal_touch(fp_before_raw, fp_after_raw):
+        stored_fp = _graph_db_fingerprint(db_path)
+    else:
+        db_sig, wal_sig = fp_before_raw[0], fp_before_raw[1]
+        if wal_sig is not None and wal_sig[1] == 0:
+            wal_sig = None
+        stored_fp = (db_sig, wal_sig)
+    return payload_bytes, etag, stored_fp
+
+
+def _store_hists_entry_locked(cache_key, payload_bytes, etag, fingerprint):
+    now_mono = time.monotonic()
+    entries = _HISTS_CACHE["entries"]
+    entries[cache_key] = {
+        "payload_bytes": payload_bytes,
+        "etag": etag,
+        "fingerprint": fingerprint,
+        "built_at": now_mono,
+        "origin_mono": now_mono,
+        "window_built_at": time.time(),
+    }
+    entries.move_to_end(cache_key)
+    while len(entries) > HISTS_CACHE_MAX_ENTRIES:
+        entries.popitem(last=False)
+
+
+def _execute_hists_refresh(cache_key, db_path, mins, node_id, gen, refresh_flight):
+    try:
+        payload_bytes, etag, fingerprint = _build_hists_snapshot_with_fp(
+            db_path, mins, node_id=node_id
+        )
+    except Exception:
+        LOGGER.exception("Background hists snapshot refresh failed")
+        with _HISTS_CACHE_LOCK:
+            if _HISTS_CACHE["refreshing"].get(cache_key) is refresh_flight:
+                del _HISTS_CACHE["refreshing"][cache_key]
+        refresh_flight["event"].set()
+        return None
+    except BaseException:
+        with _HISTS_CACHE_LOCK:
+            if _HISTS_CACHE["refreshing"].get(cache_key) is refresh_flight:
+                del _HISTS_CACHE["refreshing"][cache_key]
+        refresh_flight["event"].set()
+        raise
+    result = (payload_bytes, etag)
+    refresh_flight["result"] = result
+    with _HISTS_CACHE_LOCK:
+        if _HISTS_CACHE["refreshing"].get(cache_key) is refresh_flight:
+            del _HISTS_CACHE["refreshing"][cache_key]
+        if _HISTS_CACHE["generation"] == gen and RFDB == db_path:
+            _store_hists_entry_locked(cache_key, payload_bytes, etag, fingerprint)
+    refresh_flight["event"].set()
+    return result
+
+
+def _refresh_hists_snapshot_bg(cache_key, db_path, mins, node_id, gen, refresh_flight):
+    _execute_hists_refresh(cache_key, db_path, mins, node_id, gen, refresh_flight)
+
+
+def get_hists_snapshot(mins=40, node_id=None, if_none_match=None):
+    """Return cached compact JSON bytes and ETag for /api/hists using TTL + background SWR."""
+    norm_mins = max(HISTS_FULL_RES_MINS, min(1440, int(mins)))
+    ttl = _hists_cache_ttl(norm_mins)
+    db_path = RFDB
+    cache_key = (db_path, norm_mins, node_id)
+
+    flight = None
+    is_leader = False
+    stale_snapshot = None
+    sync_revalidate = False
+    is_refresh_leader = False
+    refresh_flight = None
+    cached_fp = None
+    cached_window_built_at = 0.0
+    cached_origin_mono = 0.0
+    cached_gen = None
+    cached_fresh = False
+
+    with _HISTS_CACHE_LOCK:
+        now_mono = time.monotonic()
+        entries = _HISTS_CACHE["entries"]
+        entry = entries.get(cache_key)
+        if entry is not None:
+            entries.move_to_end(cache_key)
+            stale_snapshot = (entry["payload_bytes"], entry["etag"])
+            cached_fresh = (now_mono - entry["built_at"]) < ttl
+            sync_revalidate = _etag_matches(if_none_match, entry["etag"])
+            if cached_fresh and not sync_revalidate:
+                return stale_snapshot
+            refresh_flight = _HISTS_CACHE["refreshing"].get(cache_key)
+            if refresh_flight is None:
+                refresh_flight = {
+                    "event": threading.Event(),
+                    "result": None,
+                }
+                _HISTS_CACHE["refreshing"][cache_key] = refresh_flight
+                is_refresh_leader = True
+                cached_fp = entry["fingerprint"]
+                cached_window_built_at = entry["window_built_at"]
+                cached_origin_mono = entry["origin_mono"]
+                cached_gen = _HISTS_CACHE["generation"]
+        else:
+            flight = _HISTS_CACHE["inflight"].get(cache_key)
+            if flight is None:
+                flight = {
+                    "event": threading.Event(),
+                    "generation": _HISTS_CACHE["generation"],
+                    "result": None,
+                    "error": None,
+                }
+                _HISTS_CACHE["inflight"][cache_key] = flight
+                is_leader = True
+
+    if stale_snapshot is not None:
+        if not is_refresh_leader:
+            if sync_revalidate and refresh_flight is not None:
+                refresh_flight["event"].wait()
+                if refresh_flight["result"] is not None:
+                    return refresh_flight["result"]
+            return stale_snapshot
+
+        handed_to_bg = False
+        try:
+            current_fp = _graph_db_fingerprint(db_path)
+            window_max = max(ttl, HISTS_WINDOW_MAX_AGE)
+            window_expired = (
+                abs(time.time() - cached_window_built_at) >= window_max
+                or (time.monotonic() - cached_origin_mono) >= window_max
+            )
+            if (cached_fresh and current_fp == cached_fp) or (
+                not window_expired and cached_fp is not None and current_fp == cached_fp
+            ):
+                with _HISTS_CACHE_LOCK:
+                    if _HISTS_CACHE["refreshing"].get(cache_key) is refresh_flight:
+                        del _HISTS_CACHE["refreshing"][cache_key]
+                    cur_entry = _HISTS_CACHE["entries"].get(cache_key)
+                    if (
+                        not cached_fresh
+                        and cur_entry is not None
+                        and _HISTS_CACHE["generation"] == cached_gen
+                        and cur_entry["fingerprint"] == current_fp
+                    ):
+                        cur_entry["built_at"] = time.monotonic()
+                refresh_flight["result"] = stale_snapshot
+                refresh_flight["event"].set()
+                return stale_snapshot
+
+            if sync_revalidate:
+                refreshed = _execute_hists_refresh(
+                    cache_key, db_path, norm_mins, node_id, cached_gen, refresh_flight
+                )
+                if refreshed is not None:
+                    return refreshed
+                return stale_snapshot
+
+            try:
+                t = threading.Thread(
+                    target=_refresh_hists_snapshot_bg,
+                    args=(cache_key, db_path, norm_mins, node_id, cached_gen, refresh_flight),
+                    daemon=True,
+                    name="hists-snapshot-refresh",
+                )
+                t.start()
+                handed_to_bg = True
+            except Exception:
+                with _HISTS_CACHE_LOCK:
+                    if _HISTS_CACHE["refreshing"].get(cache_key) is refresh_flight:
+                        del _HISTS_CACHE["refreshing"][cache_key]
+                refresh_flight["event"].set()
+            return stale_snapshot
+        except BaseException:
+            if not handed_to_bg:
+                with _HISTS_CACHE_LOCK:
+                    if _HISTS_CACHE["refreshing"].get(cache_key) is refresh_flight:
+                        del _HISTS_CACHE["refreshing"][cache_key]
+                refresh_flight["event"].set()
+            raise
+
+    if not is_leader:
+        flight["event"].wait()
+        if flight["error"] is not None:
+            raise flight["error"]
+        return flight["result"]
+
+    try:
+        payload_bytes, etag, fingerprint = _build_hists_snapshot_with_fp(
+            db_path, norm_mins, node_id=node_id
+        )
+        result = (payload_bytes, etag)
+        flight["result"] = result
+        with _HISTS_CACHE_LOCK:
+            if _HISTS_CACHE["generation"] == flight["generation"] and RFDB == db_path:
+                _store_hists_entry_locked(cache_key, payload_bytes, etag, fingerprint)
+            if _HISTS_CACHE["inflight"].get(cache_key) is flight:
+                del _HISTS_CACHE["inflight"][cache_key]
+        return result
+    except BaseException as exc:
+        flight["error"] = exc
+        with _HISTS_CACHE_LOCK:
+            if _HISTS_CACHE["inflight"].get(cache_key) is flight:
+                del _HISTS_CACHE["inflight"][cache_key]
+        raise
+    finally:
+        flight["event"].set()
+
+
 def invalidate_graph_snapshot_cache(endpoints=None):
     _GRAPH_SNAPSHOT_CACHE.invalidate(endpoints=endpoints)
+    if endpoints is None or "hists" in endpoints:
+        invalidate_hists_cache()
 
 
 def get_graph_snapshot(endpoint, key, builder, rfdb=None, max_age=None):
@@ -7761,13 +8085,10 @@ class H(BaseHTTPRequestHandler):
             mins = max(40, min(1440, int((q.get("mins") or [40])[0])))
         except Exception:
             mins = 40
-        def _build_hists():
-            with contextlib.closing(s2_db()) as c:
-                return query_hists(c, mins, node_id=node_id)
-        payload_bytes, etag = get_graph_snapshot(
-            "hists",
-            (RFDB, mins, node_id),
-            _build_hists,
+        payload_bytes, etag = get_hists_snapshot(
+            mins=mins,
+            node_id=node_id,
+            if_none_match=self.headers.get("If-None-Match"),
         )
         self._send_cached_json(payload_bytes, etag)
 
