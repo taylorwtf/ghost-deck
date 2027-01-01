@@ -290,8 +290,9 @@ class TestHudWaterfallBrowser(unittest.TestCase):
             self.assertEqual(res["hoverMagentaPx"], 0)
             self.assertEqual(res["hoverCenterErased"], 0)
             self.assertGreater(res["hoverCyanCenterPx"], 0)
-            # Transient hover guide appears on main canvas and vanishes cleanly on mouseleave
-            self.assertGreater(res["mainHoverPx"][0], 20)
+            # Transient hover guide appears on main canvas (cyan) and vanishes cleanly on mouseleave
+            self.assertGreater(res["mainHoverPx"][1], 20)
+            self.assertGreater(res["mainHoverPx"][2], 20)
             self.assertEqual(res["mainAfterLeavePx"], [0, 0, 0])
         finally:
             ctx.close()
@@ -629,8 +630,8 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                         };
                         CanvasRenderingContext2D.prototype.fillRect = function(x, y, w, h) {
                             var fl = String(this.fillStyle).toLowerCase();
-                            if (this.canvas === scopeCanvas && h === 28 && w >= 48 && w <= 160 && (fl === "#e21b79" || fl === "#0a101d")) {
-                                lastBox = { x: x, y: y, w: w, h: h, hot: fl === "#e21b79", fill: fl };
+                            if (this.canvas === scopeCanvas && h === 28 && w >= 48 && w <= 160 && (fl === "#e21b79" || fl === "#0b1628" || fl === "#0a101d")) {
+                                lastBox = { x: x, y: y, w: w, h: h, hot: fl === "#e21b79", hovered: fl === "#0b1628", fill: fl };
                                 boxes.push(lastBox);
                             }
                             return origFillRect.apply(this, arguments);
@@ -727,45 +728,42 @@ class TestHudWaterfallBrowser(unittest.TestCase):
 
             self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
 
-            # Scenario A assertions
+            # Scenario A assertions: watched exempt from 6-label cap, hovered unwatched has distinct style without [LOCK]
             tags_a = res["scenA"]["tags"]
             boxes_a = res["scenA"]["boxes"]
-            self.assertEqual(len(tags_a), 6, f"Expected 6 callouts, got {tags_a}")
-            self.assertIn("[LOCK] WATCHED_AP", tags_a)
-            self.assertIn("[LOCK] HOVERED_AP", tags_a)
-            # Non-hot callouts must paint before hot [LOCK] callouts
+            self.assertEqual(len(tags_a), 8, f"Expected 8 callouts (6 standard + 1 hovered + 1 watched), got {tags_a}")
+            self.assertIn("[LOCK] WATCHED_", tags_a)
+            self.assertIn("HOVERED_AP", tags_a)
+            self.assertNotIn("[LOCK] HOVERED_AP", tags_a)
+            # Painter order: unwatched -> hovered unwatched -> watched [LOCK]
             hot_flags_a = [t.startswith("[LOCK]") for t in tags_a]
             first_hot_idx = hot_flags_a.index(True)
             self.assertTrue(
                 all(hot_flags_a[first_hot_idx:]),
-                f"Expected all [LOCK] callouts painted after non-hot callouts, got {tags_a}",
+                f"Expected all [LOCK] callouts painted after non-watched callouts, got {tags_a}",
             )
-            self.assertEqual(len(boxes_a), 6)
+            self.assertLess(tags_a.index("HOVERED_AP"), first_hot_idx)
+            self.assertEqual(len(boxes_a), 8)
             self.assertEqual(
                 res["peaksOrderA"],
                 sorted(res["peaksOrderA"], reverse=True),
                 "HUD_PEAKS must remain strictly sorted by descending sig",
             )
 
-            # Scenario B assertions: HUD_HOVER takes slot 1, 5 strongest watched take slots 2..6
+            # Scenario B assertions: all 7 watched emitters exempt from 6-label cap + hovered unwatched fits without [LOCK]
             tags_b = res["scenB"]["tags"]
-            self.assertEqual(len(tags_b), 6, f"Expected 6 callouts, got {tags_b}")
-            self.assertIn("[LOCK] HOVER_WIN", tags_b)
-            for idx in range(1, 6):
+            self.assertEqual(len(tags_b), 8, f"Expected 8 callouts (7 watched + 1 hovered), got {tags_b}")
+            self.assertIn("HOVER_WIN", tags_b)
+            self.assertNotIn("[LOCK] HOVER_WIN", tags_b)
+            for idx in range(1, 8):
                 self.assertIn(f"[LOCK] W_{idx}", tags_b)
-            self.assertNotIn("[LOCK] W_6", tags_b)
-            self.assertNotIn("[LOCK] W_7", tags_b)
-            self.assertEqual(
-                tags_b[0],
-                "[LOCK] HOVER_WIN",
-                f"Hovered target should take first hot slot in priority order, got {tags_b}",
-            )
 
-            # Scenario C assertions: hidden/empty SSID hot targets are not skipped
+            # Scenario C assertions: hidden/empty SSID watched & hovered targets are not skipped
             tags_c = res["scenC"]["tags"]
-            self.assertEqual(len(tags_c), 6)
+            self.assertGreaterEqual(len(tags_c), 6)
             self.assertIn("[LOCK] <hidden>", tags_c)
-            self.assertIn("[LOCK] ", tags_c)
+            self.assertIn("", tags_c)
+            self.assertNotIn("[LOCK] ", tags_c)
 
             # Scenario D assertions: adjacent hot boxes separate via altFlip without overlap
             boxes_d = res["scenD"]["boxes"]

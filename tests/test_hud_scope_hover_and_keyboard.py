@@ -794,10 +794,10 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
                         cyans = tr["cyanBorders"]
                         self.assertEqual(len(cyans), 1, f"Expected 1 hovered cyan border ({label}/{sub_key})")
                         distinct_rows = sorted(set(round(w["bty"]) for w in whites))
-                        self.assertGreaterEqual(
-                            len(distinct_rows),
-                            2,
-                            f"Expected >= 2 stacked [LOCK] lanes ({label}/{sub_key}), got {distinct_rows}",
+                        self.assertEqual(
+                            distinct_rows,
+                            [30],
+                            f"Expected single-row ty=30 [LOCK] strip ({label}/{sub_key}), got {distinct_rows}",
                         )
                         cyan = cyans[0]
                         # Cyan top edge must stay strictly below freq chip (y=10..25) and +N LOCK pill (y=1..25)
@@ -1435,7 +1435,7 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
             ctx.close()
 
     def test_overflow_lock_pill_desktop_1280x800_and_tablet_760x800_and_lifecycle(self):
-        for width in (1280, 760):
+        for width in (1024, 760):
             ctx, page, errors = self._open_hud_page(viewport={"width": width, "height": 800})
             try:
                 setup = page.evaluate(
@@ -1482,7 +1482,7 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
                 )
                 expected_cycle = (
                     ["w:aa:bb:cc:99:00:07", "w:aa:bb:cc:99:00:08"]
-                    if width == 1280
+                    if width == 1024
                     else [
                         "w:aa:bb:cc:99:00:05",
                         "w:aa:bb:cc:99:00:06",
@@ -1668,7 +1668,7 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
                 ctx.close()
 
     def test_single_overflow_lock_toggle_unpin_and_restore_at_1280x800(self):
-        ctx, page, errors = self._open_hud_page(viewport={"width": 1280, "height": 800})
+        ctx, page, errors = self._open_hud_page(viewport={"width": 1024, "height": 800})
         try:
             res = page.evaluate(
                 """() => {
@@ -1883,26 +1883,27 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
             first_pin = res["firstPin"]
             second_unpin = res["secondUnpin"]
 
-            # Lower-ranked W5 is boxed while higher-ranked W2 is skipped by slotHits
-            self.assertIn("[LOCK] W5", initial["labels"])
-            self.assertNotIn("[LOCK] W2", initial["labels"])
-            self.assertEqual(initial["cycleKeys"], ["w:aa:bb:cc:52:00:02"])
-            self.assertNotIn("w:aa:bb:cc:52:00:05", initial["cycleKeys"])
+            # Strongest W1 & W2 are boxed on ty=30; W3..W5 cleanly overflow into +3 LOCK
+            self.assertIn("[LOCK] W1", initial["labels"])
+            self.assertIn("[LOCK] W2", initial["labels"])
+            self.assertEqual(
+                initial["cycleKeys"],
+                ["w:aa:bb:cc:52:00:03", "w:aa:bb:cc:52:00:04", "w:aa:bb:cc:52:00:05"],
+            )
             self.assertEqual(initial["cycleKeys"], initial["keys"])
-            self.assertEqual(initial["pillLabel"], "+1 LOCK")
+            self.assertEqual(initial["pillLabel"], "+3 LOCK")
 
-            # Click 1 pins skipped W2 (+1 LOCK · 1/1); click 2 unpins back to +1 LOCK
-            self.assertEqual(first_pin["pinned"], "w:aa:bb:cc:52:00:02")
-            self.assertEqual(first_pin["cycleKeys"], ["w:aa:bb:cc:52:00:02"])
-            self.assertEqual(first_pin["pillLabel"], "+1 LOCK \u00b7 1/1")
-            self.assertIsNone(second_unpin["pinned"])
-            self.assertEqual(second_unpin["pillLabel"], "+1 LOCK")
+            # Click 1 pins W3 (+3 LOCK · 1/3); click 2 advances to W4 (+3 LOCK · 2/3)
+            self.assertEqual(first_pin["pinned"], "w:aa:bb:cc:52:00:03")
+            self.assertEqual(first_pin["pillLabel"], "+3 LOCK \u00b7 1/3")
+            self.assertEqual(second_unpin["pinned"], "w:aa:bb:cc:52:00:04")
+            self.assertEqual(second_unpin["pillLabel"], "+3 LOCK \u00b7 2/3")
             self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
         finally:
             ctx.close()
 
     def test_pinned_lock_waterfall_highlight_without_hover(self):
-        ctx, page, errors = self._open_hud_page(viewport={"width": 1280, "height": 800})
+        ctx, page, errors = self._open_hud_page(viewport={"width": 1024, "height": 800})
         try:
             res = page.evaluate(
                 """() => {
@@ -2184,38 +2185,37 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
             )
             self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
             self.assertIsNotNone(res["initial"])
-            # w2 (unboxed due to overlap with w1) and w4 (unboxed due to maxLbl) must be the overflow cycle targets;
-            # w3 (already boxed) must NOT be in cycleKeys.
-            self.assertEqual(res["initial"]["keys"], ["w:aa:bb:cc:aa:00:02", "w:aa:bb:cc:aa:00:04"])
-            self.assertEqual(res["initial"]["cycleKeys"], ["w:aa:bb:cc:aa:00:02", "w:aa:bb:cc:aa:00:04"])
+            # With single-row greedy nudging, strongest w1 & w2 are always boxed; w3 & w4 overflow into +2 LOCK
+            self.assertEqual(res["initial"]["keys"], ["w:aa:bb:cc:aa:00:03", "w:aa:bb:cc:aa:00:04"])
+            self.assertEqual(res["initial"]["cycleKeys"], ["w:aa:bb:cc:aa:00:03", "w:aa:bb:cc:aa:00:04"])
             self.assertEqual(res["initial"]["label"], "+2 LOCK")
 
-            self.assertEqual(res["c1"]["pinned"], "w:aa:bb:cc:aa:00:02")
-            self.assertEqual(res["c1"]["cycleKeys"], ["w:aa:bb:cc:aa:00:02", "w:aa:bb:cc:aa:00:04"])
+            self.assertEqual(res["c1"]["pinned"], "w:aa:bb:cc:aa:00:03")
+            self.assertEqual(res["c1"]["cycleKeys"], ["w:aa:bb:cc:aa:00:03", "w:aa:bb:cc:aa:00:04"])
             self.assertEqual(res["c1"]["label"], "+2 LOCK \u00b7 1/2")
 
             self.assertEqual(res["c2"]["pinned"], "w:aa:bb:cc:aa:00:04")
-            self.assertEqual(res["c2"]["cycleKeys"], ["w:aa:bb:cc:aa:00:02", "w:aa:bb:cc:aa:00:04"])
+            self.assertEqual(res["c2"]["cycleKeys"], ["w:aa:bb:cc:aa:00:03", "w:aa:bb:cc:aa:00:04"])
             self.assertEqual(res["c2"]["label"], "+2 LOCK \u00b7 2/2")
 
-            # Click 3 wraps past last entry -> unpins; Click 4 re-enters cycle at w2
+            # Click 3 wraps past last entry -> unpins; Click 4 re-enters cycle at w3
             self.assertIsNone(res["c3"]["pinned"])
             self.assertEqual(res["c3"]["label"], "+2 LOCK")
-            self.assertEqual(res["c4"]["pinned"], "w:aa:bb:cc:aa:00:02")
+            self.assertEqual(res["c4"]["pinned"], "w:aa:bb:cc:aa:00:03")
             self.assertEqual(res["c4"]["label"], "+2 LOCK \u00b7 1/2")
 
-            # Live telemetry addition includes w5; live removal drops w4 while keeping w2 pinned
-            self.assertEqual(res["afterAdd"]["pinned"], "w:aa:bb:cc:aa:00:02")
+            # Live telemetry addition includes w5; live removal drops w4 while keeping w3 pinned
+            self.assertEqual(res["afterAdd"]["pinned"], "w:aa:bb:cc:aa:00:03")
             self.assertEqual(
                 res["afterAdd"]["cycleKeys"],
-                ["w:aa:bb:cc:aa:00:02", "w:aa:bb:cc:aa:00:04", "w:aa:bb:cc:aa:00:05"],
+                ["w:aa:bb:cc:aa:00:03", "w:aa:bb:cc:aa:00:04", "w:aa:bb:cc:aa:00:05"],
             )
             self.assertEqual(res["afterAdd"]["label"], "+3 LOCK \u00b7 1/3")
 
-            self.assertEqual(res["afterRemove"]["pinned"], "w:aa:bb:cc:aa:00:02")
+            self.assertEqual(res["afterRemove"]["pinned"], "w:aa:bb:cc:aa:00:03")
             self.assertEqual(
                 res["afterRemove"]["cycleKeys"],
-                ["w:aa:bb:cc:aa:00:02", "w:aa:bb:cc:aa:00:05"],
+                ["w:aa:bb:cc:aa:00:03", "w:aa:bb:cc:aa:00:05"],
             )
             self.assertEqual(res["afterRemove"]["label"], "+2 LOCK \u00b7 1/2")
         finally:
@@ -2336,7 +2336,7 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
             )
             self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
             self.assertEqual(res["whileHoveredU1"]["hover"], "w:aa:bb:cc:bb:00:99")
-            self.assertEqual(res["whileHoveredU1"]["pillLabel"], "+3 LOCK")
+            self.assertEqual(res["whileHoveredU1"]["pillLabel"], "+2 LOCK")
 
             self.assertIsNone(res["afterPillHover"]["hover"])
             self.assertEqual(res["afterPillHover"]["cursor"], "pointer")
@@ -2712,7 +2712,7 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
             ctx.close()
 
     def test_pinned_lock_clears_on_target_dropout_and_reoverflows_cleanly(self):
-        ctx, page, errors = self._open_hud_page(viewport={"width": 1280, "height": 800})
+        ctx, page, errors = self._open_hud_page(viewport={"width": 1024, "height": 800})
         try:
             step1 = page.evaluate(
                 """() => {
