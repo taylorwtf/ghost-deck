@@ -1117,15 +1117,8 @@ class TestIndexHtmlSpectrumField(unittest.TestCase):
         lf_end = self.field_js.index('setInterval(function(){if(!document.hidden&&VIEW==="field")loadField();},60000);', lf_start)
         lf_body = self.field_js[lf_start:lf_end]
 
-        self.assertIn('var opts=(FETAG&&F)?{headers:{"If-None-Match":FETAG}}:undefined;', lf_body)
-        self.assertIn('fetch("/api/field",opts)', lf_body)
-        self.assertIn('r.headers&&typeof r.headers.get==="function"', lf_body)
-        self.assertIn("r.status===304", lf_body)
-        self.assertLess(
-            lf_body.index("r.status===304"),
-            lf_body.index("r.json()"),
-            "HTTP 304 must short-circuit before r.json()",
-        )
+        self.assertIn('fetchJsonEtag("/api/field",{allowCond:!!(FETAG&&F),etag:(FETAG&&F)?FETAG:"",parseErrorJson:true})', lf_body)
+        self.assertIn("if(res.notModified){", lf_body)
         self.assertIn("FETAG=res.etag||null;", lf_body)
         self.assertLess(
             lf_body.index("FETAG=res.etag||null;"),

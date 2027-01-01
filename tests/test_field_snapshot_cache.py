@@ -620,38 +620,39 @@ class TestFieldSnapshotCacheAndHttp(unittest.TestCase):
                 return err.code, body, hdrs
 
         try:
-            # First GET returns 200 OK + quoted SHA-256 ETag + Cache-Control: no-cache
+            # First GET returns 200 OK + quoted SHA-256 ETag (excluding volatile t0/t1) + Cache-Control: private, no-cache
             status1, body1, hdrs1 = request_field()
             self.assertEqual(status1, 200)
-            self.assertEqual(hdrs1.get("Cache-Control"), "no-cache")
+            self.assertEqual(hdrs1.get("Cache-Control"), "private, no-cache")
             etag1 = hdrs1.get("ETag")
             self.assertIsNotNone(etag1)
-            expected_etag = f'"{hashlib.sha256(body1).hexdigest()}"'
-            self.assertEqual(etag1, expected_etag)
             parsed1 = json.loads(body1.decode("utf-8"))
+            stable1 = {k: v for k, v in parsed1.items() if k not in ("t0", "t1")}
+            expected_etag = f'"{hashlib.sha256(json.dumps(stable1, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()}"'
+            self.assertEqual(etag1, expected_etag)
             self.assertEqual(len(parsed1["keys"]), 1)
             self.assertEqual(parsed1["keys"][0]["k"], "w:aa:bb:cc:dd:ee:10")
 
-            # Conditional GET with matching ETag returns 304 Not Modified + ETag + Cache-Control: no-cache + empty body
+            # Conditional GET with matching ETag returns 304 Not Modified + ETag + Cache-Control: private, no-cache + empty body
             status2, body2, hdrs2 = request_field({"If-None-Match": etag1})
             self.assertEqual(status2, 304)
             self.assertEqual(body2, b"")
             self.assertEqual(hdrs2.get("ETag"), etag1)
-            self.assertEqual(hdrs2.get("Cache-Control"), "no-cache")
+            self.assertEqual(hdrs2.get("Cache-Control"), "private, no-cache")
 
             # Weak ETag form also matches
             status3, body3, hdrs3 = request_field({"If-None-Match": f"W/{etag1}"})
             self.assertEqual(status3, 304)
             self.assertEqual(body3, b"")
             self.assertEqual(hdrs3.get("ETag"), etag1)
-            self.assertEqual(hdrs3.get("Cache-Control"), "no-cache")
+            self.assertEqual(hdrs3.get("Cache-Control"), "private, no-cache")
 
             # Non-matching ETag returns 200 OK with cached body
             status4, body4, hdrs4 = request_field({"If-None-Match": '"deadbeef"'})
             self.assertEqual(status4, 200)
             self.assertEqual(body4, body1)
             self.assertEqual(hdrs4.get("ETag"), etag1)
-            self.assertEqual(hdrs4.get("Cache-Control"), "no-cache")
+            self.assertEqual(hdrs4.get("Cache-Control"), "private, no-cache")
 
             # Mutating watchlist invalidates cache -> old ETag returns 200 OK with updated watch + new ETag
             deck_server.do_action(
@@ -660,11 +661,16 @@ class TestFieldSnapshotCacheAndHttp(unittest.TestCase):
             )
             status5, body5, hdrs5 = request_field({"If-None-Match": etag1})
             self.assertEqual(status5, 200)
-            self.assertEqual(hdrs5.get("Cache-Control"), "no-cache")
+            self.assertEqual(hdrs5.get("Cache-Control"), "private, no-cache")
             etag5 = hdrs5.get("ETag")
             self.assertNotEqual(etag5, etag1)
-            self.assertEqual(etag5, f'"{hashlib.sha256(body5).hexdigest()}"')
-            self.assertEqual(json.loads(body5.decode("utf-8"))["watch"], ["w:aa:bb:cc:dd:ee:10"])
+            parsed5 = json.loads(body5.decode("utf-8"))
+            stable5 = {k: v for k, v in parsed5.items() if k not in ("t0", "t1")}
+            self.assertEqual(
+                etag5,
+                f'"{hashlib.sha256(json.dumps(stable5, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()}"',
+            )
+            self.assertEqual(parsed5["watch"], ["w:aa:bb:cc:dd:ee:10"])
         finally:
             server.shutdown()
             server.server_close()
@@ -712,7 +718,7 @@ class TestFieldSnapshotCacheAndHttp(unittest.TestCase):
             # Once lock clears, next request succeeds with real data (no poisoned cache)
             status2, body2, hdrs2 = request_field()
             self.assertEqual(status2, 200)
-            self.assertEqual(hdrs2.get("Cache-Control"), "no-cache")
+            self.assertEqual(hdrs2.get("Cache-Control"), "private, no-cache")
             parsed2 = json.loads(body2.decode("utf-8"))
             self.assertEqual(len(parsed2["keys"]), 1)
             self.assertEqual(parsed2["keys"][0]["k"], "w:aa:bb:cc:dd:ee:10")
@@ -742,7 +748,7 @@ class TestFieldSnapshotCacheAndHttp(unittest.TestCase):
                 body = resp.read()
                 hdrs = dict(resp.headers.items())
             self.assertEqual(status, 200)
-            self.assertEqual(hdrs.get("Cache-Control"), "no-cache")
+            self.assertEqual(hdrs.get("Cache-Control"), "private, no-cache")
             parsed = json.loads(body.decode("utf-8"))
             self.assertEqual(parsed["keys"], [])
             self.assertEqual(parsed["evts"], [])
@@ -826,11 +832,12 @@ class TestFieldSnapshotCacheAndHttp(unittest.TestCase):
         p2, etag2 = p1, etag1
         while time.monotonic() < deadline:
             p2, etag2 = deck_server.get_field_snapshot()
-            if etag2 != etag1:
+            if p2 != p1:
                 break
             time.sleep(0.005)
 
-        self.assertNotEqual(etag2, etag1)
+        self.assertNotEqual(p2, p1)
+        self.assertEqual(etag2, etag1)
         t1_refreshed = json.loads(p2.decode("utf-8"))["t1"]
         self.assertGreater(t1_refreshed, t1_initial)
 
@@ -847,11 +854,12 @@ class TestFieldSnapshotCacheAndHttp(unittest.TestCase):
         p3, etag3 = p2, etag2
         while time.monotonic() < deadline:
             p3, etag3 = deck_server.get_field_snapshot()
-            if etag3 != etag2:
+            if p3 != p2:
                 break
             time.sleep(0.005)
 
-        self.assertNotEqual(etag3, etag2)
+        self.assertNotEqual(p3, p2)
+        self.assertEqual(etag3, etag2)
 
     def test_http_kiosk_poll_cycle_refreshes_synchronously_at_t61_and_t122(self):
         deck_server.FIELD_CACHE_TTL = 15.0
@@ -902,32 +910,37 @@ class TestFieldSnapshotCacheAndHttp(unittest.TestCase):
             with deck_server._FIELD_CACHE_LOCK:
                 self.assertGreater(deck_server._FIELD_CACHE["built_at"], old_built_at)
 
-            # T+61s: window expired, kiosk sends prior ETag -> synchronous refresh -> HTTP 200 with fresh t1 & ETag
+            # T+61s: window expired, kiosk sends prior ETag -> synchronous refresh updates cached t1,
+            # and because volatile t0/t1 are excluded from ETag, unchanged RF data returns 304 with stable ETag
             time.sleep(0.01)
             with deck_server._FIELD_CACHE_LOCK:
                 deck_server._FIELD_CACHE["built_at"] -= 61.0
                 deck_server._FIELD_CACHE["origin_mono"] -= 61.0
                 deck_server._FIELD_CACHE["window_built_at"] -= 61.0
             status1, body1, hdrs1 = request_field({"If-None-Match": etag0})
-            self.assertEqual(status1, 200)
-            self.assertEqual(hdrs1.get("Cache-Control"), "no-cache")
+            self.assertEqual(status1, 304)
+            self.assertEqual(body1, b"")
+            self.assertEqual(hdrs1.get("Cache-Control"), "private, no-cache")
             etag1 = hdrs1.get("ETag")
-            self.assertNotEqual(etag1, etag0)
-            t1_1 = json.loads(body1.decode("utf-8"))["t1"]
+            self.assertEqual(etag1, etag0)
+            with deck_server._FIELD_CACHE_LOCK:
+                t1_1 = json.loads(deck_server._FIELD_CACHE["payload_bytes"].decode("utf-8"))["t1"]
             self.assertGreater(t1_1, t1_0)
 
-            # T+122s: next expired cycle with weak ETag form -> synchronous refresh -> HTTP 200 with fresh t1 & ETag
+            # T+122s: next expired cycle with weak ETag form -> synchronous refresh -> 304 with stable ETag
             time.sleep(0.01)
             with deck_server._FIELD_CACHE_LOCK:
                 deck_server._FIELD_CACHE["built_at"] -= 61.0
                 deck_server._FIELD_CACHE["origin_mono"] -= 61.0
                 deck_server._FIELD_CACHE["window_built_at"] -= 61.0
             status2, body2, hdrs2 = request_field({"If-None-Match": f"W/{etag1}"})
-            self.assertEqual(status2, 200)
-            self.assertEqual(hdrs2.get("Cache-Control"), "no-cache")
+            self.assertEqual(status2, 304)
+            self.assertEqual(body2, b"")
+            self.assertEqual(hdrs2.get("Cache-Control"), "private, no-cache")
             etag2 = hdrs2.get("ETag")
-            self.assertNotEqual(etag2, etag1)
-            t1_2 = json.loads(body2.decode("utf-8"))["t1"]
+            self.assertEqual(etag2, etag1)
+            with deck_server._FIELD_CACHE_LOCK:
+                t1_2 = json.loads(deck_server._FIELD_CACHE["payload_bytes"].decode("utf-8"))["t1"]
             self.assertGreater(t1_2, t1_1)
         finally:
             server.shutdown()
@@ -1087,7 +1100,8 @@ class TestFieldSnapshotCacheAndHttp(unittest.TestCase):
         # Once lock clears, next poll with matching ETag refreshes synchronously and recovers
         time.sleep(0.01)
         fresh_payload, fresh_etag = deck_server.get_field_snapshot(if_none_match=warm_etag)
-        self.assertNotEqual(fresh_etag, warm_etag)
+        self.assertNotEqual(fresh_payload, warm_payload)
+        self.assertEqual(fresh_etag, warm_etag)
         fresh_parsed = json.loads(fresh_payload.decode("utf-8"))
         self.assertGreater(fresh_parsed["t1"], warm_parsed["t1"])
         self.assertEqual(len(fresh_parsed["keys"]), 1)

@@ -663,7 +663,7 @@ class TestDeckServerLimits(unittest.TestCase):
         with open(index_path, "r", encoding="utf-8") as fh:
             html = fh.read()
         self.assertIn(
-            'function fetchINS(){_LAST_FETCH.ins=Date.now();var u="/api/insights";_etagFetch(u,!!(INS&&INS.contacts)).then(function(r){var et=_etagRead(r);if(r.status===304){_etagStore(u,et);return null;}if(!r.ok)throw new Error(r.status);return r.json()',
+            'function fetchINS(){_LAST_FETCH.ins=Date.now();fetchJsonEtag("/api/insights",{allowCond:!!(INS&&INS.contacts)}).then(function(res){\n if(!res||res.notModified)return;var d=res.data;if(d&&d.contacts){',
             html,
         )
         self.assertIn(

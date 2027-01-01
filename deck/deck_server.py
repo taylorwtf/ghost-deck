@@ -5972,7 +5972,12 @@ def invalidate_field_cache():
 
 def _serialize_field_bundle(bundle):
     payload_bytes = json.dumps(bundle, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    etag = f'"{hashlib.sha256(payload_bytes).hexdigest()}"'
+    if isinstance(bundle, dict):
+        stable = {k: v for k, v in bundle.items() if k not in ("t0", "t1")}
+        hash_bytes = json.dumps(stable, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    else:
+        hash_bytes = payload_bytes
+    etag = f'"{hashlib.sha256(hash_bytes).hexdigest()}"'
     return payload_bytes, etag
 
 
@@ -6177,9 +6182,27 @@ GRAPH_SNAPSHOT_CACHE_LIMITS = {
 }
 
 
-def _serialize_json_snapshot(payload_obj):
+def _strip_insights_volatile(payload_obj):
+    if not isinstance(payload_obj, dict):
+        return payload_obj
+    stable = {k: v for k, v in payload_obj.items() if k != "now"}
+    contacts = stable.get("contacts")
+    if isinstance(contacts, dict):
+        stable["contacts"] = {
+            ck: ({fk: fv for fk, fv in cv.items() if fk not in ("last_ago", "close_ago")} if isinstance(cv, dict) else cv)
+            for ck, cv in contacts.items()
+        }
+    return stable
+
+
+def _serialize_json_snapshot(payload_obj, endpoint=None):
     payload_bytes = json.dumps(payload_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    etag = f'"{hashlib.sha256(payload_bytes).hexdigest()}"'
+    if endpoint == "insights":
+        hash_obj = _strip_insights_volatile(payload_obj)
+        hash_bytes = json.dumps(hash_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    else:
+        hash_bytes = payload_bytes
+    etag = f'"{hashlib.sha256(hash_bytes).hexdigest()}"'
     return payload_bytes, etag
 
 
@@ -6267,7 +6290,7 @@ class _GraphSnapshotCache:
 
         try:
             fp_before_raw = _field_source_fingerprint(db_path)
-            payload_bytes, etag = _serialize_json_snapshot(builder())
+            payload_bytes, etag = _serialize_json_snapshot(builder(), endpoint=endpoint)
             fp_after_raw = _field_source_fingerprint(db_path)
             if _field_only_self_wal_touch(fp_before_raw, fp_after_raw):
                 stored_fp = _graph_db_fingerprint(db_path)
@@ -6905,7 +6928,7 @@ class H(BaseHTTPRequestHandler):
                         projected = project_map_states(data)
                         payload, etag = serialize_map_states(projected)
                         inm = self.headers.get("If-None-Match")
-                        hdrs = {"ETag": etag, "Cache-Control": "no-cache"}
+                        hdrs = {"ETag": etag, "Cache-Control": "private, no-cache"}
                         if _etag_matches(inm, etag):
                             self._send(304, b"", ctype, extra_headers=hdrs)
                             return
@@ -7060,12 +7083,26 @@ class H(BaseHTTPRequestHandler):
             return
         self.send_header("Content-Length", str(len(b)))
         self.end_headers(); self.wfile.write(b)
-    def _send_cached_json(self, payload_bytes, etag):
-        hdrs = {"ETag": etag, "Cache-Control": "no-cache"}
-        if _etag_matches(self.headers.get("If-None-Match"), etag):
+    def _send_json_etag(self, payload, etag=None, content_hash=None):
+        if isinstance(payload, bytes):
+            payload_bytes = payload
+        elif isinstance(payload, str):
+            payload_bytes = payload.encode("utf-8")
+        else:
+            payload_bytes = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        if etag:
+            tag = etag if (etag.startswith('"') or etag.startswith('W/"')) else f'"{etag}"'
+        elif content_hash:
+            tag = content_hash if (content_hash.startswith('"') or content_hash.startswith('W/"')) else f'"{content_hash}"'
+        else:
+            tag = f'"{hashlib.sha256(payload_bytes).hexdigest()}"'
+        hdrs = {"ETag": tag, "Cache-Control": "private, no-cache"}
+        if _etag_matches(self.headers.get("If-None-Match"), tag):
             self._send(304, b"", "application/json", extra_headers=hdrs)
             return
         self._send(200, payload_bytes, "application/json", extra_headers=hdrs)
+    def _send_cached_json(self, payload_bytes, etag):
+        self._send_json_etag(payload_bytes, etag=etag)
     def _send_stream(self, code, chunks, ctype="application/octet-stream", extra_headers=None):
         self.close_connection = True
         self.send_response(code)
@@ -7105,7 +7142,7 @@ class H(BaseHTTPRequestHandler):
         ctype = {'.mp4':'video/mp4','.webm':'video/webm','.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.json':'application/json'}.get(ext) or mimetypes.guess_type(fp)[0] or 'application/octet-stream'
         etag = f'"{st.st_mtime_ns:x}-{sz:x}"'
         rng = self.headers.get('Range')
-        if not rng and self.headers.get('If-None-Match') == etag:
+        if not rng and _etag_matches(self.headers.get('If-None-Match'), etag):
             self.send_response(304)
             self.send_header('ETag', etag)
             self.send_header('Cache-Control', 'public, max-age=86400')
@@ -7520,10 +7557,10 @@ class H(BaseHTTPRequestHandler):
                 return
             try:
                 if node_id is None:
-                    payload_bytes, _ = get_s2_snapshot()
+                    payload_bytes, content_hash = get_s2_snapshot()
                 else:
-                    payload_bytes, _ = _serialize_s2_bundle(s2_bundle(node_id=node_id))
-                self._send(200, payload_bytes)
+                    payload_bytes, content_hash = _serialize_s2_bundle(s2_bundle(node_id=node_id))
+                self._send_json_etag(payload_bytes, content_hash=content_hash)
             except Exception:
                 LOGGER.exception("API error on %s", path_only)
                 self._send_json_error(500, "internal server error")
@@ -7595,11 +7632,7 @@ class H(BaseHTTPRequestHandler):
             try:
                 inm = self.headers.get("If-None-Match")
                 payload_bytes, etag = get_field_snapshot(if_none_match=inm)
-                hdrs = {"ETag": etag, "Cache-Control": "no-cache"}
-                if _etag_matches(inm, etag):
-                    self._send(304, b"", "application/json", extra_headers=hdrs)
-                    return
-                self._send(200, payload_bytes, "application/json", extra_headers=hdrs)
+                self._send_json_etag(payload_bytes, etag=etag)
             except sqlite3.DatabaseError as exc:
                 LOGGER.warning("Database error on %s: %s", path_only, exc)
                 self._send_json_error(503, "field database temporarily unavailable")
@@ -7609,7 +7642,7 @@ class H(BaseHTTPRequestHandler):
         elif path_only == "/api/insights":
             try:
                 payload_bytes, etag = get_graph_snapshot("insights", (RFDB,), insights_bundle)
-                self._send_cached_json(payload_bytes, etag)
+                self._send_json_etag(payload_bytes, etag=etag)
             except Exception:
                 LOGGER.exception("API error on %s", path_only)
                 self._send_json_error(500, "internal server error")
@@ -7630,7 +7663,7 @@ class H(BaseHTTPRequestHandler):
                     (RFDB, node_id),
                     lambda: hist_bundle(node_id=node_id, raise_db_errors=True),
                 )
-                self._send_cached_json(payload_bytes, etag)
+                self._send_json_etag(payload_bytes, etag=etag)
             except sqlite3.DatabaseError as exc:
                 LOGGER.warning("Database error on %s: %s", path_only, exc)
                 self._send_json_error(503, "history database temporarily unavailable")
@@ -7748,7 +7781,7 @@ class H(BaseHTTPRequestHandler):
             (RFDB, key, lte_pci, lte_earfcn),
             _build_contact,
         )
-        self._send_cached_json(payload_bytes, etag)
+        self._send_json_etag(payload_bytes, etag=etag)
 
     def hists_api(self, mins=40):
         import urllib.parse
@@ -7769,7 +7802,7 @@ class H(BaseHTTPRequestHandler):
             (RFDB, mins, node_id),
             _build_hists,
         )
-        self._send_cached_json(payload_bytes, etag)
+        self._send_json_etag(payload_bytes, etag=etag)
 
     def meta_api(self):
         def _build_meta():
@@ -7793,7 +7826,7 @@ class H(BaseHTTPRequestHandler):
                 hist_n = _get_hist_rows(c, db_path=RFDB)
             return {"watch": watch, "occ": occ, "presence_1h": pres, "hist_rows": hist_n}
         payload_bytes, etag = get_graph_snapshot("meta", (RFDB,), _build_meta)
-        self._send_cached_json(payload_bytes, etag)
+        self._send_json_etag(payload_bytes, etag=etag)
 
     def do_POST(self):
         if not self._check_origin_and_host():

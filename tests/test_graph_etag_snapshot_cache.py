@@ -189,13 +189,13 @@ class TestGraphEtagSnapshotCacheServer(unittest.TestCase):
                 self.assertGreater(len(body1), 0)
                 etag1 = hdrs1.get("etag", "")
                 self.assertRegex(etag1, r'^"[0-9a-f]{64}"$')
-                self.assertEqual(hdrs1.get("cache-control"), "no-cache")
+                self.assertEqual(hdrs1.get("cache-control"), "private, no-cache")
 
                 status2, body2, hdrs2 = self._get(path, if_none_match=etag1)
                 self.assertEqual(status2, 304)
                 self.assertEqual(body2, b"")
                 self.assertEqual(hdrs2.get("etag"), etag1)
-                self.assertEqual(hdrs2.get("cache-control"), "no-cache")
+                self.assertEqual(hdrs2.get("cache-control"), "private, no-cache")
 
     def test_unchanged_polls_over_1s_apart_return_304_without_sqlite_queries(self):
         orig_s2_db = deck_server.s2_db
@@ -316,7 +316,7 @@ class TestGraphEtagSnapshotCacheServer(unittest.TestCase):
         # Once the lock clears, /api/hist recovers immediately with real data
         status2, body2, hdrs2 = self._get("/api/hist")
         self.assertEqual(status2, 200)
-        self.assertEqual(hdrs2.get("cache-control"), "no-cache")
+        self.assertEqual(hdrs2.get("cache-control"), "private, no-cache")
         parsed2 = json.loads(body2.decode("utf-8"))
         self.assertEqual(len(parsed2["phy"]), 12)
         self.assertEqual(len(parsed2["cellcounts"]), 1)
@@ -330,7 +330,7 @@ class TestGraphEtagSnapshotCacheServer(unittest.TestCase):
 
         status, body, hdrs = self._get("/api/hist")
         self.assertEqual(status, 200)
-        self.assertEqual(hdrs.get("cache-control"), "no-cache")
+        self.assertEqual(hdrs.get("cache-control"), "private, no-cache")
         self.assertEqual(
             json.loads(body.decode("utf-8")),
             {"phy": [], "cellcounts": [], "events": []},

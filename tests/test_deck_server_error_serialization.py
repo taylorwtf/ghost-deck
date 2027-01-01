@@ -216,7 +216,7 @@ class TestDeckServerErrorSerialization(unittest.TestCase):
             deck_server.RFDB = orig_rfdb
 
         self.assertEqual(status, 200)
-        self._assert_security_and_json_headers(headers, cache_control="no-cache")
+        self._assert_security_and_json_headers(headers, cache_control="private, no-cache")
         parsed = json.loads(body)
         self.assertEqual(parsed["keys"], [])
         self.assertEqual(parsed["evts"], [])
@@ -255,7 +255,7 @@ class TestDeckServerErrorSerialization(unittest.TestCase):
         """Healthy HTTP 200 responses for /api/meta, /api/contact, and /api/hists remain intact."""
         status, body, headers = self._get("/api/meta")
         self.assertEqual(status, 200)
-        self._assert_security_and_json_headers(headers, cache_control="no-cache")
+        self._assert_security_and_json_headers(headers, cache_control="private, no-cache")
         meta = json.loads(body)
         self.assertIn("watch", meta)
         self.assertIn("occ", meta)
@@ -264,14 +264,14 @@ class TestDeckServerErrorSerialization(unittest.TestCase):
 
         status, body, headers = self._get("/api/contact?key=w:11:22:33:44:55:66")
         self.assertEqual(status, 200)
-        self._assert_security_and_json_headers(headers, cache_control="no-cache")
+        self._assert_security_and_json_headers(headers, cache_control="private, no-cache")
         contact = json.loads(body)
         self.assertEqual(contact["key"], "w:11:22:33:44:55:66")
         self.assertIn("hist", contact)
 
         status, body, headers = self._get("/api/hists")
         self.assertEqual(status, 200)
-        self._assert_security_and_json_headers(headers, cache_control="no-cache")
+        self._assert_security_and_json_headers(headers, cache_control="private, no-cache")
         hists = json.loads(body)
         self.assertIsInstance(hists, dict)
 
