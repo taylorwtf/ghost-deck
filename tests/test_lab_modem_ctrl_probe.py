@@ -725,6 +725,8 @@ class TestModemCtrlProbe(unittest.TestCase):
     # 7. End-to-end QMI probe over AF_UNIX socket + CID release guarantee
     def test_qmi_unix_socket_end_to_end_and_cid_release_on_success_and_timeout(self):
         sock_path = os.path.join(self.qmux_dir, "qmux_client_socket")
+        # Identify the in-process mock QMUX server (os.getpid()) as qmuxd for SO_PEERCRED.
+        self._add_fake_proc(os.getpid(), "qmuxd", ["/vendor/bin/qmuxd"], [])
         srv_thread, stop_flag, state = _start_mock_qmux_server(
             sock_path, send_unsolicited_indication=True
         )
@@ -767,7 +769,10 @@ class TestModemCtrlProbe(unittest.TestCase):
         )
         try:
             res2 = qmi_qmux.probe_qmi_endpoint(
-                sock_path2, is_unix_socket=True, timeout=0.15
+                sock_path2,
+                is_unix_socket=True,
+                timeout=0.15,
+                proc_root=self.proc_root,
             )
         finally:
             stop2.set()
@@ -824,6 +829,7 @@ class TestModemCtrlProbe(unittest.TestCase):
             fh.write(b"")
 
         srv_thread, stop_flag, state = _start_mock_qmux_server(sock_path)
+        self._add_fake_proc(os.getpid(), "qmuxd", ["/vendor/bin/qmuxd"], [])
         self._add_fake_proc(2101, "qmuxd", ["/vendor/bin/qmuxd"], [sock_path])
         self._add_fake_proc(2102, "rild", ["/vendor/bin/hw/rild"], [smdcntl0])
 
@@ -860,6 +866,7 @@ class TestModemCtrlProbe(unittest.TestCase):
         call_kwargs = spy_probe_qmi.call_args.kwargs
         self.assertEqual(call_kwargs["path"], sock_path)
         self.assertTrue(call_kwargs["is_unix_socket"])
+        self.assertEqual(call_kwargs["proc_root"], self.proc_root)
 
         res_by_path = {res["path"]: res for res in report["stage2_results"]}
         self.assertEqual(res_by_path[sock_path]["status"], "VERIFIED")
@@ -1450,6 +1457,235 @@ class TestModemCtrlProbe(unittest.TestCase):
         )
         with self.assertRaises(TimeoutError):
             timeout_session.query_dms_operating_mode(active_cid)
+
+    # 18. Stage 1 /proc/net/unix inode resolution on real Linux AF_UNIX sockets
+    def test_stage1_resolves_real_unix_socket_via_proc_net_unix_and_skips_non_qmuxd_without_connect(self):
+        sock_path = os.path.join(self.qmux_dir, "real_unix_listener")
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            srv.bind(sock_path)
+            srv.listen(1)
+
+            # A. Against real Linux /proc (self_pid=-1 includes this process's socket fd).
+            if os.path.isfile("/proc/net/unix"):
+                holders_map = inventory.find_node_holders(
+                    [sock_path], proc_root="/proc", self_pid=-1
+                )
+                self.assertIn(sock_path, holders_map)
+                pids = [h["pid"] for h in holders_map[sock_path]]
+                self.assertIn(os.getpid(), pids)
+
+                inv, _ = inventory.run_stage1_inventory(
+                    smd_globs=(),
+                    qmux_socket_globs=(sock_path,),
+                    proc_root="/proc",
+                    self_pid=-1,
+                )
+                self.assertEqual(len(inv), 1)
+                self.assertTrue(inv[0]["shared_socket"])
+                self.assertTrue(inv[0]["listener_present"])
+                self.assertTrue(inv[0]["proc_net_unix_readable"])
+                self.assertTrue(inv[0]["busy"])
+                self.assertIn(os.getpid(), [h["pid"] for h in inv[0]["holders"]])
+        finally:
+            srv.close()
+
+        # B. Synthetic <proc_root>/net/unix + socket:[<inode>] for qmuxd vs rild.
+        os.unlink(sock_path)
+        rild_sock = os.path.join(self.qmux_dir, "qmux_rild_sock")
+        qmuxd_sock = os.path.join(self.qmux_dir, "qmux_daemon_sock")
+        for p in (rild_sock, qmuxd_sock):
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.bind(p)
+            s.close()
+
+        net_dir = os.path.join(self.proc_root, "net")
+        os.makedirs(net_dir, exist_ok=True)
+        with open(os.path.join(net_dir, "unix"), "w", encoding="utf-8") as fh:
+            fh.write(
+                "Num       RefCount Protocol Flags    Type St Inode Path\n"
+                f"0000000000000000: 00000002 00000000 00010000 0001 01 19775 {rild_sock}\n"
+                f"0000000000000000: 00000002 00000000 00010000 0001 01 19776 {qmuxd_sock}\n"
+                "0000000000000000: 00000002 00000000 00010000 0001 01 19777 @abstract_sock\n"
+                "0000000000000000: 00000002 00000000 00000000 0001 03 19778\n"
+            )
+
+        self._add_fake_proc(4101, "rild", ["/vendor/bin/hw/rild"], ["socket:[19775]"])
+        self._add_fake_proc(4102, "qmuxd", ["/vendor/bin/qmuxd"], ["socket:[19776]"])
+
+        inv2, _ = inventory.run_stage1_inventory(
+            smd_globs=(),
+            qmux_socket_globs=(os.path.join(self.qmux_dir, "*"),),
+            proc_root=self.proc_root,
+        )
+        inv2_by_path = {entry["path"]: entry for entry in inv2}
+        self.assertTrue(inv2_by_path[rild_sock]["listener_present"])
+        self.assertTrue(inv2_by_path[rild_sock]["proc_net_unix_readable"])
+        self.assertTrue(inv2_by_path[rild_sock]["busy"])
+        self.assertEqual(inv2_by_path[rild_sock]["holders"][0]["comm"], "rild")
+
+        self.assertTrue(inv2_by_path[qmuxd_sock]["listener_present"])
+        self.assertTrue(inv2_by_path[qmuxd_sock]["proc_net_unix_readable"])
+        self.assertFalse(inv2_by_path[qmuxd_sock]["busy"])
+        self.assertEqual(inv2_by_path[qmuxd_sock]["holders"][0]["comm"], "qmuxd")
+
+        # Stage 2 must skip rild_sock with STANDBY_NODE_BUSY without calling connect().
+        cfg = self._base_config(
+            smd_globs=(),
+            qmux_socket_globs=(rild_sock,),
+        )
+        with mock.patch.object(
+            socket.socket,
+            "connect",
+            side_effect=AssertionError("Stage 2 must not connect to known non-qmuxd socket"),
+        ):
+            runner = probe.ModemCtrlProbe(cfg, env={pkg.ENV_OPT_IN: "1"})
+            code, report = runner.run()
+
+        self.assertEqual(code, 0)
+        self.assertEqual(report["status"], pkg.STANDBY_NODE_BUSY)
+        self.assertEqual(report["stage2_status"], pkg.STANDBY_NODE_BUSY)
+        self.assertEqual(report["stage2_results"][0]["status"], pkg.STANDBY_NODE_BUSY)
+        self.assertEqual(report["stage2_results"][0]["holders"][0]["comm"], "rild")
+
+    # 19. Stage 2 SO_PEERCRED rejects non-qmuxd peer with ZERO bytes sent (unreadable /proc/net/unix & race)
+    def test_stage2_so_peercred_rejects_non_qmuxd_with_zero_bytes_sent(self):
+        def _start_recording_server(sock_path: str):
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(sock_path)
+            srv.listen(2)
+            srv.settimeout(2.0)
+            received = bytearray()
+            accepted = threading.Event()
+            done = threading.Event()
+
+            def _serve() -> None:
+                try:
+                    conn, _ = srv.accept()
+                    accepted.set()
+                    conn.settimeout(1.0)
+                    try:
+                        while True:
+                            chunk = conn.recv(4096)
+                            if not chunk:
+                                break
+                            received.extend(chunk)
+                    finally:
+                        conn.close()
+                except OSError:
+                    pass
+                finally:
+                    srv.close()
+                    done.set()
+
+            t = threading.Thread(target=_serve, daemon=True)
+            t.start()
+            return t, received, accepted, done
+
+        # A. /proc/net/unix is unavailable (e.g. SELinux chroot), peer is rild -> STANDBY_NODE_BUSY, 0 bytes.
+        sock_unreadable = os.path.join(self.qmux_dir, "qmux_selinux_blocked")
+        self._add_fake_proc(os.getpid(), "rild", ["/vendor/bin/hw/rild"], [])
+        t1, recv1, acc1, done1 = _start_recording_server(sock_unreadable)
+        try:
+            cfg = self._base_config(
+                smd_globs=(),
+                qmux_socket_globs=(sock_unreadable,),
+            )
+            runner = probe.ModemCtrlProbe(cfg, env={pkg.ENV_OPT_IN: "1"})
+            code, report = runner.run()
+        finally:
+            t1.join(timeout=2.0)
+
+        self.assertEqual(code, 0)
+        self.assertTrue(acc1.is_set())
+        self.assertTrue(done1.is_set())
+        self.assertEqual(bytes(recv1), b"")
+        self.assertEqual(report["status"], pkg.STANDBY_NODE_BUSY)
+        self.assertEqual(report["stage2_status"], pkg.STANDBY_NODE_BUSY)
+        self.assertEqual(report["verified_channels"], [])
+        self.assertFalse(report["inventory"][0]["proc_net_unix_readable"])
+        self.assertEqual(report["stage2_results"][0]["status"], pkg.STANDBY_NODE_BUSY)
+        self.assertEqual(report["stage2_results"][0]["holders"][0]["comm"], "rild")
+
+        # B. Stage 1 saw qmuxd via /proc/net/unix, but by Stage 2 connect the peer PID is rild (TOCTOU race).
+        sock_raced = os.path.join(self.qmux_dir, "qmux_raced_owner")
+        net_dir = os.path.join(self.proc_root, "net")
+        os.makedirs(net_dir, exist_ok=True)
+        with open(os.path.join(net_dir, "unix"), "w", encoding="utf-8") as fh:
+            fh.write(
+                "Num       RefCount Protocol Flags    Type St Inode Path\n"
+                f"0000000000000000: 00000002 00000000 00010000 0001 01 29999 {sock_raced}\n"
+            )
+        self._add_fake_proc(4201, "qmuxd", ["/vendor/bin/qmuxd"], ["socket:[29999]"])
+
+        t2, recv2, acc2, done2 = _start_recording_server(sock_raced)
+        try:
+            cfg2 = self._base_config(
+                smd_globs=(),
+                qmux_socket_globs=(sock_raced,),
+            )
+            runner2 = probe.ModemCtrlProbe(cfg2, env={pkg.ENV_OPT_IN: "1"})
+            code2, report2 = runner2.run()
+        finally:
+            t2.join(timeout=2.0)
+
+        self.assertEqual(code2, 0)
+        self.assertTrue(acc2.is_set())
+        self.assertTrue(done2.is_set())
+        self.assertEqual(bytes(recv2), b"")
+        self.assertTrue(report2["inventory"][0]["proc_net_unix_readable"])
+        self.assertTrue(report2["inventory"][0]["listener_present"])
+        self.assertFalse(report2["inventory"][0]["busy"])
+        self.assertEqual(report2["status"], pkg.STANDBY_NODE_BUSY)
+        self.assertEqual(report2["stage2_status"], pkg.STANDBY_NODE_BUSY)
+        self.assertEqual(report2["stage2_results"][0]["status"], pkg.STANDBY_NODE_BUSY)
+        self.assertEqual(report2["stage2_results"][0]["holders"][0]["comm"], "rild")
+
+    # 20. Missing SO_PEERCRED fails closed with STANDBY_NODE_BUSY and sends zero bytes
+    def test_stage2_so_peercred_unavailable_fails_closed_with_zero_bytes(self):
+        sock_path = os.path.join(self.qmux_dir, "qmux_no_peercred")
+        self._add_fake_proc(os.getpid(), "qmuxd", ["/vendor/bin/qmuxd"], [])
+
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(sock_path)
+        srv.listen(1)
+        srv.settimeout(2.0)
+        received = bytearray()
+
+        def _serve() -> None:
+            try:
+                conn, _ = srv.accept()
+                conn.settimeout(1.0)
+                try:
+                    while True:
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        received.extend(chunk)
+                finally:
+                    conn.close()
+            except OSError:
+                pass
+            finally:
+                srv.close()
+
+        t = threading.Thread(target=_serve, daemon=True)
+        t.start()
+        try:
+            with mock.patch.object(qmi_qmux.socket, "SO_PEERCRED", None, create=True):
+                res = qmi_qmux.probe_qmi_endpoint(
+                    sock_path,
+                    is_unix_socket=True,
+                    timeout=0.4,
+                    proc_root=self.proc_root,
+                )
+        finally:
+            t.join(timeout=2.0)
+
+        self.assertEqual(res["status"], pkg.STANDBY_NODE_BUSY)
+        self.assertFalse(res["parsed_telemetry"]["verified"])
+        self.assertEqual(bytes(received), b"")
+        self.assertTrue(res["errors"])
 
 
 if __name__ == "__main__":

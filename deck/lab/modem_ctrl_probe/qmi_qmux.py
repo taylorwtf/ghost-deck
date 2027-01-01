@@ -37,6 +37,7 @@ from . import (
     STANDBY_PERMISSION_DENIED,
     STANDBY_UNSUPPORTED,
 )
+from .inventory import _is_protected_holder, _is_qmuxd_holder, _read_proc_identity
 
 # QMUX framing constants.
 QMUX_IF_TYPE = 0x01
@@ -666,11 +667,62 @@ def probe_qmi_transport(
     }
 
 
+_UCRED_STRUCT = struct.Struct("iII")
+
+
+def _verify_unix_socket_peer(
+    sock: socket.socket,
+    proc_root: str = "/proc",
+) -> Tuple[bool, Optional[Dict[str, object]], Optional[str]]:
+    """Verify a connected ``AF_UNIX`` peer is ``qmuxd`` via ``SO_PEERCRED``.
+
+    Fails closed (returns ``False``) if ``socket.SO_PEERCRED`` is unavailable on
+    this platform, ``getsockopt`` fails, the kernel reports a non-positive PID,
+    or ``<proc_root>/<peer_pid>`` does not resolve to ``qmuxd``.
+    """
+    so_peercred = getattr(socket, "SO_PEERCRED", None)
+    if so_peercred is None:
+        return False, None, "SO_PEERCRED is unavailable on this platform"
+
+    try:
+        raw = sock.getsockopt(socket.SOL_SOCKET, so_peercred, _UCRED_STRUCT.size)
+    except OSError as exc:
+        return False, None, f"SO_PEERCRED query failed: {exc.strerror or exc}"
+
+    if len(raw) < _UCRED_STRUCT.size:
+        return False, None, "SO_PEERCRED returned truncated credentials"
+
+    peer_pid, peer_uid, peer_gid = _UCRED_STRUCT.unpack_from(raw, 0)
+    if peer_pid <= 0:
+        return False, None, f"SO_PEERCRED returned invalid peer_pid={peer_pid}"
+
+    comm, argv = _read_proc_identity(proc_root, str(peer_pid))
+    is_prot, matched_prot = _is_protected_holder(comm, argv)
+    peer_holder: Dict[str, object] = {
+        "pid": peer_pid,
+        "uid": peer_uid,
+        "gid": peer_gid,
+        "comm": comm,
+        "cmdline": argv,
+        "protected": is_prot,
+        "matched_protected": matched_prot,
+    }
+    if not _is_qmuxd_holder(peer_holder):
+        peer_desc = comm or (argv[0] if argv else "unknown")
+        return (
+            False,
+            peer_holder,
+            f"SO_PEERCRED peer pid={peer_pid} ({peer_desc}) is not qmuxd",
+        )
+    return True, peer_holder, None
+
+
 def probe_qmi_endpoint(
     path: str,
     is_unix_socket: bool = False,
     timeout: float = DEFAULT_QMI_TIMEOUT,
     stop_event: Optional[threading.Event] = None,
+    proc_root: str = "/proc",
 ) -> Dict[str, object]:
     """Connect to an uncontested QMI char device or ``qmuxd`` Unix socket and probe."""
     transport: Optional[QmuxTransport] = None
@@ -680,6 +732,27 @@ def probe_qmi_endpoint(
             sock.settimeout(timeout)
             try:
                 sock.connect(path)
+                peer_ok, peer_holder, peer_err = _verify_unix_socket_peer(
+                    sock, proc_root=proc_root
+                )
+                if not peer_ok:
+                    sock.close()
+                    return {
+                        "path": path,
+                        "protocol": "QMI_QMUX",
+                        "status": STANDBY_NODE_BUSY,
+                        "holders": [peer_holder] if peer_holder is not None else [],
+                        "raw_excerpts": {},
+                        "parsed_telemetry": {
+                            "verified": False,
+                            "dms_device_rev": None,
+                            "dms_operating_mode": None,
+                            "nas_serving_system": None,
+                            "nas_signal_strength": None,
+                        },
+                        "errors": [peer_err or "SO_PEERCRED verification failed"],
+                        "client_ids_released": [],
+                    }
                 sock.setblocking(False)
             except OSError:
                 sock.close()

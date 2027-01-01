@@ -311,6 +311,7 @@ class ModemCtrlProbe:
                         is_unix_socket=is_sock,
                         timeout=self.config.qmi_timeout,
                         stop_event=self._stop_event,
+                        proc_root=self.config.proc_root,
                     )
 
                 res["kind"] = kind

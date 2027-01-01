@@ -131,14 +131,59 @@ def is_node_busy(
     return len(holders) > 0
 
 
+def read_proc_net_unix_inodes(
+    proc_root: str = "/proc",
+) -> Tuple[Dict[str, Set[str]], bool]:
+    """Parse ``<proc_root>/net/unix`` into ``(path_to_inodes, readable)``.
+
+    Maps each bound filesystem Unix socket path (and its ``os.path.realpath``)
+    to the set of decimal socket inode strings listed in ``/proc/net/unix``.
+    Strictly read-only; returns ``({}, False)`` if ``<proc_root>/net/unix`` is
+    absent or unreadable (for example, under SELinux restrictions in a chroot).
+    """
+    unix_path = os.path.join(proc_root, "net", "unix")
+    path_to_inodes: Dict[str, Set[str]] = {}
+    try:
+        with open(unix_path, "r", encoding="utf-8", errors="replace") as fh:
+            lines = fh.readlines()
+    except OSError:
+        return path_to_inodes, False
+
+    for idx, raw_line in enumerate(lines):
+        line = raw_line.rstrip("\r\n")
+        if idx == 0 and line.lstrip().startswith("Num"):
+            continue
+        parts = line.split(None, 7)
+        if len(parts) < 8:
+            continue
+        inode = parts[6]
+        sock_path = parts[7].strip()
+        if not inode.isdigit() or inode == "0" or not sock_path:
+            continue
+        if sock_path.startswith("@"):
+            continue
+        path_to_inodes.setdefault(sock_path, set()).add(inode)
+        try:
+            rp = os.path.realpath(sock_path)
+        except OSError:
+            rp = sock_path
+        path_to_inodes.setdefault(rp, set()).add(inode)
+
+    return path_to_inodes, True
+
+
 def find_node_holders(
     candidate_paths: Sequence[str],
     proc_root: str = "/proc",
     self_pid: Optional[int] = None,
+    unix_inodes_by_path: Optional[Dict[str, Set[str]]] = None,
 ) -> Dict[str, List[Dict[str, object]]]:
     """Scan ``proc_root/<pid>/fd`` to map each candidate node path to active holders.
 
-    Modeled on ``deck/lab/standalone_diag_probe.py:find_diag_conflicts``.
+    Modeled on ``deck/lab/standalone_diag_probe.py:find_diag_conflicts``, extended
+    with ``<proc_root>/net/unix`` inode resolution so ``AF_UNIX`` sockets whose
+    ``/proc/<pid>/fd`` symlinks read as ``socket:[<inode>]`` map back to their
+    bound filesystem paths.
     Returns a dict mapping each candidate ``path`` to a sorted list of holder dicts:
     ``{"pid": int, "comm": str, "cmdline": List[str], "protected": bool, "matched_protected": Optional[str]}``.
     """
@@ -157,6 +202,14 @@ def find_node_holders(
         except OSError:
             rp = path
         lookup.setdefault(rp, set()).add(path)
+
+    # Augment lookup with socket:[<inode>] entries from <proc_root>/net/unix.
+    if unix_inodes_by_path is None:
+        unix_inodes_by_path, _ = read_proc_net_unix_inodes(proc_root)
+    if unix_inodes_by_path:
+        for key, cands in list(lookup.items()):
+            for inode in unix_inodes_by_path.get(key, ()):
+                lookup.setdefault(f"socket:[{inode}]", set()).update(cands)
 
     seen_per_path: Dict[str, Set[int]] = {p: set() for p in candidate_paths}
 
@@ -305,10 +358,12 @@ def run_stage1_inventory(
         smd_globs=smd_globs,
         qmux_socket_globs=qmux_socket_globs,
     )
+    unix_inodes_by_path, proc_net_unix_readable = read_proc_net_unix_inodes(proc_root)
     holders_by_path = find_node_holders(
         candidate_paths=paths,
         proc_root=proc_root,
         self_pid=self_pid,
+        unix_inodes_by_path=unix_inodes_by_path,
     )
 
     inventory: List[Dict[str, object]] = []
@@ -324,6 +379,7 @@ def run_stage1_inventory(
         node["holders"] = holders
         if shared_socket:
             node["listener_present"] = len(holders) > 0
+            node["proc_net_unix_readable"] = proc_net_unix_readable
         node["busy"] = is_node_busy(holders, shared_socket)
         node["protected_holders"] = [h for h in holders if h.get("protected")]
         inventory.append(node)
