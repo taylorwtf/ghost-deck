@@ -9,12 +9,13 @@ Stage 1 (always passive, zero device writes):
 
 Stage 2 (opt-in only, gated by ``DECK_LAB_MODEM_PROBE=1`` and exclusive ``flock``):
 - Skips any exclusive character device held by ``rild``, ``qmuxd``, ``lte_watch.py``,
-  or any other process with ``STANDBY_NODE_BUSY``; allows client connects to shared
-  ``qmuxd``-held Unix domain sockets (``qmux_socket``).
+  or any other process with ``STANDBY_NODE_BUSY``; gates Android ``qmuxd`` Unix
+  domain sockets (``qmux_socket``) as ``STANDBY_UNSUPPORTED`` without connecting
+  or writing raw QMUX frames.
 - Probes uncontested serial nodes using the strict read-only AT allowlist
   (``AT``, ``ATI``, ``AT+CGMR``, ``AT+CSQ``, ``AT+CFUN?``) bounded to 1.5s via
   ``select``.
-- Probes uncontested QMI endpoints and ``qmuxd`` sockets using stdlib QMUX
+- Probes uncontested ``/dev/smdcntl*`` QMI endpoints using stdlib raw QMUX
   framing for read-only DMS (``0x02``) and NAS (``0x03``) queries, releasing
   every allocated client ID on exit, timeout, ``SIGTERM``, or ``SIGINT``.
 """
@@ -52,7 +53,7 @@ from . import (
 )
 from .at_probe import probe_at_serial_node, validate_at_commands
 from .inventory import find_node_holders, is_node_busy, run_stage1_inventory
-from .qmi_qmux import probe_qmi_endpoint
+from .qmi_qmux import QMUX_SOCKET_UNSUPPORTED_REASON, probe_qmi_endpoint
 
 try:
     from deck.lab.runtime import (
@@ -304,14 +305,30 @@ class ModemCtrlProbe:
                         timeout=self.config.at_timeout,
                         stop_event=self._stop_event,
                     )
-                else:
-                    is_sock = kind == "qmux_socket" or node.get("file_type") == "socket"
+                elif kind == "qmi_smdcntl" and node.get("file_type") != "socket":
                     res = probe_qmi_endpoint(
                         path=path,
-                        is_unix_socket=is_sock,
+                        is_unix_socket=False,
                         timeout=self.config.qmi_timeout,
                         stop_event=self._stop_event,
                     )
+                else:
+                    res = {
+                        "path": path,
+                        "protocol": "SKIPPED",
+                        "status": STANDBY_UNSUPPORTED,
+                        "holders": fresh_holders,
+                        "raw_excerpts": {},
+                        "parsed_telemetry": {
+                            "verified": False,
+                            "dms_device_rev": None,
+                            "dms_operating_mode": None,
+                            "nas_serving_system": None,
+                            "nas_signal_strength": None,
+                        },
+                        "errors": [QMUX_SOCKET_UNSUPPORTED_REASON],
+                        "client_ids_released": [],
+                    }
 
                 res["kind"] = kind
                 stage2_results.append(res)
