@@ -7,6 +7,7 @@ import glob, json, math, os, re, socket, sqlite3, subprocess, sys, threading, ti
 _DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 if _DECK_DIR not in sys.path:
     sys.path.insert(0, _DECK_DIR)
+import heartbeat
 import trusted_io
 try:
     from rfdb_fleet import (
@@ -831,6 +832,7 @@ def main():
                 pass
             log("loop error:", e)
         finally:
+            heartbeat.touch_heartbeat("rf_collector.py")
             elapsed = time.monotonic() - t0
             time.sleep(min(SCAN_S, max(1, SCAN_S - elapsed)))
 

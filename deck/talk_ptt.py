@@ -43,6 +43,7 @@ FP_NODE = "/dev/input/event2"
 for _p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck"):
     if _p and _p not in sys.path:
         sys.path.insert(0, _p)
+import heartbeat
 from state_io import RotatingJsonlWriter
 
 EVT = struct.Struct("<qqHHi")
@@ -415,6 +416,7 @@ def main():
                 break
             # enforce hard MAX_DUR cap, or release when not held by touchscreen and fp silent past GAP
             check_timeouts()
+            heartbeat.touch_heartbeat("talk_ptt.py", min_interval=15.0)
             if not _STOP_REQUESTED:
                 time.sleep(0.05)
     finally:

@@ -22,6 +22,7 @@ for p in (os.path.dirname(os.path.abspath(__file__)), PYLIBS_DIR):
         sys.path.insert(0, p)
 
 from state_io import atomic_update_json, atomic_write_json
+import heartbeat
 try:
     import trusted_io
     from rfdb_fleet import (
@@ -1062,6 +1063,7 @@ def loop():
             decode_once()
         except Exception as e:
             print("loop_err", e, file=sys.stderr, flush=True)
+        heartbeat.touch_heartbeat("lte_decode.py")
         time.sleep(120)
 
 if __name__ == "__main__":

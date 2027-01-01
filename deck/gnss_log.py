@@ -49,6 +49,7 @@ NOFIX_MAX_CADENCE_S = _parse_nofix_max_cadence(os.environ.get("GNSS_NOFIX_MAX_CA
 for _p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck"):
     if _p and _p not in sys.path:
         sys.path.insert(0, _p)
+import heartbeat
 from state_io import RotatingJsonlWriter
 try:
     from rfdb_fleet import get_local_node_id, migrate_rfdb_node_provenance, table_has_column
@@ -300,6 +301,7 @@ def main():
                   % (os.getpid(), cycles, n_fix, n_nofix), flush=True)
             last_hb = time.time()
 
+        heartbeat.touch_heartbeat("gnss_log.py")
         dt = time.time() - t0
         time.sleep(max(1.0, sleep_cadence_s - dt))
 

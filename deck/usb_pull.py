@@ -42,6 +42,7 @@ _DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 if _DECK_DIR not in sys.path:
     sys.path.insert(0, _DECK_DIR)
 from state_io import atomic_update_json
+import heartbeat
 
 BASE = os.environ.get("USB_PULL_BASE", "http://127.0.0.1:8099/")
 OUT = os.environ.get("USB_PULL_OUT", "/root/deck/lte/usb_ring")
@@ -1088,6 +1089,7 @@ def main():
         sweep_orphan_parts(OUT)
         while True:
             sync()
+            heartbeat.touch_heartbeat("usb_pull.py")
             time.sleep(45)
     finally:
         lf.close()

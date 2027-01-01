@@ -16,6 +16,10 @@ try:
     from state_io import RotatingJsonlWriter
 except ImportError:  # pragma: no cover - package import path
     from deck.state_io import RotatingJsonlWriter
+try:
+    import heartbeat
+except ImportError:  # pragma: no cover - package import path
+    from deck import heartbeat
 
 DB = "/root/deck/rf.db"
 STATE = "/data/adb/edge-core/deck_state.json"
@@ -740,6 +744,7 @@ def main():
                 file=sys.stderr,
                 flush=True,
             )
+        heartbeat.touch_heartbeat("rf_watchdog.py")
         time.sleep(delay)
 
 if __name__ == "__main__":

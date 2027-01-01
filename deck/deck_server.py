@@ -27,6 +27,7 @@ READF_ALLOWED_FILENAMES = (
 DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 if DECK_DIR not in sys.path:
     sys.path.insert(0, DECK_DIR)
+import heartbeat as _sup_heartbeat
 try:
     from rfdb_fleet import (
         DEFAULT_NODE_ID,
@@ -8295,6 +8296,10 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         finally:
             self.release_http_slot()
 
+    def service_actions(self):
+        super().service_actions()
+        _sup_heartbeat.touch_heartbeat("deck_server.py", min_interval=15.0)
+
 
 if __name__ == "__main__":
     import sys
@@ -8312,5 +8317,6 @@ if __name__ == "__main__":
     if HEARTBEAT_TARGET is not None:
         threading.Thread(target=heartbeat_loop, daemon=True).start()
     threading.Thread(target=kiosk_watch_loop, daemon=True).start()
+    _sup_heartbeat.touch_heartbeat("deck_server.py")
     print(f"DECK SERVER LISTENING ON {bind_host}:{bind_port}", flush=True)
     BoundedThreadingHTTPServer((bind_host, bind_port), H).serve_forever()

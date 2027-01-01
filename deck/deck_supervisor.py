@@ -4,8 +4,12 @@
 # trust checks (zero steady-state shell forks).
 # Verifies REAL interpreter processes via /proc/*/cmdline so boot sh -c
 # wrappers can never mask a dead daemon (v1 sh bug, live-verified 2026-11-28).
-import json, math, os, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, time
-import urllib.request
+import math, os, shutil, signal, stat, subprocess, sys, tempfile, time
+
+_DECK_DIR = os.path.dirname(os.path.abspath(__file__))
+if _DECK_DIR not in sys.path:
+    sys.path.insert(0, _DECK_DIR)
+import heartbeat  # noqa: E402
 
 DECK = os.environ.get("DECK_DIR", "/root/deck")
 LOG_DIR = os.environ.get("DECK_LOG_DIR", os.path.join(DECK, "logs"))
@@ -16,23 +20,6 @@ LOG_MAX_BACKUPS = int(os.environ.get("DECK_LOG_MAX_BACKUPS", "3"))
 LOG_ROTATE_LOCK_STALE_SECS = int(os.environ.get("LOG_ROTATE_LOCK_STALE_SECS", "30"))
 LOG_ROTATE_LOCK_WAIT_SECS = float(os.environ.get("LOG_ROTATE_LOCK_WAIT_SECS", "5"))
 EXPECTED_UID = int(os.environ.get("DECK_EXPECTED_UID", "0"))
-
-SNTP_DEFAULT_HOST = "129.6.1.1"
-SNTP_DEFAULT_PORT = 123
-SNTP_DEFAULT_TIMEOUT = 2.0
-_NTP_EPOCH_OFFSET = 2208988800
-
-
-def _parse_sntp_port(raw, default=SNTP_DEFAULT_PORT):
-    if raw is None:
-        return default
-    try:
-        port = int(str(raw).strip())
-    except (TypeError, ValueError):
-        return default
-    if 1 <= port <= 65535:
-        return port
-    return default
 
 
 def _parse_positive_timeout(raw, default):
@@ -47,14 +34,67 @@ def _parse_positive_timeout(raw, default):
     return default
 
 
-def _parse_sntp_timeout(raw, default=SNTP_DEFAULT_TIMEOUT):
-    return _parse_positive_timeout(raw, default=default)
+def _parse_nonneg_float(raw, default):
+    if raw is None:
+        return default
+    try:
+        val = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+    if math.isfinite(val) and val >= 0:
+        return val
+    return default
 
 
-SNTP_HOST = os.environ.get("DECK_SNTP_HOST", SNTP_DEFAULT_HOST).strip()
-SNTP_PORT = _parse_sntp_port(os.environ.get("DECK_SNTP_PORT"), default=SNTP_DEFAULT_PORT)
-SNTP_TIMEOUT = _parse_sntp_timeout(
-    os.environ.get("DECK_SNTP_TIMEOUT"), default=SNTP_DEFAULT_TIMEOUT
+def _parse_positive_int(raw, default):
+    if raw is None:
+        return default
+    try:
+        val = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+    if val > 0:
+        return val
+    return default
+
+
+HEALTH_HEALTHY = "HEALTHY"
+HEALTH_RETRYING = "RETRYING"
+HEALTH_DEGRADED = "DEGRADED"
+HEALTH_HUNG = "HUNG"
+_HEALTH_SEVERITY = {
+    HEALTH_HEALTHY: 0,
+    HEALTH_RETRYING: 1,
+    HEALTH_DEGRADED: 2,
+    HEALTH_HUNG: 3,
+}
+
+BACKOFF_BASE = _parse_nonneg_float(os.environ.get("DECK_SUP_BACKOFF_BASE"), default=20.0)
+BACKOFF_MAX = _parse_positive_timeout(os.environ.get("DECK_SUP_BACKOFF_MAX"), default=300.0)
+DEGRADED_THRESHOLD = _parse_positive_int(
+    os.environ.get("DECK_SUP_DEGRADED_THRESHOLD"), default=3
+)
+HUNG_THRESHOLD = _parse_positive_int(
+    os.environ.get("DECK_SUP_HUNG_THRESHOLD"), default=6
+)
+HEARTBEAT_DIR = heartbeat.get_heartbeat_dir()
+HEARTBEAT_STALE_SECS = _parse_positive_timeout(
+    os.environ.get("DECK_HEARTBEAT_STALE_SECS"), default=120.0
+)
+HEARTBEAT_GRACE_SECS = _parse_nonneg_float(
+    os.environ.get("DECK_HEARTBEAT_GRACE_SECS"), default=60.0
+)
+HEARTBEAT_KILL_WAIT = _parse_nonneg_float(
+    os.environ.get("DECK_HEARTBEAT_KILL_WAIT"), default=2.0
+)
+DAEMON_HEARTBEAT_STALE_SECS = {
+    "lte_decode.py": 240.0,
+    "gnss_log.py": 720.0,
+    "scout_ingest.py": 240.0,
+    "usb_pull.py": 180.0,
+}
+HEALTH_FILE = os.environ.get(
+    "DECK_SUPERVISOR_HEALTH_FILE", os.path.join(DECK, "supervisor-health.state")
 )
 
 PYTHON_BIN = "/usr/bin/python3"
@@ -106,6 +146,7 @@ CORE_DAEMON_REL = (
     "gnss_log.py",
     "scout_ingest.py",
     "talk_ptt.py",
+    "deck_maintenance.py",
 )
 
 SHED_DAEMON_REL = (
@@ -860,94 +901,13 @@ def _log(msg):
     write_log("[SUP] %s" % msg, expected_uid=EXPECTED_UID)
 
 
-def sntp(log_fn=None):
-    """Best-effort clock discipline: correct system time if >2s off."""
-    def emit(msg):
-        if log_fn is None:
-            _log(msg)
-        else:
-            log_fn("[SUP] %s" % msg)
-
-    host = os.environ.get("DECK_SNTP_HOST", SNTP_HOST).strip()
-    if not host:
-        return False
-    port = _parse_sntp_port(os.environ.get("DECK_SNTP_PORT"), default=SNTP_PORT)
-    timeout = _parse_sntp_timeout(
-        os.environ.get("DECK_SNTP_TIMEOUT"), default=SNTP_TIMEOUT
-    )
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.settimeout(timeout)
-            s.sendto(b"\x1b" + 47 * b"\0", (host, port))
-            d = s.recv(1024)
-        if len(d) < 48:
-            emit("NTP sync error: truncated packet (%d bytes)" % len(d))
-            return False
-        if d[1] == 0:
-            emit("NTP sync error: invalid stratum 0")
-            return False
-        t = struct.unpack("!I", d[40:44])[0] - _NTP_EPOCH_OFFSET
-        if t <= 0:
-            emit("NTP sync error: invalid transmit timestamp (%d)" % t)
-            return False
-        if abs(t - time.time()) > 2:
-            rc = subprocess.call(["/bin/date", "-u", "-s", "@%d" % int(t)])
-            if rc == 0:
-                emit("NTP step to %d" % int(t))
-            else:
-                emit("NTP step failed: /bin/date exited %d" % rc)
-                return False
-        return True
-    except Exception as exc:
-        emit("NTP sync error: %s" % exc)
-        return False
-
-
-def _read_deck_token():
-    tok = os.environ.get("DECK_AUTH_TOKEN", "").strip()
-    if tok:
-        return tok
-    tf = os.environ.get("DECK_TOKEN_FILE", os.path.join(DECK, "deck_token"))
-    try:
-        with open(tf, "r") as fh:
-            return fh.read().strip()
-    except Exception:
-        return ""
-
-
-def daily_export():
-    try:
-        headers = {"Content-Type": "application/json"}
-        tok = _read_deck_token()
-        if tok:
-            headers["Authorization"] = "Bearer " + tok
-        req = urllib.request.Request(
-            "http://127.0.0.1:8400/api/action",
-            data=b'{"action":"export"}',
-            headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            raw = resp.read()
-        data = json.loads(raw.decode("utf-8", "replace"))
-        if isinstance(data, dict) and data.get("ok") is True:
-            errors = data.get("errors")
-            if errors or data.get("complete") is False:
-                _log("daily_export partial errors: %s" % json.dumps(errors or {})[:200])
-                return False
-            return True
-        _log("daily_export failed: %s" % raw.decode("utf-8", "replace")[:200])
-        return False
-    except Exception as e:
-        _log("daily_export error: %s" % e)
-        return False
-
-
-last_sntp = 0.0
-last_export_day = None
-last_export_attempt = None
-EXPORT_RETRY_COOLDOWN = 60.0
 DAEMONS = [os.path.join(DECK, rel) for rel in CORE_DAEMON_REL]
 _REFUSAL_STATE = {}
 _BATTERY_SHED_STATE = {"shed_ui": False, "shed_daemons": False}
+_HEALTH_STATE = {}
+_HEALTH_STATE_BY_DECK = {}
+_CHILDREN = {}
+_LAST_HEALTH_DIGEST = {}
 
 
 def read_battery_capacity(path=None):
@@ -1122,11 +1082,11 @@ def _run_android_cmd(cmd, timeout=None, env=None, max_stderr=ANDROID_CMD_MAX_STD
                 pass
 
 
-def _spawn_daemon(cmd, log_path, kmsg_path, expected_uid):
+def _spawn_daemon(cmd, log_path, kmsg_path, expected_uid, children=None):
     lf = open_daemon_log(log_path=log_path, kmsg_path=kmsg_path, expected_uid=expected_uid)
     try:
         out = lf if lf is not None else subprocess.DEVNULL
-        return subprocess.Popen(
+        proc = subprocess.Popen(
             cmd,
             stdout=out,
             stderr=out,
@@ -1136,20 +1096,346 @@ def _spawn_daemon(cmd, log_path, kmsg_path, expected_uid):
     finally:
         if lf is not None:
             lf.close()
+    tracked = _CHILDREN if children is None else children
+    if getattr(proc, "pid", None) is not None:
+        tracked[proc.pid] = proc
+    return proc
 
 
-def maybe_daily_export(now=None):
-    global last_export_day, last_export_attempt
-    if now is None:
-        now = time.time()
-    day = time.strftime("%Y%m%d")
-    if time.strftime("%H%M") < "0010" and last_export_day != day:
-        if last_export_attempt is None or (now - last_export_attempt) >= EXPORT_RETRY_COOLDOWN:
-            last_export_attempt = now
-            if daily_export():
-                last_export_day = day
-                return True
-    return False
+def _decode_wait_status(status):
+    if hasattr(os, "waitstatus_to_exitcode"):
+        try:
+            return os.waitstatus_to_exitcode(status)
+        except ValueError:
+            pass
+    if os.WIFEXITED(status):
+        return os.WEXITSTATUS(status)
+    if os.WIFSIGNALED(status):
+        return -os.WTERMSIG(status)
+    return status
+
+
+def reap_children(children=None):
+    """Reap exited child processes via tracked Popen handles and os.waitpid(-1, os.WNOHANG)."""
+    tracked = _CHILDREN if children is None else children
+    reaped = []
+
+    for pid, proc in list(tracked.items()):
+        try:
+            rc = proc.poll()
+        except Exception:
+            rc = None
+        if rc is not None:
+            tracked.pop(pid, None)
+            reaped.append((pid, rc))
+
+    while True:
+        try:
+            pid, status = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            break
+        except OSError:
+            break
+        if pid <= 0:
+            break
+        tracked.pop(pid, None)
+        reaped.append((pid, _decode_wait_status(status)))
+
+    return reaped
+
+
+def _get_target_health(health_state, key):
+    return health_state.setdefault(
+        key,
+        {
+            "status": HEALTH_HEALTHY,
+            "failures": 0,
+            "backoff_delay": 0.0,
+            "next_retry_at": 0.0,
+            "last_error": "none",
+            "pid": None,
+            "started_at": None,
+        },
+    )
+
+
+def _status_for_failures(failures, degraded_threshold, hung_threshold):
+    if failures <= 0:
+        return HEALTH_HEALTHY
+    if failures >= hung_threshold:
+        return HEALTH_HUNG
+    if failures >= degraded_threshold:
+        return HEALTH_DEGRADED
+    return HEALTH_RETRYING
+
+
+def _can_attempt_target(entry, now):
+    return now >= float(entry.get("next_retry_at", 0.0))
+
+
+def _record_target_healthy(key, entry, log_fn):
+    prev_status = entry.get("status", HEALTH_HEALTHY)
+    prev_failures = entry.get("failures", 0)
+    entry["status"] = HEALTH_HEALTHY
+    entry["failures"] = 0
+    entry["backoff_delay"] = 0.0
+    entry["next_retry_at"] = 0.0
+    entry["last_error"] = "none"
+    if prev_status != HEALTH_HEALTHY or prev_failures > 0:
+        log_fn("[SUP] health %s %s->HEALTHY failures=0" % (key, prev_status))
+
+
+def _record_target_failure(
+    key,
+    entry,
+    now,
+    reason,
+    backoff_base,
+    backoff_max,
+    degraded_threshold,
+    hung_threshold,
+    log_fn,
+):
+    prev_status = entry.get("status", HEALTH_HEALTHY)
+    failures = int(entry.get("failures", 0)) + 1
+    if backoff_base <= 0:
+        delay = 0.0
+    else:
+        delay = min(float(backoff_max), float(backoff_base) * (2 ** (failures - 1)))
+    next_status = _status_for_failures(failures, degraded_threshold, hung_threshold)
+    clean_reason = " ".join(str(reason or "unknown").split()) or "unknown"
+    entry["status"] = next_status
+    entry["failures"] = failures
+    entry["backoff_delay"] = delay
+    entry["next_retry_at"] = float(now) + delay
+    entry["last_error"] = clean_reason
+    if next_status != prev_status:
+        log_fn(
+            "[SUP] health %s %s->%s failures=%d backoff=%.0fs reason=%s"
+            % (key, prev_status, next_status, failures, delay, clean_reason)
+        )
+
+
+def _health_target_label(key):
+    base = os.path.basename(str(key or "").strip()) or str(key)
+    cleaned = "".join(ch if (ch.isalnum() or ch in "._-") else "_" for ch in base)
+    return cleaned or "target"
+
+
+def _summarize_health(health_state):
+    overall_status = HEALTH_HEALTHY
+    max_failures = 0
+    last_error = "none"
+    target_lines = []
+    for key in sorted(health_state):
+        entry = health_state[key]
+        status = entry.get("status", HEALTH_HEALTHY)
+        failures = int(entry.get("failures", 0))
+        backoff = float(entry.get("backoff_delay", 0.0))
+        reason = " ".join(str(entry.get("last_error", "none")).split()) or "none"
+        if _HEALTH_SEVERITY.get(status, 0) > _HEALTH_SEVERITY.get(overall_status, 0):
+            overall_status = status
+            max_failures = failures
+            last_error = reason
+        elif status == overall_status and failures > max_failures:
+            max_failures = failures
+            if reason != "none":
+                last_error = reason
+        target_lines.append(
+            "target.%s=%s:%d:%ds:%s"
+            % (_health_target_label(key), status, failures, int(round(backoff)), reason)
+        )
+    return overall_status, max_failures, last_error, target_lines
+
+
+def write_supervisor_health(
+    health_state,
+    health_file=None,
+    expected_uid=0,
+    now=None,
+    kmsg_path=None,
+):
+    """Atomically persist supervisor health state matching boot/99-deck.sh trust and format."""
+    target = HEALTH_FILE if health_file is None else health_file
+    if not target:
+        return False
+
+    parent = os.path.dirname(os.path.abspath(target))
+    if parent:
+        if os.path.islink(parent):
+            kmsg_fallback(
+                "[SUP] REFUSED supervisor_health (%s): parent is symlink" % target,
+                kmsg_path=kmsg_path,
+            )
+            return False
+        if not os.path.exists(parent):
+            grandparent = os.path.dirname(parent)
+            if grandparent and grandparent != parent:
+                ok_gp, err_gp = verify_trusted_dir(grandparent, expected_uid=expected_uid)
+                if not ok_gp:
+                    kmsg_fallback(
+                        "[SUP] REFUSED supervisor_health (%s): %s" % (target, err_gp),
+                        kmsg_path=kmsg_path,
+                    )
+                    return False
+            try:
+                os.makedirs(parent, mode=0o700, exist_ok=True)
+                os.chmod(parent, 0o700)
+            except OSError as exc:
+                kmsg_fallback(
+                    "[SUP] ERROR supervisor_health mkdir %s: %s" % (parent, exc),
+                    kmsg_path=kmsg_path,
+                )
+                return False
+
+    ok_dir, err_dir = verify_trusted_dir(parent, expected_uid=expected_uid)
+    if not ok_dir:
+        kmsg_fallback(
+            "[SUP] REFUSED supervisor_health (%s): %s" % (target, err_dir),
+            kmsg_path=kmsg_path,
+        )
+        return False
+
+    ok_file, err_file = verify_trusted_log(target, expected_uid=expected_uid)
+    if not ok_file:
+        kmsg_fallback(
+            "[SUP] REFUSED supervisor_health (%s): %s" % (target, err_file),
+            kmsg_path=kmsg_path,
+        )
+        return False
+
+    overall_status, max_failures, last_error, target_lines = _summarize_health(health_state)
+    ts = time.time() if now is None else float(now)
+    updated_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+    lines = [
+        "phase=supervisor",
+        "status=%s" % overall_status,
+        "consecutive_failures=%d" % max_failures,
+        "last_error=%s" % last_error,
+        "updated_utc=%s" % updated_utc,
+    ] + target_lines
+    payload = ("\n".join(lines) + "\n").encode("utf-8")
+
+    tmp_path = "%s.tmp.%d.%d" % (target, os.getpid(), time.monotonic_ns())
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    fd = -1
+    try:
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o600)
+        os.fchmod(fd, 0o600)
+        view = memoryview(payload)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("short write on supervisor health temp file")
+            written += n
+        try:
+            os.fsync(fd)
+        except OSError:
+            pass
+        os.close(fd)
+        fd = -1
+        os.replace(tmp_path, target)
+        return True
+    except OSError as exc:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            if not os.path.islink(tmp_path) and os.path.lexists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        kmsg_fallback(
+            "[SUP] ERROR failed to write supervisor_health %s: %s" % (target, exc),
+            kmsg_path=kmsg_path,
+        )
+        return False
+
+
+def _terminate_hung_pids(pids, kill_wait=0.0):
+    """Send SIGTERM (and SIGKILL after kill_wait if still alive) to hung daemon PIDs."""
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            pass
+    if kill_wait and kill_wait > 0:
+        time.sleep(kill_wait)
+        for pid in pids:
+            if _pid_is_alive(pid) is True:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except OSError:
+                    pass
+
+
+def _daemon_stale_threshold(path, base_deck, override_stale_secs):
+    if override_stale_secs is not None:
+        return float(override_stale_secs)
+    try:
+        rel = os.path.relpath(path, base_deck).replace(os.sep, "/")
+    except ValueError:
+        rel = os.path.basename(path)
+    return float(DAEMON_HEARTBEAT_STALE_SECS.get(rel, HEARTBEAT_STALE_SECS))
+
+
+def check_daemon_liveness(
+    path,
+    pids,
+    hb_dir,
+    now,
+    entry,
+    expected_uid,
+    stale_secs,
+    grace_secs,
+    hb_dir_trusted=True,
+):
+    """Verify daemon liveness via /proc PIDs + heartbeat freshness with startup grace period.
+
+    Returns (state, reason) where state is one of:
+      'healthy' — alive with fresh heartbeat
+      'grace'   — alive and within startup grace period
+      'stale'   — alive in /proc but heartbeat stale or missing past grace period
+      'dead'    — not present in /proc
+    """
+    if not pids:
+        return "dead", "process not running"
+
+    live_pid = pids[0]
+    if entry.get("pid") != live_pid or entry.get("started_at") is None:
+        entry["pid"] = live_pid
+        entry["started_at"] = float(now)
+
+    if not hb_dir_trusted:
+        return "grace", ""
+
+    hb_data, hb_err = heartbeat.read_heartbeat(path, hb_dir=hb_dir, expected_uid=expected_uid)
+    elapsed_since_start = float(now) - float(entry["started_at"])
+
+    if hb_data is not None and hb_data.get("pid") in pids:
+        age = float(now) - float(hb_data["ts"])
+        if age <= float(stale_secs):
+            return "healthy", ""
+        if elapsed_since_start < float(grace_secs):
+            return "grace", ""
+        return "stale", "stale heartbeat (age=%.1fs > %.1fs)" % (age, float(stale_secs))
+
+    if elapsed_since_start < float(grace_secs):
+        return "grace", ""
+    if hb_data is not None:
+        return "stale", "stale heartbeat pid mismatch (hb_pid=%s live_pids=%s)" % (
+            hb_data.get("pid"),
+            pids,
+        )
+    return "stale", "missing heartbeat after %.1fs grace (%s)" % (float(grace_secs), hb_err)
 
 
 def _evaluate_battery_shedding(
@@ -1243,15 +1529,55 @@ def run_cycle(
     enable_sensor_daemon=None,
     input_devices_path=None,
     input_dev_dir=None,
+    health_state=None,
+    health_file=None,
+    heartbeat_dir=None,
+    heartbeat_stale_secs=None,
+    heartbeat_grace_secs=None,
+    heartbeat_kill_wait=0.0,
+    backoff_base=None,
+    backoff_max=None,
+    degraded_threshold=None,
+    hung_threshold=None,
+    children=None,
 ):
-    """Execute one supervision cycle using a single /proc snapshot and in-process trust checks."""
-    global last_sntp
+    """Execute one local-only supervision cycle with child reaping, heartbeat checks,
+    per-target exponential backoff, and atomic health state persistence."""
+    del run_periodic  # periodic jobs are delegated to deck_maintenance.py
 
+    ts = time.time() if now is None else float(now)
     base_deck = DECK if deck_dir is None else deck_dir
     target_log = LOG if log_path is None else log_path
     uid = EXPECTED_UID if expected_uid is None else expected_uid
     state = _REFUSAL_STATE if refusal_state is None else refusal_state
     bstate = _BATTERY_SHED_STATE if shed_state is None else shed_state
+    if health_state is not None:
+        hstate = health_state
+    elif deck_dir is not None:
+        hstate = _HEALTH_STATE_BY_DECK.setdefault(os.path.normpath(base_deck), {})
+    else:
+        hstate = _HEALTH_STATE
+    child_map = _CHILDREN if children is None else children
+
+    b_base = BACKOFF_BASE if backoff_base is None else float(backoff_base)
+    b_max = BACKOFF_MAX if backoff_max is None else float(backoff_max)
+    deg_thresh = DEGRADED_THRESHOLD if degraded_threshold is None else int(degraded_threshold)
+    hung_thresh = HUNG_THRESHOLD if hung_threshold is None else int(hung_threshold)
+    grace_secs = HEARTBEAT_GRACE_SECS if heartbeat_grace_secs is None else float(heartbeat_grace_secs)
+
+    if heartbeat_dir is not None:
+        hb_dir = heartbeat_dir
+    elif deck_dir is not None:
+        hb_dir = os.path.join(base_deck, ".heartbeats")
+    else:
+        hb_dir = HEARTBEAT_DIR
+
+    if health_file is not None:
+        target_health_file = health_file
+    elif deck_dir is not None:
+        target_health_file = os.path.join(base_deck, "supervisor-health.state")
+    else:
+        target_health_file = HEALTH_FILE
 
     if daemons is None:
         daemon_list = (
@@ -1265,12 +1591,24 @@ def run_cycle(
     def log_line(msg):
         write_log(msg, log_path=target_log, kmsg_path=kmsg_path, expected_uid=uid)
 
+    # Reap any exited child processes before taking the /proc snapshot.
+    reap_children(children=child_map)
+
     ok_log, _log_err = verify_trusted_log(target_log, expected_uid=uid)
     if ok_log:
         try:
             rotate_log(target_log)
         except OSError:
             pass
+
+    # Ensure/verify trusted heartbeat directory (fail closed on untrusted dir).
+    hb_ok, hb_dir_err, resolved_hb_dir = heartbeat.ensure_heartbeat_dir(
+        hb_dir=hb_dir, expected_uid=uid
+    )
+    if not hb_ok:
+        _record_refusal("heartbeat_dir", hb_dir, hb_dir_err, state, log_line)
+    else:
+        _clear_refusal("heartbeat_dir", state)
 
     snapshot = snapshot_proc(proc_root)
 
@@ -1287,23 +1625,88 @@ def run_cycle(
         os.path.normpath(os.path.join(base_deck, rel)) for rel in SHED_DAEMON_REL
     }
 
-    # 1. Core Python daemons
+    # 1. Core Python daemons (including deck_maintenance.py)
     for path in daemon_list:
+        entry = _get_target_health(hstate, path)
         if bstate.get("shed_daemons") and os.path.normpath(path) in shed_daemon_paths:
             continue
-        if is_python_daemon_alive(path, snapshot):
+        pids = find_python_daemon_pids(path, snapshot)
+        stale_limit = _daemon_stale_threshold(path, base_deck, heartbeat_stale_secs)
+        live_state, live_reason = check_daemon_liveness(
+            path=path,
+            pids=pids,
+            hb_dir=resolved_hb_dir,
+            now=ts,
+            entry=entry,
+            expected_uid=uid,
+            stale_secs=stale_limit,
+            grace_secs=grace_secs,
+            hb_dir_trusted=hb_ok,
+        )
+        if live_state == "healthy":
+            _clear_refusal(path, state)
+            _record_target_healthy(path, entry, log_line)
+            continue
+        if live_state == "grace":
             _clear_refusal(path, state)
             continue
+
+        if live_state == "stale":
+            log_line("[SUP] hung %s pid=%s: %s" % (path, pids, live_reason))
+            _terminate_hung_pids(pids, kill_wait=heartbeat_kill_wait)
+            entry["pid"] = None
+            entry["started_at"] = None
+            can_launch = _can_attempt_target(entry, ts)
+            _record_target_failure(
+                path, entry, ts, live_reason, b_base, b_max, deg_thresh, hung_thresh, log_line
+            )
+            if not can_launch:
+                continue
+        else:
+            entry["pid"] = None
+            entry["started_at"] = None
+            if not _can_attempt_target(entry, ts):
+                continue
+
         ok, err = verify_trusted_script(path, expected_uid=uid)
         if not ok:
             _record_refusal(path, path, err, state, log_line)
+            if live_state != "stale":
+                _record_target_failure(
+                    path, entry, ts, err, 0.0, b_max, deg_thresh, hung_thresh, log_line
+                )
             continue
         try:
-            p = _spawn_daemon([PYTHON_BIN, "-u", path], target_log, kmsg_path, uid)
+            p = _spawn_daemon(
+                [PYTHON_BIN, "-u", path],
+                target_log,
+                kmsg_path,
+                uid,
+                children=child_map,
+            )
         except OSError as exc:
-            _record_refusal(path, path, "spawn failed: %s" % exc, state, log_line)
+            err_msg = "spawn failed: %s" % exc
+            _record_refusal(path, path, err_msg, state, log_line)
+            if live_state != "stale":
+                _record_target_failure(
+                    path, entry, ts, err_msg, b_base, b_max, deg_thresh, hung_thresh, log_line
+                )
             continue
         _clear_refusal(path, state)
+        entry["pid"] = p.pid
+        entry["started_at"] = ts
+        if live_state != "stale":
+            _record_target_failure(
+                path,
+                entry,
+                ts,
+                "restarted pid=%d" % p.pid,
+                b_base,
+                b_max,
+                deg_thresh,
+                hung_thresh,
+                log_line,
+            )
         log_line("[SUP] relaunched %s pid=%d" % (path, p.pid))
 
     # 2. Optional capability-gated sensor daemon (sensor_daemon.py)
@@ -1316,22 +1719,48 @@ def run_cycle(
         input_dev_dir=input_dev_dir,
     )
     if sensor_enabled:
+        sensor_entry = _get_target_health(hstate, "sensor_daemon")
         if bstate.get("shed_daemons") and os.path.normpath(sensor_script) in shed_daemon_paths:
             _clear_refusal("sensor_daemon", state)
         elif is_python_daemon_alive(sensor_script, snapshot):
             _clear_refusal("sensor_daemon", state)
-        else:
+            _record_target_healthy("sensor_daemon", sensor_entry, log_line)
+        elif _can_attempt_target(sensor_entry, ts):
             ok, err = verify_trusted_script(sensor_script, expected_uid=uid)
             if ok:
                 try:
-                    p = _spawn_daemon([PYTHON_BIN, "-u", sensor_script], target_log, kmsg_path, uid)
+                    p = _spawn_daemon(
+                        [PYTHON_BIN, "-u", sensor_script],
+                        target_log,
+                        kmsg_path,
+                        uid,
+                        children=child_map,
+                    )
                 except OSError as exc:
-                    _record_refusal("sensor_daemon", sensor_script, "spawn failed: %s" % exc, state, log_line)
+                    err_msg = "spawn failed: %s" % exc
+                    _record_refusal("sensor_daemon", sensor_script, err_msg, state, log_line)
+                    _record_target_failure(
+                        "sensor_daemon", sensor_entry, ts, err_msg, b_base, b_max, deg_thresh, hung_thresh, log_line
+                    )
                 else:
                     _clear_refusal("sensor_daemon", state)
+                    _record_target_failure(
+                        "sensor_daemon",
+                        sensor_entry,
+                        ts,
+                        "restarted pid=%d" % p.pid,
+                        b_base,
+                        b_max,
+                        deg_thresh,
+                        hung_thresh,
+                        log_line,
+                    )
                     log_line("[SUP] relaunched %s pid=%d" % (sensor_script, p.pid))
             else:
                 _record_refusal("sensor_daemon", sensor_script, err, state, log_line)
+                _record_target_failure(
+                    "sensor_daemon", sensor_entry, ts, err, 0.0, b_max, deg_thresh, hung_thresh, log_line
+                )
     else:
         _record_refusal("sensor_daemon", sensor_script, sensor_skip_reason, state, log_line)
 
@@ -1344,46 +1773,97 @@ def run_cycle(
     lab_opted_in = env_opt_in or verify_trusted_script(lab_flag, expected_uid=uid)[0]
     if lab_opted_in:
         lab_script = os.path.join(base_deck, "lab", "wifi_motion_lab.py")
+        lab_entry = _get_target_health(hstate, "wifi_motion_lab")
         if bstate.get("shed_daemons") and os.path.normpath(lab_script) in shed_daemon_paths:
             _clear_refusal("wifi_motion_lab", state)
         elif is_python_daemon_alive(lab_script, snapshot):
             _clear_refusal("wifi_motion_lab", state)
-        else:
+            _record_target_healthy("wifi_motion_lab", lab_entry, log_line)
+        elif _can_attempt_target(lab_entry, ts):
             ok, err = check_wifi_motion_lab_target(lab_script, expected_uid=uid)
             if ok:
                 lab_cmd = [PYTHON_BIN, "-u", lab_script]
                 if os.environ.get("DECK_WIFI_MOTION_LAB_LOG_SAMPLES", "0") != "1":
                     lab_cmd.append("--transitions-only")
                 try:
-                    p = _spawn_daemon(lab_cmd, target_log, kmsg_path, uid)
+                    p = _spawn_daemon(
+                        lab_cmd,
+                        target_log,
+                        kmsg_path,
+                        uid,
+                        children=child_map,
+                    )
                 except OSError as exc:
-                    _record_refusal("wifi_motion_lab", lab_script, "spawn failed: %s" % exc, state, log_line)
+                    err_msg = "spawn failed: %s" % exc
+                    _record_refusal("wifi_motion_lab", lab_script, err_msg, state, log_line)
+                    _record_target_failure(
+                        "wifi_motion_lab", lab_entry, ts, err_msg, b_base, b_max, deg_thresh, hung_thresh, log_line
+                    )
                 else:
                     _clear_refusal("wifi_motion_lab", state)
+                    _record_target_failure(
+                        "wifi_motion_lab",
+                        lab_entry,
+                        ts,
+                        "restarted pid=%d" % p.pid,
+                        b_base,
+                        b_max,
+                        deg_thresh,
+                        hung_thresh,
+                        log_line,
+                    )
                     log_line("[SUP] relaunched %s pid=%d" % (lab_script, p.pid))
             else:
                 _record_refusal("wifi_motion_lab", lab_script, err, state, log_line)
+                _record_target_failure(
+                    "wifi_motion_lab", lab_entry, ts, err, 0.0, b_max, deg_thresh, hung_thresh, log_line
+                )
     else:
         _clear_refusal("wifi_motion_lab", state)
 
-    # 3. Optional BLE presence daemon (ble_poll.sh)
+    # 4. Optional BLE presence daemon (ble_poll.sh)
     ble_script = os.path.join(base_deck, "ble_poll.sh")
+    ble_entry = _get_target_health(hstate, "ble_poll")
     if is_shell_daemon_alive(ble_script, snapshot):
         _clear_refusal("ble_poll", state)
+        _record_target_healthy("ble_poll", ble_entry, log_line)
     else:
         ok, err = check_ble_poll_target(ble_script, legacy_ble=legacy_ble, expected_uid=uid)
         if ok:
-            try:
-                p = _spawn_daemon([SH_BIN, ble_script], target_log, kmsg_path, uid)
-            except OSError as exc:
-                _record_refusal("ble_poll", ble_script, "spawn failed: %s" % exc, state, log_line)
-            else:
-                _clear_refusal("ble_poll", state)
-                log_line("[SUP] relaunched ble_poll pid=%d" % p.pid)
+            if _can_attempt_target(ble_entry, ts):
+                try:
+                    p = _spawn_daemon(
+                        [SH_BIN, ble_script],
+                        target_log,
+                        kmsg_path,
+                        uid,
+                        children=child_map,
+                    )
+                except OSError as exc:
+                    err_msg = "spawn failed: %s" % exc
+                    _record_refusal("ble_poll", ble_script, err_msg, state, log_line)
+                    _record_target_failure(
+                        "ble_poll", ble_entry, ts, err_msg, b_base, b_max, deg_thresh, hung_thresh, log_line
+                    )
+                else:
+                    _clear_refusal("ble_poll", state)
+                    _record_target_failure(
+                        "ble_poll",
+                        ble_entry,
+                        ts,
+                        "restarted pid=%d" % p.pid,
+                        b_base,
+                        b_max,
+                        deg_thresh,
+                        hung_thresh,
+                        log_line,
+                    )
+                    log_line("[SUP] relaunched ble_poll pid=%d" % p.pid)
         else:
             _record_refusal("ble_poll", ble_script, err, state, log_line)
 
-    # 4. Android kiosk app (com.local.deckkiosk)
+    # 5. Android kiosk app (com.local.deckkiosk)
+    kiosk_entry = _get_target_health(hstate, "kiosk")
     suppress_kiosk = bstate.get("shed_ui") or (
         battery_cap is not None and battery_cap < BATTERY_SHED_UI_PCT
     )
@@ -1391,30 +1871,41 @@ def run_cycle(
         _clear_refusal("kiosk", state)
     elif is_kiosk_alive(KIOSK_PKG, snapshot):
         _clear_refusal("kiosk", state)
-    else:
+        _record_target_healthy("kiosk", kiosk_entry, log_line)
+    elif _can_attempt_target(kiosk_entry, ts):
         ok, _rc, err_text = _run_android_cmd([AM_BIN, "start", "-n", KIOSK_ACTIVITY])
         if not ok:
+            reason = "kiosk launch failed: %s" % err_text
             _record_refusal(
                 "kiosk",
                 AM_BIN,
-                "kiosk launch failed: %s" % err_text,
+                reason,
                 state,
                 log_line,
             )
+            _record_target_failure(
+                "kiosk", kiosk_entry, ts, reason, b_base, b_max, deg_thresh, hung_thresh, log_line
+            )
         else:
             _clear_refusal("kiosk", state)
+            _record_target_healthy("kiosk", kiosk_entry, log_line)
             if kiosk_wait and kiosk_wait > 0:
                 time.sleep(kiosk_wait)
             kiosk_pid = find_kiosk_pid(KIOSK_PKG, snapshot_proc(proc_root)) or ""
             log_line("[SUP] kiosk check relaunch pid=%s" % kiosk_pid)
 
-    # 5. Periodic clock discipline and daily export
-    if run_periodic:
-        ts = time.time() if now is None else now
-        if ts - last_sntp > 1800:
-            last_sntp = ts
-            sntp(log_fn=log_line)
-        maybe_daily_export(ts)
+    # 6. Persist atomic supervisor health state on transition or initial write
+    if target_health_file:
+        digest = _summarize_health(hstate)
+        if _LAST_HEALTH_DIGEST.get(target_health_file) != digest or not os.path.exists(target_health_file):
+            if write_supervisor_health(
+                hstate,
+                health_file=target_health_file,
+                expected_uid=uid,
+                now=ts,
+                kmsg_path=kmsg_path,
+            ):
+                _LAST_HEALTH_DIGEST[target_health_file] = digest
 
 
 def main():

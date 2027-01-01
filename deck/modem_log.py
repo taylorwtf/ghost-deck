@@ -42,6 +42,7 @@ for _p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck"):
     if _p and _p not in sys.path:
         sys.path.insert(0, _p)
 import lte_decode  # production DLF walk: parse_ext, CH_NAMES, qc_ts — reused, not duplicated
+import heartbeat
 from state_io import RotatingJsonlWriter, atomic_write_json
 
 from lte_bands import LTE_BANDS, band_of, earfcn_mhz as mhz_of
@@ -498,6 +499,7 @@ def main():
                   % (os.getpid(), cycles, changes, len(state["cells_seen"])), flush=True)
             last_hb = time.time()
 
+        heartbeat.touch_heartbeat("modem_log.py")
         dt = time.time() - t0
         time.sleep(max(1.0, CADENCE_S - dt))
 

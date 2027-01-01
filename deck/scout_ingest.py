@@ -37,6 +37,7 @@ for _p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck"):
         sys.path.insert(0, _p)
 
 import gnss_log
+import heartbeat
 import trusted_io
 from state_io import RotatingJsonlWriter
 try:
@@ -1306,6 +1307,7 @@ def main():
                 )
                 last_hb = now_mono
 
+            heartbeat.touch_heartbeat("scout_ingest.py")
             if _STOP_REQUESTED:
                 break
             time.sleep(sleep_s)

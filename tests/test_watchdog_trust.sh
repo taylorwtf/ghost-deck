@@ -1301,5 +1301,68 @@ else
 fi
 rm -rf "$WD_OWN_LOCK" "$WD_DECOY_OWNER"
 
+# 18. deck_watchdog.sh launch_kiosk restores /system/bin in PATH and handles non-zero exit codes
+WD_KIOSK_DIR="$TMPDIR_ROOT/wd_kiosk"
+WD_KIOSK_DECK="$WD_KIOSK_DIR/deck"
+WD_KIOSK_LOG_DIR="$WD_KIOSK_DECK/logs"
+WD_KIOSK_LOG="$WD_KIOSK_LOG_DIR/deck.log"
+WD_SYS_BIN="$WD_KIOSK_DIR/sysbin"
+WD_KIOSK_MARKER="$WD_KIOSK_DIR/marker.txt"
+mkdir -p "$WD_KIOSK_LOG_DIR" "$WD_SYS_BIN"
+chmod 700 "$WD_KIOSK_DECK" "$WD_KIOSK_LOG_DIR"
+cat > "$WD_SYS_BIN/fake_app_process" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" > "$WD_KIOSK_MARKER"
+exit 0
+EOF
+chmod 755 "$WD_SYS_BIN/fake_app_process"
+cat > "$WD_SYS_BIN/am_ok" <<'EOF'
+#!/bin/sh
+exec fake_app_process "$@"
+EOF
+chmod 755 "$WD_SYS_BIN/am_ok"
+cat > "$WD_SYS_BIN/am_fail" <<'EOF'
+#!/bin/sh
+exit 127
+EOF
+chmod 755 "$WD_SYS_BIN/am_fail"
+
+if env PATH="/usr/bin:/bin:/usr/sbin:/sbin" \
+   DECK="$WD_KIOSK_DECK" LOG_DIR="$WD_KIOSK_LOG_DIR" LOG="$WD_KIOSK_LOG" \
+   ANDROID_SYSTEM_BIN="$WD_SYS_BIN" AM_BIN="$WD_SYS_BIN/am_fail" KIOSK_WAIT=0 \
+   sh -c 'DECK_WATCHDOG_LIB_ONLY=1; . "$1"; launch_kiosk "$2"' _ "$REPO_ROOT/deck/deck_watchdog.sh" "$CURRENT_UID"; then
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: launch_kiosk should return non-zero on am exit 127\n' >&2
+else
+  PASS=$((PASS + 1))
+  printf 'PASS: launch_kiosk returns non-zero on am exit 127\n'
+fi
+if grep -q "kiosk launch failed (exit 127)" "$WD_KIOSK_LOG" && ! grep -q "kiosk check relaunch" "$WD_KIOSK_LOG"; then
+  PASS=$((PASS + 1))
+  printf 'PASS: launch_kiosk logs refusal without normal relaunch on non-zero exit\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: launch_kiosk log mismatch on non-zero exit\n' >&2
+fi
+
+if env PATH="/usr/bin:/bin:/usr/sbin:/sbin" \
+   DECK="$WD_KIOSK_DECK" LOG_DIR="$WD_KIOSK_LOG_DIR" LOG="$WD_KIOSK_LOG" \
+   ANDROID_SYSTEM_BIN="$WD_SYS_BIN" AM_BIN="$WD_SYS_BIN/am_ok" KIOSK_WAIT=0 \
+   sh -c 'DECK_WATCHDOG_LIB_ONLY=1; . "$1"; launch_kiosk "$2"' _ "$REPO_ROOT/deck/deck_watchdog.sh" "$CURRENT_UID"; then
+  PASS=$((PASS + 1))
+  printf 'PASS: launch_kiosk succeeds with ANDROID_SYSTEM_BIN restored on PATH\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: launch_kiosk failed when ANDROID_SYSTEM_BIN should be on PATH\n' >&2
+fi
+if grep -q "start -n com.local.deckkiosk/.MainActivity" "$WD_KIOSK_MARKER" && grep -q "kiosk check relaunch" "$WD_KIOSK_LOG"; then
+  PASS=$((PASS + 1))
+  printf 'PASS: launch_kiosk invoked am with PATH helper and logged relaunch\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: launch_kiosk did not invoke am helper or log relaunch\n' >&2
+fi
+rm -rf "$WD_KIOSK_DIR"
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

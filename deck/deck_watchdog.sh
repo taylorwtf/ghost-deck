@@ -11,6 +11,11 @@ LOG_ROTATE_LOCK_STALE_SECS="${LOG_ROTATE_LOCK_STALE_SECS:-30}"
 LOG_ROTATE_LOCK_WAIT_SECS="${LOG_ROTATE_LOCK_WAIT_SECS:-5}"
 INPUT_DEVICES="${INPUT_DEVICES:-/proc/bus/input/devices}"
 INPUT_DEV_DIR="${INPUT_DEV_DIR:-/dev/input}"
+AM_BIN="${AM_BIN:-/system/bin/am}"
+ANDROID_SYSTEM_BIN="${ANDROID_SYSTEM_BIN:-/system/bin}"
+KIOSK_PKG="${KIOSK_PKG:-com.local.deckkiosk}"
+KIOSK_ACTIVITY="${KIOSK_ACTIVITY:-com.local.deckkiosk/.MainActivity}"
+KIOSK_WAIT="${KIOSK_WAIT:-2}"
 FILES="deck_server rf_collector rf_watchdog lte/lte_watch lte_decode usb_pull modem_log gnss_log talk_ptt"
 TRUST_ERR=""
 
@@ -633,6 +638,31 @@ sensor_daemon_enabled() {
   has_evdev_sensors "$_devfile" "$_devdir"
 }
 
+_android_cmd_path() {
+  _acp_cur="${1:-${PATH:-}}"
+  case ":$_acp_cur:" in
+    *":$ANDROID_SYSTEM_BIN:"*) printf '%s\n' "$_acp_cur" ;;
+    "::") printf '%s\n' "$ANDROID_SYSTEM_BIN" ;;
+    *) printf '%s:%s\n' "$ANDROID_SYSTEM_BIN" "$_acp_cur" ;;
+  esac
+}
+
+launch_kiosk() {
+  _lk_uid="${1:-0}"
+  _lk_path=$(_android_cmd_path "${PATH:-}")
+  PATH="$_lk_path" "$AM_BIN" start -n "$KIOSK_ACTIVITY" >/dev/null 2>&1
+  _lk_rc=$?
+  if [ "$_lk_rc" -ne 0 ]; then
+    log_msg "[SUP] REFUSED $AM_BIN: kiosk launch failed (exit $_lk_rc)" "$_lk_uid"
+    return "$_lk_rc"
+  fi
+  if [ "${KIOSK_WAIT:-2}" -gt 0 ] 2>/dev/null; then
+    sleep "$KIOSK_WAIT"
+  fi
+  log_msg "[SUP] kiosk check relaunch pid=$(pgrep -f "$KIOSK_PKG" 2>/dev/null | head -n 1)" "$_lk_uid"
+  return 0
+}
+
 main_loop() {
   if ! prepare_log_dir; then
     kmsg_log "[SUP] WARNING: log dir $LOG_DIR untrusted: $TRUST_ERR"
@@ -689,10 +719,8 @@ main_loop() {
       fi
     fi
 
-    if ! pgrep -f com.local.deckkiosk >/dev/null 2>&1; then
-      /system/bin/am start -n com.local.deckkiosk/.MainActivity >/dev/null 2>&1
-      sleep 2
-      log_msg "[SUP] kiosk check relaunch pid=$(pgrep -f com.local.deckkiosk | head -1)"
+    if ! pgrep -f "$KIOSK_PKG" >/dev/null 2>&1; then
+      launch_kiosk 0 || true
     fi
     sleep 20
   done

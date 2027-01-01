@@ -13,7 +13,9 @@ DECK_DIR = os.path.join(REPO_ROOT, "deck")
 if DECK_DIR not in sys.path:
     sys.path.insert(0, DECK_DIR)
 
+import deck_maintenance  # noqa: E402
 import deck_supervisor  # noqa: E402
+import heartbeat  # noqa: E402
 
 
 def _make_fake_proc(root, procs):
@@ -681,25 +683,25 @@ class TestDeckSupervisorSNTPAndLogging(unittest.TestCase):
         sock = self._make_mock_socket(reply=self._build_ntp_packet(unix_ts=target_ts))
         logs = []
 
-        with mock.patch.object(deck_supervisor.socket, "socket", return_value=sock), \
-             mock.patch.object(deck_supervisor.time, "time", return_value=target_ts - 10), \
-             mock.patch.object(deck_supervisor.subprocess, "call", return_value=0) as m_call:
-            ok = deck_supervisor.sntp(log_fn=logs.append)
+        with mock.patch.object(deck_maintenance.socket, "socket", return_value=sock), \
+             mock.patch.object(deck_maintenance.time, "time", return_value=target_ts - 10), \
+             mock.patch.object(deck_maintenance.subprocess, "call", return_value=0) as m_call:
+            ok = deck_maintenance.sntp(log_fn=logs.append)
 
         self.assertTrue(ok)
         m_call.assert_called_once_with(["/bin/date", "-u", "-s", "@%d" % target_ts])
         sock.__exit__.assert_called_once()
-        self.assertEqual(logs, ["[SUP] NTP step to %d" % target_ts])
+        self.assertEqual(logs, ["[MAINT] NTP step to %d" % target_ts])
 
     def test_sntp_skips_clock_step_for_small_offset(self):
         target_ts = 1765000000
         sock = self._make_mock_socket(reply=self._build_ntp_packet(unix_ts=target_ts))
         logs = []
 
-        with mock.patch.object(deck_supervisor.socket, "socket", return_value=sock), \
-             mock.patch.object(deck_supervisor.time, "time", return_value=target_ts - 1.0), \
-             mock.patch.object(deck_supervisor.subprocess, "call") as m_call:
-            ok = deck_supervisor.sntp(log_fn=logs.append)
+        with mock.patch.object(deck_maintenance.socket, "socket", return_value=sock), \
+             mock.patch.object(deck_maintenance.time, "time", return_value=target_ts - 1.0), \
+             mock.patch.object(deck_maintenance.subprocess, "call") as m_call:
+            ok = deck_maintenance.sntp(log_fn=logs.append)
 
         self.assertTrue(ok)
         m_call.assert_not_called()
@@ -710,15 +712,15 @@ class TestDeckSupervisorSNTPAndLogging(unittest.TestCase):
         sock = self._make_mock_socket(reply=b"\x1c\x01" + b"\x00" * 30)
         logs = []
 
-        with mock.patch.object(deck_supervisor.socket, "socket", return_value=sock), \
-             mock.patch.object(deck_supervisor.subprocess, "call") as m_call:
-            ok = deck_supervisor.sntp(log_fn=logs.append)
+        with mock.patch.object(deck_maintenance.socket, "socket", return_value=sock), \
+             mock.patch.object(deck_maintenance.subprocess, "call") as m_call:
+            ok = deck_maintenance.sntp(log_fn=logs.append)
 
         self.assertFalse(ok)
         m_call.assert_not_called()
         sock.__exit__.assert_called_once()
         self.assertEqual(len(logs), 1)
-        self.assertIn("[SUP] NTP sync error: truncated packet", logs[0])
+        self.assertIn("[MAINT] NTP sync error: truncated packet", logs[0])
 
     def test_sntp_rejects_zero_stratum_kiss_of_death_and_closes_socket(self):
         sock = self._make_mock_socket(
@@ -726,29 +728,29 @@ class TestDeckSupervisorSNTPAndLogging(unittest.TestCase):
         )
         logs = []
 
-        with mock.patch.object(deck_supervisor.socket, "socket", return_value=sock), \
-             mock.patch.object(deck_supervisor.subprocess, "call") as m_call:
-            ok = deck_supervisor.sntp(log_fn=logs.append)
+        with mock.patch.object(deck_maintenance.socket, "socket", return_value=sock), \
+             mock.patch.object(deck_maintenance.subprocess, "call") as m_call:
+            ok = deck_maintenance.sntp(log_fn=logs.append)
 
         self.assertFalse(ok)
         m_call.assert_not_called()
         sock.__exit__.assert_called_once()
         self.assertEqual(len(logs), 1)
-        self.assertIn("[SUP] NTP sync error: invalid stratum 0", logs[0])
+        self.assertIn("[MAINT] NTP sync error: invalid stratum 0", logs[0])
 
     def test_sntp_logs_socket_timeout_and_closes_socket(self):
         sock = self._make_mock_socket(recv_side_effect=socket.timeout("timed out"))
         logs = []
 
-        with mock.patch.object(deck_supervisor.socket, "socket", return_value=sock), \
-             mock.patch.object(deck_supervisor.subprocess, "call") as m_call:
-            ok = deck_supervisor.sntp(log_fn=logs.append)
+        with mock.patch.object(deck_maintenance.socket, "socket", return_value=sock), \
+             mock.patch.object(deck_maintenance.subprocess, "call") as m_call:
+            ok = deck_maintenance.sntp(log_fn=logs.append)
 
         self.assertFalse(ok)
         m_call.assert_not_called()
         sock.__exit__.assert_called_once()
         self.assertEqual(len(logs), 1)
-        self.assertIn("[SUP] NTP sync error:", logs[0])
+        self.assertIn("[MAINT] NTP sync error:", logs[0])
         self.assertIn("timed out", logs[0])
 
     def test_sntp_logs_nonzero_date_exit_without_step_log(self):
@@ -756,19 +758,19 @@ class TestDeckSupervisorSNTPAndLogging(unittest.TestCase):
         sock = self._make_mock_socket(reply=self._build_ntp_packet(unix_ts=target_ts))
         logs = []
 
-        with mock.patch.object(deck_supervisor.socket, "socket", return_value=sock), \
-             mock.patch.object(deck_supervisor.time, "time", return_value=target_ts - 60), \
-             mock.patch.object(deck_supervisor.subprocess, "call", return_value=2):
-            ok = deck_supervisor.sntp(log_fn=logs.append)
+        with mock.patch.object(deck_maintenance.socket, "socket", return_value=sock), \
+             mock.patch.object(deck_maintenance.time, "time", return_value=target_ts - 60), \
+             mock.patch.object(deck_maintenance.subprocess, "call", return_value=2):
+            ok = deck_maintenance.sntp(log_fn=logs.append)
 
         self.assertFalse(ok)
         sock.__exit__.assert_called_once()
         self.assertEqual(len(logs), 1)
-        self.assertIn("[SUP] NTP step failed", logs[0])
+        self.assertIn("[MAINT] NTP step failed", logs[0])
         self.assertIn("2", logs[0])
         self.assertNotIn("NTP step to", logs[0])
 
-    def test_run_cycle_routes_sntp_logs_through_cycle_logger(self):
+    def test_run_cycle_performs_zero_network_calls_and_delegates_to_maintenance_worker(self):
         tmpdir = tempfile.TemporaryDirectory()
         self.addCleanup(tmpdir.cleanup)
         uid = os.getuid()
@@ -782,32 +784,45 @@ class TestDeckSupervisorSNTPAndLogging(unittest.TestCase):
         os.chmod(log_dir, 0o700)
         os.makedirs(proc_root, mode=0o700)
 
+        maint_script = os.path.join(deck, "deck_maintenance.py")
+        _make_script(maint_script, 0o700, content="#!/usr/bin/env python3\n")
+        self.assertIn("deck_maintenance.py", deck_supervisor.CORE_DAEMON_REL)
+        self.assertFalse(hasattr(deck_supervisor, "socket"))
+        self.assertFalse(hasattr(deck_supervisor, "urllib"))
+
         procs = {"500": [deck_supervisor.KIOSK_PKG]}
         _make_fake_proc(proc_root, procs)
 
-        sock = self._make_mock_socket(recv_side_effect=socket.timeout("sntp timeout"))
+        spawned = []
 
-        with mock.patch.object(deck_supervisor, "last_sntp", 0.0), \
-             mock.patch.object(deck_supervisor, "maybe_daily_export"), \
-             mock.patch.object(deck_supervisor.socket, "socket", return_value=sock):
+        def fake_popen(cmd, **kwargs):
+            spawned.append(cmd)
+            m = mock.MagicMock()
+            m.pid = 7777
+            m.poll.return_value = None
+            return m
+
+        with mock.patch("socket.socket", side_effect=AssertionError("unexpected socket call")), \
+             mock.patch("urllib.request.urlopen", side_effect=AssertionError("unexpected urlopen call")), \
+             mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen):
             deck_supervisor.run_cycle(
                 deck_dir=deck,
-                daemons=[],
+                daemons=[maint_script],
                 log_path=log_path,
                 kmsg_path=kmsg_path,
                 proc_root=proc_root,
                 expected_uid=uid,
                 legacy_ble=os.path.join(tmpdir.name, "no_legacy_ble.sh"),
                 refusal_state={},
+                health_state={},
+                children={},
                 now=2000.0,
                 run_periodic=True,
                 kiosk_wait=0,
                 enable_wifi_motion_lab=False,
             )
 
-        with open(log_path, "r", encoding="utf-8") as fh:
-            content = fh.read()
-        self.assertIn("[SUP] NTP sync error: sntp timeout", content)
+        self.assertEqual(spawned, [["/usr/bin/python3", "-u", maint_script]])
 
 
 class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
@@ -865,6 +880,8 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
         cap_path=None,
         log_path=None,
         enable_wifi_motion_lab=False,
+        now=None,
+        backoff_base=None,
     ):
         deck_supervisor.run_cycle(
             deck_dir=self.deck,
@@ -874,11 +891,13 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
             expected_uid=self.uid,
             legacy_ble=os.path.join(self.tmpdir.name, "no_legacy.sh"),
             refusal_state=refusal_state,
+            now=now,
             run_periodic=False,
             kiosk_wait=0,
             enable_wifi_motion_lab=enable_wifi_motion_lab,
             battery_capacity_path=self.cap_path if cap_path is None else cap_path,
             shed_state=shed_state,
+            backoff_base=backoff_base,
         )
 
     def test_boot_hook_removes_power_governor_and_sentinel_core(self):
@@ -1412,7 +1431,7 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
              mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen, \
              mock.patch.object(deck_supervisor.subprocess, "call", side_effect=fake_call_127):
             for _ in range(3):
-                self._run_once(refusal_state, shed_state)
+                self._run_once(refusal_state, shed_state, backoff_base=0.0)
 
         self.assertEqual(m_popen.call_count, 0)
         self.assertEqual(len(seen_paths), 3)
@@ -1433,7 +1452,7 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
         with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}, clear=False), \
              mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen, \
              mock.patch.object(deck_supervisor.subprocess, "call", return_value=0):
-            self._run_once(refusal_state, shed_state)
+            self._run_once(refusal_state, shed_state, backoff_base=0.0)
         self.assertNotIn("kiosk", refusal_state)
         with open(self.log_path, "r", encoding="utf-8") as fh:
             self.assertIn("kiosk check relaunch", fh.read())
@@ -1561,11 +1580,11 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
 
         with mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen), \
              mock.patch.object(deck_supervisor.subprocess, "call", side_effect=fake_call_timeout):
-            self._run_once(refusal_state, shed_state)
+            self._run_once(refusal_state, shed_state, backoff_base=0.0)
             # Subsequent cycles with deck_server running still time out on am start
             self._populate_procs(include_kiosk=False)
-            self._run_once(refusal_state, shed_state)
-            self._run_once(refusal_state, shed_state)
+            self._run_once(refusal_state, shed_state, backoff_base=0.0)
+            self._run_once(refusal_state, shed_state, backoff_base=0.0)
 
         self.assertEqual(
             spawned,
@@ -1591,7 +1610,7 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
         # Once am start succeeds, the kiosk refusal state clears
         with mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen, \
              mock.patch.object(deck_supervisor.subprocess, "call", return_value=0) as m_call:
-            self._run_once(refusal_state, shed_state)
+            self._run_once(refusal_state, shed_state, backoff_base=0.0)
         self.assertEqual(m_popen.call_count, 0)
         self.assertEqual(m_call.call_count, 1)
         self.assertNotIn("kiosk", refusal_state)
@@ -1885,7 +1904,23 @@ class TestDeckSupervisorSensorDaemon(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("DECK_ENABLE_SENSOR_DAEMON", None)
             with mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen):
-                self._run_once({})
+                deck_supervisor.run_cycle(
+                    deck_dir=self.deck,
+                    log_path=self.log_path,
+                    kmsg_path=self.kmsg_path,
+                    proc_root=self.proc_root,
+                    expected_uid=self.uid,
+                    legacy_ble=os.path.join(self.tmpdir.name, "no_legacy.sh"),
+                    refusal_state={},
+                    health_state={},
+                    run_periodic=False,
+                    kiosk_wait=0,
+                    enable_wifi_motion_lab=False,
+                    battery_capacity_path=self.cap_path,
+                    shed_state={},
+                    input_devices_path=self.input_devices,
+                    input_dev_dir=self.input_dev_dir,
+                )
         self.assertEqual(spawned, [["/usr/bin/python3", "-u", self.sensor_script]])
         os.unlink(flag_path)
 
@@ -1894,13 +1929,45 @@ class TestDeckSupervisorSensorDaemon(unittest.TestCase):
         os.chmod(self.sensor_script, 0o777)
         with mock.patch.dict(os.environ, {"DECK_ENABLE_SENSOR_DAEMON": "1"}), \
              mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen):
-            self._run_once({})
+            deck_supervisor.run_cycle(
+                deck_dir=self.deck,
+                log_path=self.log_path,
+                kmsg_path=self.kmsg_path,
+                proc_root=self.proc_root,
+                expected_uid=self.uid,
+                legacy_ble=os.path.join(self.tmpdir.name, "no_legacy.sh"),
+                refusal_state={},
+                health_state={},
+                run_periodic=False,
+                kiosk_wait=0,
+                enable_wifi_motion_lab=False,
+                battery_capacity_path=self.cap_path,
+                shed_state={},
+                input_devices_path=self.input_devices,
+                input_dev_dir=self.input_dev_dir,
+            )
         self.assertEqual(spawned, [])
         os.chmod(self.sensor_script, 0o700)
 
         with mock.patch.dict(os.environ, {"DECK_ENABLE_SENSOR_DAEMON": "1"}), \
              mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen):
-            self._run_once({})
+            deck_supervisor.run_cycle(
+                deck_dir=self.deck,
+                log_path=self.log_path,
+                kmsg_path=self.kmsg_path,
+                proc_root=self.proc_root,
+                expected_uid=self.uid,
+                legacy_ble=os.path.join(self.tmpdir.name, "no_legacy.sh"),
+                refusal_state={},
+                health_state={},
+                run_periodic=False,
+                kiosk_wait=0,
+                enable_wifi_motion_lab=False,
+                battery_capacity_path=self.cap_path,
+                shed_state={},
+                input_devices_path=self.input_devices,
+                input_dev_dir=self.input_dev_dir,
+            )
         self.assertEqual(spawned, [["/usr/bin/python3", "-u", self.sensor_script]])
 
         # 4. DECK_ENABLE_SENSOR_DAEMON=0 disables launch even when hardware sensors exist
@@ -1968,6 +2035,329 @@ class TestDeckSupervisorSensorDaemon(unittest.TestCase):
 
         self.assertFalse(shed_state["shed_daemons"])
         self.assertIn(["/usr/bin/python3", "-u", self.sensor_script], spawned)
+
+
+class TestDeckSupervisorDecouplingHeartbeatBackoffReaping(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.uid = os.getuid()
+        self.deck = os.path.join(self.tmpdir.name, "deck")
+        self.log_dir = os.path.join(self.deck, "logs")
+        self.log_path = os.path.join(self.log_dir, "deck.log")
+        self.kmsg_path = os.path.join(self.tmpdir.name, "kmsg")
+        self.proc_root = os.path.join(self.tmpdir.name, "proc")
+        self.hb_dir = os.path.join(self.tmpdir.name, "heartbeats")
+        self.health_file = os.path.join(self.tmpdir.name, "supervisor-health.state")
+        self.cap_path = os.path.join(self.tmpdir.name, "battery_capacity")
+        os.makedirs(self.log_dir, mode=0o700)
+        os.chmod(self.deck, 0o700)
+        os.chmod(self.log_dir, 0o700)
+        os.makedirs(self.proc_root, mode=0o700)
+        os.makedirs(self.hb_dir, mode=0o700)
+        os.chmod(self.hb_dir, 0o700)
+        with open(self.cap_path, "w", encoding="utf-8") as fh:
+            fh.write("85\n")
+
+        self.target_daemon = os.path.join(self.deck, "rf_collector.py")
+        _make_script(self.target_daemon, 0o700, content="#!/usr/bin/env python3\n")
+
+    def _set_procs(self, procs):
+        for entry in list(os.listdir(self.proc_root)):
+            pdir = os.path.join(self.proc_root, entry)
+            for fn in os.listdir(pdir):
+                os.unlink(os.path.join(pdir, fn))
+            os.rmdir(pdir)
+        _make_fake_proc(self.proc_root, procs)
+
+    def test_heartbeat_writer_reader_atomic_and_trust_checks(self):
+        ok = heartbeat.write_heartbeat(
+            "rf_collector.py", hb_dir=self.hb_dir, expected_uid=self.uid, now=1000.0, pid=4242
+        )
+        self.assertTrue(ok)
+        hb_path = heartbeat.heartbeat_path("rf_collector.py", hb_dir=self.hb_dir)
+        self.assertEqual(os.stat(hb_path).st_mode & 0o777, 0o600)
+        data, err = heartbeat.read_heartbeat(
+            "rf_collector.py", hb_dir=self.hb_dir, expected_uid=self.uid
+        )
+        self.assertEqual(err, "")
+        self.assertEqual(data["pid"], 4242)
+        self.assertEqual(data["ts"], 1000.0)
+
+        # Reject world-writable heartbeat directory
+        os.chmod(self.hb_dir, 0o777)
+        data_bad, err_bad = heartbeat.read_heartbeat(
+            "rf_collector.py", hb_dir=self.hb_dir, expected_uid=self.uid
+        )
+        self.assertIsNone(data_bad)
+        self.assertIn("group/world-writable", err_bad)
+        self.assertFalse(
+            heartbeat.write_heartbeat(
+                "rf_collector.py", hb_dir=self.hb_dir, expected_uid=self.uid, now=1005.0, pid=4242
+            )
+        )
+        os.chmod(self.hb_dir, 0o700)
+
+        # Reject symlinked heartbeat file
+        os.unlink(hb_path)
+        decoy = os.path.join(self.tmpdir.name, "decoy.hb")
+        with open(decoy, "w", encoding="utf-8") as fh:
+            fh.write('{"daemon":"rf_collector","pid":4242,"ts":1000.0,"mono":1.0}\n')
+        os.symlink(decoy, hb_path)
+        data_sym, err_sym = heartbeat.read_heartbeat(
+            "rf_collector.py", hb_dir=self.hb_dir, expected_uid=self.uid
+        )
+        self.assertIsNone(data_sym)
+        self.assertFalse(
+            heartbeat.write_heartbeat(
+                "rf_collector.py", hb_dir=self.hb_dir, expected_uid=self.uid, now=1010.0, pid=4242
+            )
+        )
+
+    def test_stale_heartbeat_honors_grace_period_then_terminates_and_restarts_with_backoff(self):
+        self._set_procs(
+            {
+                "200": ["/usr/bin/python3", "-u", self.target_daemon],
+                "500": [deck_supervisor.KIOSK_PKG],
+            }
+        )
+        health_state = {}
+        refusal_state = {}
+        killed = []
+        spawned = []
+        next_pid = [300]
+
+        def fake_kill(pid, sig):
+            killed.append((pid, sig))
+
+        def fake_popen(cmd, **kwargs):
+            spawned.append(cmd)
+            next_pid[0] += 1
+            m = mock.MagicMock()
+            m.pid = next_pid[0]
+            m.poll.return_value = None
+            return m
+
+        def cycle(ts):
+            deck_supervisor.run_cycle(
+                deck_dir=self.deck,
+                daemons=[self.target_daemon],
+                log_path=self.log_path,
+                kmsg_path=self.kmsg_path,
+                proc_root=self.proc_root,
+                expected_uid=self.uid,
+                legacy_ble=os.path.join(self.tmpdir.name, "no_legacy.sh"),
+                refusal_state=refusal_state,
+                health_state=health_state,
+                health_file=self.health_file,
+                heartbeat_dir=self.hb_dir,
+                heartbeat_stale_secs=100.0,
+                heartbeat_grace_secs=60.0,
+                heartbeat_kill_wait=0.0,
+                backoff_base=20.0,
+                backoff_max=80.0,
+                degraded_threshold=2,
+                hung_threshold=4,
+                children={},
+                now=ts,
+                kiosk_wait=0,
+                enable_wifi_motion_lab=False,
+                battery_capacity_path=self.cap_path,
+                shed_state={},
+            )
+
+        with mock.patch.object(deck_supervisor.os, "kill", side_effect=fake_kill), \
+             mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen):
+            # t=1000: daemon running with no heartbeat yet -> within 60s grace period
+            cycle(1000.0)
+            cycle(1040.0)
+            self.assertEqual(killed, [])
+            self.assertEqual(spawned, [])
+
+            # Write fresh heartbeat at t=1045 -> healthy
+            heartbeat.write_heartbeat(
+                self.target_daemon, hb_dir=self.hb_dir, expected_uid=self.uid, now=1045.0, pid=200
+            )
+            cycle(1100.0)
+            self.assertEqual(killed, [])
+            self.assertEqual(spawned, [])
+            self.assertEqual(health_state[self.target_daemon]["status"], deck_supervisor.HEALTH_HEALTHY)
+
+            # t=1150: heartbeat age is 105s (> 100s) and past grace -> terminated and restarted
+            cycle(1150.0)
+            self.assertEqual(killed, [(200, signal.SIGTERM)])
+            self.assertEqual(spawned, [["/usr/bin/python3", "-u", self.target_daemon]])
+            self.assertEqual(health_state[self.target_daemon]["status"], deck_supervisor.HEALTH_RETRYING)
+            self.assertEqual(health_state[self.target_daemon]["failures"], 1)
+            self.assertEqual(health_state[self.target_daemon]["backoff_delay"], 20.0)
+
+            # Newly spawned pid 301 crashes immediately (absent from /proc)
+            self._set_procs({"500": [deck_supervisor.KIOSK_PKG]})
+            # t=1160: still inside 20s backoff -> no spawn
+            cycle(1160.0)
+            self.assertEqual(len(spawned), 1)
+
+            # t=1170: backoff elapsed -> attempt 2 spawns, backoff doubles to 40s, status -> DEGRADED
+            cycle(1170.0)
+            self.assertEqual(len(spawned), 2)
+            self.assertEqual(health_state[self.target_daemon]["failures"], 2)
+            self.assertEqual(health_state[self.target_daemon]["backoff_delay"], 40.0)
+            self.assertEqual(health_state[self.target_daemon]["status"], deck_supervisor.HEALTH_DEGRADED)
+
+            # t=1200: inside 40s backoff -> no spawn
+            cycle(1200.0)
+            self.assertEqual(len(spawned), 2)
+
+            # t=1210: attempt 3 -> backoff caps at 80s
+            cycle(1210.0)
+            self.assertEqual(len(spawned), 3)
+            self.assertEqual(health_state[self.target_daemon]["backoff_delay"], 80.0)
+
+            # t=1290: attempt 4 -> reaches HUNG, backoff stays capped at 80s
+            cycle(1290.0)
+            self.assertEqual(len(spawned), 4)
+            self.assertEqual(health_state[self.target_daemon]["status"], deck_supervisor.HEALTH_HUNG)
+            self.assertEqual(health_state[self.target_daemon]["backoff_delay"], 80.0)
+
+        # Verify persisted atomic health state file
+        self.assertTrue(os.path.isfile(self.health_file))
+        self.assertEqual(os.stat(self.health_file).st_mode & 0o777, 0o600)
+        with open(self.health_file, "r", encoding="utf-8") as fh:
+            health_txt = fh.read()
+        self.assertIn("phase=supervisor", health_txt)
+        self.assertIn("status=HUNG", health_txt)
+        self.assertIn("consecutive_failures=4", health_txt)
+        self.assertIn("target.rf_collector.py=HUNG:4:80s:", health_txt)
+        leftover_tmps = [
+            f for f in os.listdir(self.tmpdir.name) if f.startswith("supervisor-health.state.tmp.")
+        ]
+        self.assertEqual(leftover_tmps, [])
+
+        # Recovery: daemon comes up with fresh heartbeat -> status returns to HEALTHY
+        self._set_procs(
+            {
+                "305": ["/usr/bin/python3", "-u", self.target_daemon],
+                "500": [deck_supervisor.KIOSK_PKG],
+            }
+        )
+        heartbeat.write_heartbeat(
+            self.target_daemon, hb_dir=self.hb_dir, expected_uid=self.uid, now=1300.0, pid=305
+        )
+        cycle(1305.0)
+        self.assertEqual(health_state[self.target_daemon]["status"], deck_supervisor.HEALTH_HEALTHY)
+        self.assertEqual(health_state[self.target_daemon]["failures"], 0)
+        with open(self.health_file, "r", encoding="utf-8") as fh:
+            recovered_txt = fh.read()
+        self.assertIn("status=HEALTHY", recovered_txt)
+        self.assertIn("consecutive_failures=0", recovered_txt)
+
+    def test_reap_children_tracks_and_reaps_real_exited_subprocesses(self):
+        children = {}
+        proc = deck_supervisor._spawn_daemon(
+            [sys.executable, "-c", "import sys; sys.exit(7)"],
+            self.log_path,
+            self.kmsg_path,
+            self.uid,
+            children=children,
+        )
+        self.assertIn(proc.pid, children)
+        # Wait briefly for short-lived child to exit
+        proc.wait(timeout=5.0)
+        reaped = deck_supervisor.reap_children(children=children)
+        self.assertEqual(children, {})
+        self.assertTrue(any(pid == proc.pid and rc == 7 for pid, rc in reaped), reaped)
+
+        # Also verify os.waitpid(-1, os.WNOHANG) loop reaps untracked children
+        with mock.patch.object(
+            deck_supervisor.os,
+            "waitpid",
+            side_effect=[(4444, 0), ChildProcessError()],
+        ) as m_waitpid:
+            reaped2 = deck_supervisor.reap_children(children={})
+        self.assertEqual(reaped2, [(4444, 0)])
+        m_waitpid.assert_any_call(-1, os.WNOHANG)
+
+    def test_boot_99_deck_restores_system_bin_in_supervisor_path(self):
+        with open(os.path.join(REPO_ROOT, "boot", "99-deck.sh"), "r", encoding="utf-8") as fh:
+            boot_99 = fh.read()
+        self.assertIn(
+            "export PATH=/usr/bin:/bin:/usr/sbin:/sbin:/system/bin DECK_BIND_HOST=0.0.0.0;",
+            boot_99,
+        )
+
+    def test_deck_watchdog_launch_kiosk_restores_system_bin_and_handles_nonzero_exit(self):
+        fake_sys_bin = os.path.join(self.tmpdir.name, "fake_sys_bin")
+        os.makedirs(fake_sys_bin, mode=0o700)
+        marker = os.path.join(self.tmpdir.name, "wd_kiosk.log")
+        helper = os.path.join(fake_sys_bin, "wd_helper")
+        _make_script(
+            helper,
+            0o755,
+            content="#!/bin/sh\nprintf '%%s\\n' \"$*\" >> '%s'\nexit 0\n" % marker,
+        )
+        am_ok = os.path.join(fake_sys_bin, "am_ok")
+        _make_script(am_ok, 0o755, content="#!/bin/sh\nexec wd_helper \"$@\"\n")
+        am_fail = os.path.join(fake_sys_bin, "am_fail")
+        _make_script(am_fail, 0o755, content="#!/bin/sh\nexit 127\n")
+
+        # Non-zero exit code -> returns 127 and logs REFUSED (no normal relaunch)
+        res_fail = subprocess.run(
+            [
+                "sh",
+                "-c",
+                'DECK_WATCHDOG_LIB_ONLY=1; . "$1"; launch_kiosk "$2"',
+                "_",
+                os.path.join(REPO_ROOT, "deck", "deck_watchdog.sh"),
+                str(self.uid),
+            ],
+            env={
+                "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+                "DECK": self.deck,
+                "LOG_DIR": self.log_dir,
+                "LOG": self.log_path,
+                "KMSG": self.kmsg_path,
+                "ANDROID_SYSTEM_BIN": fake_sys_bin,
+                "AM_BIN": am_fail,
+                "KIOSK_WAIT": "0",
+            },
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res_fail.returncode, 127)
+        with open(self.log_path, "r", encoding="utf-8") as fh:
+            fail_log = fh.read()
+        self.assertIn("REFUSED %s: kiosk launch failed (exit 127)" % am_fail, fail_log)
+        self.assertNotIn("kiosk check relaunch", fail_log)
+
+        # Exit 0 with /system/bin restored on PATH -> executes helper and logs relaunch
+        res_ok = subprocess.run(
+            [
+                "sh",
+                "-c",
+                'DECK_WATCHDOG_LIB_ONLY=1; . "$1"; launch_kiosk "$2"',
+                "_",
+                os.path.join(REPO_ROOT, "deck", "deck_watchdog.sh"),
+                str(self.uid),
+            ],
+            env={
+                "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+                "DECK": self.deck,
+                "LOG_DIR": self.log_dir,
+                "LOG": self.log_path,
+                "KMSG": self.kmsg_path,
+                "ANDROID_SYSTEM_BIN": fake_sys_bin,
+                "AM_BIN": am_ok,
+                "KIOSK_WAIT": "0",
+            },
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+        with open(marker, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read().strip(), "start -n com.local.deckkiosk/.MainActivity")
+        with open(self.log_path, "r", encoding="utf-8") as fh:
+            ok_log = fh.read()
+        self.assertIn("kiosk check relaunch", ok_log)
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ _DECK_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _DECK_DIR not in sys.path:
     sys.path.insert(0, _DECK_DIR)
 from state_io import atomic_update_json
+import heartbeat
 import trusted_io
 
 DIAG = "/dev/diag"
@@ -765,6 +766,7 @@ def write_state_loop(st, stop_event=None, state_lock=None):
                 st["status"] = "CAPTURE_STANDBY_NO_SIM" if cur_sim != "READY" else "CAPTURE_ARMED"
             st["ts"] = ts
         write_state(st, state_lock=state_lock)
+        heartbeat.touch_heartbeat("lte/lte_watch.py")
         if stop_event is not None:
             stop_event.wait(timeout=10)
         else:
