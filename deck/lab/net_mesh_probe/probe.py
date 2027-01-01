@@ -524,6 +524,19 @@ def run_probe(
             }
             if _runner_accepts_kwarg(wg_runner, "local_private_key_file"):
                 wg_kwargs["local_private_key_file"] = wg_private_key_file
+            stage1_netd = stage1.get("netd_routing") if isinstance(stage1, dict) else None
+            if (
+                _runner_accepts_kwarg(wg_runner, "existing_rules")
+                and isinstance(stage1_netd, dict)
+                and stage1_netd.get("status") == "OK"
+            ):
+                wg_kwargs["existing_rules"] = stage1_netd.get("rules")
+            if _runner_accepts_kwarg(wg_runner, "registered_ip_rules"):
+                wg_kwargs["registered_ip_rules"] = teardown_plan.ip_rules
+            if _runner_accepts_kwarg(wg_runner, "registered_route_tables"):
+                wg_kwargs["registered_route_tables"] = teardown_plan.route_tables
+            if _runner_accepts_kwarg(wg_runner, "on_plan_updated"):
+                wg_kwargs["on_plan_updated"] = teardown_mgr.sync_plan
             wg_result = wg_runner(**wg_kwargs)
             teardown_mgr.sync_plan()
 

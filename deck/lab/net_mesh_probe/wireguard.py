@@ -14,13 +14,14 @@ Constraints:
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import shutil
 import socket
 import stat
 import subprocess
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from . import (
     DEFAULT_WG_IFACE,
@@ -29,6 +30,8 @@ from . import (
     DEFAULT_WG_PEER_CIDR,
     DEFAULT_WG_PEER_IFACE,
     DEFAULT_WG_PEER_PORT,
+    DEFAULT_WG_ROUTE_TABLE,
+    DEFAULT_WG_RULE_PRIORITY,
     STANDBY_BINARY_MISSING,
     STANDBY_HANDSHAKE_TIMEOUT,
     STANDBY_INVALID_PEER_CONFIG,
@@ -36,7 +39,7 @@ from . import (
     STANDBY_PERMISSION_DENIED,
     STANDBY_WG_SETUP_FAILED,
 )
-from .capabilities import CommandRunner, default_run_command
+from .capabilities import CommandRunner, default_run_command, parse_ip_rules
 
 
 def _write_secret_file(path: str, secret: str) -> None:
@@ -289,6 +292,53 @@ def _cidr_host_ip(cidr: str) -> str:
     return cidr.split("/", 1)[0].strip()
 
 
+def _cidr_network(cidr: str) -> str:
+    """Return canonical network CIDR string (e.g. '10.99.77.1/30' -> '10.99.77.0/30')."""
+    return str(ipaddress.ip_network(cidr.strip(), strict=False))
+
+
+def select_policy_rule_priority(
+    existing_rules: Optional[Sequence[Dict[str, Any]]] = None,
+    *,
+    preferred_priority: int = DEFAULT_WG_RULE_PRIORITY,
+) -> Optional[int]:
+    """Select a non-conflicting ip rule priority above non-local rules and below priority 0 (local).
+
+    Uses ``preferred_priority`` (default 5000) when no non-local rule exists at
+    or below it; otherwise selects the highest available integer strictly below
+    the lowest non-local rule and strictly above 0. Returns ``None`` if no such
+    priority exists.
+    """
+    used: set[int] = set()
+    non_local: List[int] = []
+    for entry in existing_rules or []:
+        raw_prio = entry.get("priority")
+        if raw_prio is None:
+            continue
+        try:
+            prio = int(raw_prio)
+        except (TypeError, ValueError):
+            continue
+        used.add(prio)
+        if prio > 0:
+            non_local.append(prio)
+
+    pref = int(preferred_priority)
+    if non_local:
+        lowest_non_local = min(non_local)
+        if 0 < pref < lowest_non_local and pref not in used:
+            return pref
+        candidate = min(pref, lowest_non_local - 1)
+    else:
+        if pref > 0 and pref not in used:
+            return pref
+        candidate = pref
+
+    while candidate > 0 and candidate in used:
+        candidate -= 1
+    return candidate if candidate > 0 else None
+
+
 def default_peer_netns_name(pid: Optional[int] = None) -> str:
     """Return the default ephemeral network namespace name for local loopback mode."""
     return f"wg-lab-peer-{os.getpid() if pid is None else pid}"
@@ -302,6 +352,8 @@ def run_wireguard_stage2(
     peer_cidr: str = DEFAULT_WG_PEER_CIDR,
     local_port: int = DEFAULT_WG_LOCAL_PORT,
     peer_port: int = DEFAULT_WG_PEER_PORT,
+    route_table: int = DEFAULT_WG_ROUTE_TABLE,
+    rule_priority: int = DEFAULT_WG_RULE_PRIORITY,
     peer_endpoint: Optional[str] = None,
     peer_public_key: Optional[str] = None,
     local_private_key_file: Optional[str] = None,
@@ -312,9 +364,13 @@ def run_wireguard_stage2(
     run_cmd: CommandRunner = default_run_command,
     pubkey_runner: Optional[Callable[[str, str], Tuple[int, str, str]]] = None,
     udp_probe_fn: Callable[[str, int, bytes], None] = _send_udp_probe,
+    existing_rules: Optional[Sequence[Dict[str, Any]]] = None,
     registered_interfaces: Optional[List[str]] = None,
     registered_netns: Optional[List[str]] = None,
     registered_files: Optional[List[str]] = None,
+    registered_ip_rules: Optional[List[Dict[str, Any]]] = None,
+    registered_route_tables: Optional[List[int]] = None,
+    on_plan_updated: Optional[Callable[[], None]] = None,
 ) -> Dict[str, Any]:
     """Bring up ephemeral ``wg-lab0`` (and optional loopback peer), verify handshake."""
     peer_endpoint = _norm_optional_str(peer_endpoint)
@@ -387,6 +443,14 @@ def run_wireguard_stage2(
             key_files.append(path)
         if registered_files is not None and path not in registered_files:
             registered_files.append(path)
+
+    def _track_ip_rule(rule: Dict[str, Any]) -> None:
+        if registered_ip_rules is not None and rule not in registered_ip_rules:
+            registered_ip_rules.append(dict(rule))
+
+    def _track_route_table(table_id: int) -> None:
+        if registered_route_tables is not None and table_id not in registered_route_tables:
+            registered_route_tables.append(int(table_id))
 
     # 1. Load pre-registered local key file or generate ephemeral local keypair.
     if local_private_key_file is not None:
@@ -473,6 +537,61 @@ def run_wireguard_stage2(
     local_ip = _cidr_host_ip(local_cidr)
     peer_ip = _cidr_host_ip(peer_cidr)
 
+    try:
+        tunnel_subnet = _cidr_network(local_cidr)
+    except ValueError as exc:
+        return {
+            "status": "STANDBY",
+            "reason": STANDBY_WG_SETUP_FAILED,
+            "detail": f"invalid local_cidr {local_cidr!r}: {exc}",
+            "interface": wg_iface,
+            "mode": mode,
+            "local_public_key": local_pub,
+            "handshake_verified": False,
+            "latest_handshake_epoch": None,
+            "rx_bytes": None,
+            "tx_bytes": None,
+            "created_interfaces": created_ifaces,
+            "created_netns": created_netns,
+            "key_files": key_files,
+        }
+
+    # Resolve non-conflicting ip rule priority above Android netd rules and below priority 0 (local).
+    observed_rules: Sequence[Dict[str, Any]]
+    if existing_rules is not None:
+        observed_rules = existing_rules
+    else:
+        rule_rc, rule_out, _ = run_cmd([ip_path, "rule", "show"], 5.0)
+        observed_rules = parse_ip_rules(rule_out) if rule_rc == 0 else []
+
+    selected_priority = select_policy_rule_priority(
+        observed_rules,
+        preferred_priority=rule_priority,
+    )
+    if selected_priority is None:
+        return {
+            "status": "STANDBY",
+            "reason": STANDBY_WG_SETUP_FAILED,
+            "detail": "no non-conflicting ip rule priority available between 0 (local) and existing non-local rules",
+            "interface": wg_iface,
+            "mode": mode,
+            "local_public_key": local_pub,
+            "handshake_verified": False,
+            "latest_handshake_epoch": None,
+            "rx_bytes": None,
+            "tx_bytes": None,
+            "created_interfaces": created_ifaces,
+            "created_netns": created_netns,
+            "key_files": key_files,
+        }
+
+    effective_route_table = int(route_table)
+    planned_policy_rule: Dict[str, Any] = {
+        "priority": selected_priority,
+        "to": tunnel_subnet,
+        "table": effective_route_table,
+    }
+
     # 2. Create ephemeral peer netns (in loopback mode) and configure WireGuard interfaces.
     setup_cmds: List[Tuple[str, List[str]]] = []
     if loopback_mode and effective_peer_netns:
@@ -501,6 +620,33 @@ def run_wireguard_stage2(
                 ],
             ),
             ("up_wg0", [ip_path, "link", "set", "up", "dev", wg_iface]),
+            (
+                "route_wg0",
+                [
+                    ip_path,
+                    "route",
+                    "replace",
+                    tunnel_subnet,
+                    "dev",
+                    wg_iface,
+                    "table",
+                    str(effective_route_table),
+                ],
+            ),
+            (
+                "rule_wg0",
+                [
+                    ip_path,
+                    "rule",
+                    "add",
+                    "pref",
+                    str(selected_priority),
+                    "to",
+                    tunnel_subnet,
+                    "lookup",
+                    str(effective_route_table),
+                ],
+            ),
         ]
     )
 
@@ -570,6 +716,13 @@ def run_wireguard_stage2(
                 ),
             ]
         )
+
+    # Register planned policy rule and dedicated routing table in TeardownPlan
+    # before executing setup commands so crash/SIGKILL watchdog teardown always cleans them up.
+    _track_ip_rule(planned_policy_rule)
+    _track_route_table(effective_route_table)
+    if on_plan_updated is not None:
+        on_plan_updated()
 
     for step, cmd in setup_cmds:
         if step == "create_wg0":
@@ -671,6 +824,8 @@ def run_wireguard_stage2(
         "local_cidr": local_cidr,
         "peer_endpoint": matched_peer.get("endpoint"),
         "peer_netns": effective_peer_netns,
+        "policy_rule": planned_policy_rule,
+        "route_table": effective_route_table,
         "handshake_verified": True,
         "latest_handshake_epoch": matched_peer["latest_handshake_epoch"],
         "rx_bytes": matched_peer["rx_bytes"],

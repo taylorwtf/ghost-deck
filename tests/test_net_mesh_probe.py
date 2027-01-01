@@ -3451,5 +3451,493 @@ class TestNonInterferenceAndLocalHttpBenchmark(unittest.TestCase):
         self.assertIn("--wg-private-key-file", proc.stdout)
 
 
+class TestEphemeralSubnetPolicyRuleAndTeardown(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="net_mesh_policy_")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_policy_rule_installation_order_and_registration_before_setup(self) -> None:
+        key_dir = os.path.join(self.tmpdir, "keys")
+        events: List[str] = []
+        seen_cmds: List[List[str]] = []
+        registered_ifaces: List[str] = []
+        registered_netns: List[str] = []
+        registered_files: List[str] = []
+        registered_rules: List[Dict[str, Any]] = []
+        registered_tables: List[int] = []
+        plan_snapshot_at_sync: Dict[str, Any] = {}
+
+        def fake_which(name: str) -> Optional[str]:
+            return f"/usr/bin/{name}" if name in ("ip", "wg") else None
+
+        def fake_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            cmd_list = list(cmd)
+            seen_cmds.append(cmd_list)
+            if cmd_list[1:3] in (["link", "add"], ["route", "replace"], ["rule", "add"]):
+                events.append(" ".join(cmd_list[1:4]))
+            if cmd_list[1:] == ["genkey"]:
+                return 0, "cHJpdmF0ZWtleWJhc2U2NGZvcnRlc3Rpbmdvbmx5MTIz=\n", ""
+            if cmd_list[1:4] == ["show", "wg-lab0", "dump"]:
+                return (
+                    0,
+                    "priv\tlocalpub\t51820\toff\n"
+                    "peerpub\t(none)\t127.0.0.1:51821\t10.99.77.2/32\t1734567890\t148\t220\toff\n",
+                    "",
+                )
+            return 0, "", ""
+
+        def fake_udp_probe(_ip: str, _port: int, _payload: bytes) -> None:
+            events.append("udp_probe")
+
+        def on_sync() -> None:
+            events.append("plan_synced")
+            plan_snapshot_at_sync["ip_rules"] = list(registered_rules)
+            plan_snapshot_at_sync["route_tables"] = list(registered_tables)
+
+        netd_rules = capabilities.parse_ip_rules(
+            "0:\tfrom all lookup local\n"
+            "10000:\tfrom all fwmark 0xc0000/0xd0000 lookup legacy_system\n"
+            "15000:\tfrom all fwmark 0x0/0x10000 lookup wlan0\n"
+        )
+
+        res = wireguard.run_wireguard_stage2(
+            key_dir=key_dir,
+            handshake_timeout_s=1.0,
+            which_fn=fake_which,
+            run_cmd=fake_run,
+            pubkey_runner=lambda _wg, _priv: (0, "cHVibGlja2V5YmFzZTY0Zm9ydGVzdGluZ29ubHkxMjM=\n", ""),
+            udp_probe_fn=fake_udp_probe,
+            existing_rules=netd_rules,
+            registered_interfaces=registered_ifaces,
+            registered_netns=registered_netns,
+            registered_files=registered_files,
+            registered_ip_rules=registered_rules,
+            registered_route_tables=registered_tables,
+            on_plan_updated=on_sync,
+        )
+
+        self.assertEqual(res["status"], "VERIFIED")
+        self.assertEqual(
+            res["policy_rule"],
+            {"priority": 5000, "to": "10.99.77.0/30", "table": 51820},
+        )
+        self.assertEqual(res["route_table"], 51820)
+        self.assertEqual(
+            plan_snapshot_at_sync["ip_rules"],
+            [{"priority": 5000, "to": "10.99.77.0/30", "table": 51820}],
+        )
+        self.assertEqual(plan_snapshot_at_sync["route_tables"], [51820])
+
+        up_idx = seen_cmds.index(["/usr/bin/ip", "link", "set", "up", "dev", "wg-lab0"])
+        route_idx = seen_cmds.index(
+            ["/usr/bin/ip", "route", "replace", "10.99.77.0/30", "dev", "wg-lab0", "table", "51820"]
+        )
+        rule_idx = seen_cmds.index(
+            ["/usr/bin/ip", "rule", "add", "pref", "5000", "to", "10.99.77.0/30", "lookup", "51820"]
+        )
+        self.assertLess(up_idx, route_idx)
+        self.assertLess(route_idx, rule_idx)
+
+        # Plan registration & sync occur before setup commands, and route/rule precede UDP probe.
+        self.assertEqual(events[0], "plan_synced")
+        self.assertLess(events.index("route replace 10.99.77.0/30"), events.index("udp_probe"))
+        self.assertLess(events.index("rule add pref"), events.index("udp_probe"))
+
+    def test_priority_selection_under_netd_and_low_priority_rules(self) -> None:
+        std_netd = capabilities.parse_ip_rules(
+            "0:\tfrom all lookup local\n"
+            "10000:\tfrom all fwmark 0xc0000/0xd0000 lookup legacy_system\n"
+            "15000:\tfrom all fwmark 0x0/0x10000 lookup wlan0\n"
+        )
+        self.assertEqual(wireguard.select_policy_rule_priority(std_netd), 5000)
+
+        low_rules = capabilities.parse_ip_rules(
+            "0:\tfrom all lookup local\n"
+            "3000:\tfrom all lookup custom_vpn\n"
+            "10000:\tfrom all fwmark 0xc0000/0xd0000 lookup legacy_system\n"
+        )
+        self.assertEqual(wireguard.select_policy_rule_priority(low_rules), 2999)
+
+        exact_5000 = capabilities.parse_ip_rules(
+            "0:\tfrom all lookup local\n"
+            "5000:\tfrom all lookup existing_lab\n"
+            "10000:\tfrom all lookup legacy_system\n"
+        )
+        self.assertEqual(wireguard.select_policy_rule_priority(exact_5000), 4999)
+
+        exhausted = capabilities.parse_ip_rules(
+            "0:\tfrom all lookup local\n"
+            "1:\tfrom all lookup pinned\n"
+        )
+        self.assertIsNone(wireguard.select_policy_rule_priority(exhausted))
+
+        # Verify run_wireguard_stage2 returns STANDBY_WG_SETUP_FAILED when no priority > 0 is free.
+        seen_cmds: List[List[str]] = []
+        res = wireguard.run_wireguard_stage2(
+            key_dir=os.path.join(self.tmpdir, "keys_exhausted"),
+            which_fn=lambda name: f"/usr/bin/{name}" if name in ("ip", "wg") else None,
+            run_cmd=lambda cmd, _t: (
+                seen_cmds.append(list(cmd))
+                or ((0, "cHJpdmF0ZWtleQ==\n", "") if cmd[1:] == ["genkey"] else (0, "", ""))
+            ),
+            pubkey_runner=lambda _wg, _priv: (0, "cHVibGlja2V5=\n", ""),
+            existing_rules=exhausted,
+        )
+        self.assertEqual(res["status"], "STANDBY")
+        self.assertEqual(res["reason"], net_mesh_probe.STANDBY_WG_SETUP_FAILED)
+        self.assertFalse(res["handshake_verified"])
+        self.assertIsNone(res["rx_bytes"])
+        self.assertIsNone(res["tx_bytes"])
+        self.assertFalse(any(c[1:3] == ["link", "add"] for c in seen_cmds))
+
+    def test_route_resolution_under_modeled_android_netd_priorities(self) -> None:
+        """Model Android netd rules (10000/15000 -> wlan0) and verify ephemeral rule fixes ip route get."""
+        import ipaddress as _ipaddress
+
+        # Simulated kernel policy routing state (TB-X704V with active wlan0 + rndis0).
+        policy_rules: List[Dict[str, Any]] = [
+            {"priority": 0, "to": None, "table": "local"},
+            {"priority": 10000, "to": None, "table": "legacy_system"},
+            {"priority": 15000, "to": None, "table": "wlan0"},
+            {"priority": 32766, "to": None, "table": "main"},
+        ]
+        route_tables: Dict[str, List[Tuple[str, str]]] = {
+            "local": [],
+            "legacy_system": [],
+            "wlan0": [("0.0.0.0/0", "wlan0")],
+            "main": [("10.77.77.0/24", "rndis0")],
+        }
+
+        def _format_rules() -> str:
+            lines: List[str] = []
+            for r in sorted(policy_rules, key=lambda item: item["priority"]):
+                to_part = f" to {r['to']}" if r["to"] else ""
+                lines.append(f"{r['priority']}:\tfrom all{to_part} lookup {r['table']}")
+            return "\n".join(lines) + "\n"
+
+        def _resolve_route(dest_ip: str) -> str:
+            addr = _ipaddress.ip_address(dest_ip)
+            for r in sorted(policy_rules, key=lambda item: item["priority"]):
+                if r["to"] is not None:
+                    if addr not in _ipaddress.ip_network(r["to"], strict=False):
+                        continue
+                for prefix, dev in route_tables.get(str(r["table"]), []):
+                    if addr in _ipaddress.ip_network(prefix, strict=False):
+                        return f"{dest_ip} dev {dev} table {r['table']}\n"
+            return ""
+
+        def fake_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            if cmd[1:] == ["genkey"]:
+                return 0, "cHJpdmF0ZWtleWJhc2U2NGZvcnRlc3Rpbmdvbmx5MTIz=\n", ""
+            if cmd[1:3] == ["rule", "show"]:
+                return 0, _format_rules(), ""
+            if cmd[1:3] == ["addr", "add"] and "wg-lab0" in cmd:
+                cidr = cmd[3]
+                net = str(_ipaddress.ip_network(cidr, strict=False))
+                route_tables["main"].append((net, "wg-lab0"))
+                return 0, "", ""
+            if cmd[1:3] == ["route", "replace"]:
+                prefix = cmd[3]
+                dev = cmd[cmd.index("dev") + 1]
+                tbl = cmd[cmd.index("table") + 1]
+                route_tables.setdefault(tbl, []).append((prefix, dev))
+                return 0, "", ""
+            if cmd[1:3] == ["rule", "add"]:
+                prio = int(cmd[cmd.index("pref") + 1])
+                to_cidr = cmd[cmd.index("to") + 1]
+                tbl = cmd[cmd.index("lookup") + 1]
+                policy_rules.append({"priority": prio, "to": to_cidr, "table": tbl})
+                return 0, "", ""
+            if cmd[1:3] == ["rule", "del"]:
+                prio = int(cmd[cmd.index("pref") + 1])
+                to_cidr = cmd[cmd.index("to") + 1]
+                tbl = cmd[cmd.index("lookup") + 1]
+                policy_rules[:] = [
+                    r
+                    for r in policy_rules
+                    if not (r["priority"] == prio and r["to"] == to_cidr and str(r["table"]) == tbl)
+                ]
+                return 0, "", ""
+            if cmd[1:4] == ["route", "flush", "table"]:
+                tbl = cmd[4]
+                route_tables.pop(tbl, None)
+                return 0, "", ""
+            if cmd[1:3] == ["route", "get"]:
+                out = _resolve_route(cmd[3])
+                return (0, out, "") if out else (2, "", "RTNETLINK answers: Network is unreachable")
+            if cmd[1:4] == ["show", "wg-lab0", "dump"]:
+                return (
+                    0,
+                    "priv\tlocalpub\t51820\toff\n"
+                    "peerpub\t(none)\t127.0.0.1:51821\t10.99.77.2/32\t1734567890\t200\t300\toff\n",
+                    "",
+                )
+            if cmd[1:3] == ["link", "show"]:
+                return 1, "", "does not exist"
+            if cmd[1:3] == ["netns", "list"]:
+                return 0, "", ""
+            return 0, "", ""
+
+        # 1. Before Stage 2A installs the ephemeral rule, Android netd resolves 10.99.77.2 to wlan0.
+        ok_before, reason_before, detail_before = htb_qos.validate_benchmark_url_route(
+            "http://10.99.77.2:8400/api/meta",
+            "wg-lab0",
+            ip_path="/sbin/ip",
+            run_cmd=fake_run,
+        )
+        self.assertFalse(ok_before)
+        self.assertTrue(reason_before.startswith(net_mesh_probe.STANDBY_BENCHMARK_ROUTE_MISMATCH))
+        self.assertEqual(detail_before["resolved_dev"], "wlan0")
+
+        # 2. Run Stage 2A with tracked teardown plan; ephemeral rule steers 10.99.77.0/30 to wg-lab0.
+        plan = teardown.TeardownPlan(ip_path="/sbin/ip", tc_path="/sbin/tc")
+        wg_res = wireguard.run_wireguard_stage2(
+            key_dir=os.path.join(self.tmpdir, "keys_netd"),
+            handshake_timeout_s=1.0,
+            which_fn=lambda name: f"/sbin/{name}" if name in ("ip", "wg") else None,
+            run_cmd=fake_run,
+            pubkey_runner=lambda _wg, _priv: (0, "cHVibGlja2V5YmFzZTY0Zm9ydGVzdGluZ29ubHkxMjM=\n", ""),
+            udp_probe_fn=lambda _ip, _port, _payload: None,
+            registered_interfaces=plan.wg_interfaces,
+            registered_netns=plan.wg_netns,
+            registered_files=plan.ephemeral_files,
+            registered_ip_rules=plan.ip_rules,
+            registered_route_tables=plan.route_tables,
+        )
+        self.assertEqual(wg_res["status"], "VERIFIED")
+
+        # 3. Now validate_benchmark_url_route() resolves 10.99.77.2 to wg-lab0 with zero htb_qos changes.
+        ok_after, reason_after, detail_after = htb_qos.validate_benchmark_url_route(
+            "http://10.99.77.2:8400/api/meta",
+            "wg-lab0",
+            ip_path="/sbin/ip",
+            run_cmd=fake_run,
+        )
+        self.assertTrue(ok_after)
+        self.assertEqual(reason_after, "OK")
+        self.assertEqual(detail_after["resolved_dev"], "wg-lab0")
+
+        # 4. Production/LAN destinations remain untouched (scoped strictly to 10.99.77.0/30).
+        rc_lan, out_lan, _ = fake_run(["/sbin/ip", "route", "get", "192.168.1.50"], 5.0)
+        self.assertEqual(rc_lan, 0)
+        self.assertIn("dev wlan0", out_lan)
+
+        # 5. Teardown deletes the rule, flushes table 51820, and verifies clean state.
+        teardown.execute_teardown(plan, run_cmd=fake_run)
+        verify = teardown.verify_clean_teardown(plan, run_cmd=fake_run)
+        self.assertTrue(verify["clean"])
+        self.assertEqual(verify["stale_ip_rules"], [])
+        self.assertNotIn("51820", route_tables)
+
+    def test_policy_rule_failure_returns_standby_without_fabricated_counters(self) -> None:
+        cases = [
+            ("rule_perm", ["rule", "add"], "RTNETLINK answers: Operation not permitted", net_mesh_probe.STANDBY_PERMISSION_DENIED),
+            ("rule_unsupported", ["rule", "add"], "RTNETLINK answers: Operation not supported", net_mesh_probe.STANDBY_WG_SETUP_FAILED),
+            ("route_failed", ["route", "replace"], "RTNETLINK answers: Invalid argument", net_mesh_probe.STANDBY_WG_SETUP_FAILED),
+        ]
+        for label, fail_prefix, err_text, expected_reason in cases:
+            with self.subTest(case=label):
+                def fake_run(
+                    cmd: Sequence[str],
+                    _timeout: float,
+                    _fail_prefix: List[str] = fail_prefix,
+                    _err: str = err_text,
+                ) -> Tuple[int, str, str]:
+                    if cmd[1:] == ["genkey"]:
+                        return 0, "cHJpdmF0ZWtleQ==\n", ""
+                    if list(cmd[1:3]) == _fail_prefix:
+                        return 2, "", _err
+                    return 0, "", ""
+
+                res = wireguard.run_wireguard_stage2(
+                    key_dir=os.path.join(self.tmpdir, f"keys_{label}"),
+                    which_fn=lambda name: f"/usr/bin/{name}" if name in ("ip", "wg") else None,
+                    run_cmd=fake_run,
+                    pubkey_runner=lambda _wg, _priv: (0, "cHVibGlja2V5=\n", ""),
+                    existing_rules=[],
+                )
+                self.assertEqual(res["status"], "STANDBY")
+                self.assertEqual(res["reason"], expected_reason)
+                self.assertFalse(res["handshake_verified"])
+                self.assertIsNone(res["latest_handshake_epoch"])
+                self.assertIsNone(res["rx_bytes"])
+                self.assertIsNone(res["tx_bytes"])
+
+    def test_teardown_plan_serialization_command_order_and_stale_ip_rule_detection(self) -> None:
+        plan = teardown.TeardownPlan(
+            wg_interfaces=["wg-lab0", "wg-lab1"],
+            wg_netns=["wg-lab-peer-42"],
+            ip_rules=[{"priority": 5000, "to": "10.99.77.0/30", "table": 51820}],
+            route_tables=[51820],
+            htb_interface="wg-lab0",
+            ip_path="/sbin/ip",
+            tc_path="/sbin/tc",
+        )
+        serialized = plan.to_dict()
+        restored = teardown.TeardownPlan.from_dict(serialized)
+        self.assertEqual(restored.ip_rules, [{"priority": 5000, "to": "10.99.77.0/30", "table": 51820}])
+        self.assertEqual(restored.route_tables, [51820])
+
+        cmds = teardown.build_teardown_commands(restored)
+        self.assertEqual(
+            cmds,
+            [
+                ["/sbin/tc", "qdisc", "del", "dev", "wg-lab0", "root"],
+                ["/sbin/ip", "rule", "del", "pref", "5000", "to", "10.99.77.0/30", "lookup", "51820"],
+                ["/sbin/ip", "route", "flush", "table", "51820"],
+                ["/sbin/ip", "netns", "del", "wg-lab-peer-42"],
+                ["/sbin/ip", "link", "del", "dev", "wg-lab0"],
+                ["/sbin/ip", "link", "del", "dev", "wg-lab1"],
+            ],
+        )
+
+        # Stale lab rule present -> clean: False with stale_ip_rules populated.
+        def fake_run_stale_rule(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            if cmd[1:3] == ["link", "show"]:
+                return 1, "", "does not exist"
+            if cmd[1:3] == ["netns", "list"]:
+                return 0, "", ""
+            if cmd[1:3] == ["rule", "show"]:
+                return (
+                    0,
+                    "0:\tfrom all lookup local\n"
+                    "5000:\tfrom all to 10.99.77.0/30 lookup 51820\n"
+                    "10000:\tfrom all fwmark 0xc0000/0xd0000 lookup legacy_system\n",
+                    "",
+                )
+            return 0, "", ""
+
+        dirty = teardown.verify_clean_teardown(restored, run_cmd=fake_run_stale_rule)
+        self.assertFalse(dirty["clean"])
+        self.assertEqual(len(dirty["stale_ip_rules"]), 1)
+        self.assertEqual(dirty["stale_ip_rules"][0]["priority"], 5000)
+        self.assertEqual(dirty["stale_ip_rules"][0]["to"], "10.99.77.0/30")
+        self.assertEqual(dirty["stale_ip_rules"][0]["table"], "51820")
+
+        # Only baseline Android netd rules remain -> clean: True, stale_ip_rules: [].
+        def fake_run_clean_rules(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            if cmd[1:3] == ["link", "show"]:
+                return 1, "", "does not exist"
+            if cmd[1:3] == ["netns", "list"]:
+                return 0, "", ""
+            if cmd[1:3] == ["rule", "show"]:
+                return (
+                    0,
+                    "0:\tfrom all lookup local\n"
+                    "10000:\tfrom all fwmark 0xc0000/0xd0000 lookup legacy_system\n"
+                    "15000:\tfrom all fwmark 0x0/0x10000 lookup wlan0\n",
+                    "",
+                )
+            return 0, "", ""
+
+        clean = teardown.verify_clean_teardown(restored, run_cmd=fake_run_clean_rules)
+        self.assertTrue(clean["clean"])
+        self.assertEqual(clean["stale_ip_rules"], [])
+
+    def test_run_probe_syncs_policy_rule_to_watchdog_before_setup_and_cleans_up(self) -> None:
+        env_with_opt = {
+            runtime.ENV_RUNTIME_ROOT: self.tmpdir,
+            net_mesh_probe.ENV_OPT_IN: "1",
+        }
+        runtime_dir = os.path.join(self.tmpdir, "net_mesh_probe")
+        observed_plan_at_rule_add: Dict[str, Any] = {}
+        seen_cmds: List[List[str]] = []
+
+        def _read_active_plan() -> Optional[Dict[str, Any]]:
+            if not os.path.isdir(runtime_dir):
+                return None
+            for name in os.listdir(runtime_dir):
+                if name.startswith(".teardown_plan_") and name.endswith(".json"):
+                    with open(os.path.join(runtime_dir, name), "r", encoding="utf-8") as fh:
+                        return json.load(fh)
+            return None
+
+        def fake_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            cmd_list = list(cmd)
+            seen_cmds.append(cmd_list)
+            if cmd_list[1:] == ["-V"]:
+                return 0, "ip utility", ""
+            if cmd_list[1:] == ["genkey"]:
+                return 0, "cHJpdmF0ZWtleWJhc2U2NGZvcnRlc3Rpbmdvbmx5MTIz=\n", ""
+            if cmd_list[1:3] == ["rule", "show"]:
+                return (
+                    0,
+                    "0:\tfrom all lookup local\n"
+                    "4000:\tfrom all lookup early_netd\n"
+                    "10000:\tfrom all fwmark 0xc0000/0xd0000 lookup legacy_system\n",
+                    "",
+                )
+            if cmd_list[1:3] == ["rule", "add"]:
+                plan_on_disk = _read_active_plan()
+                if plan_on_disk is not None:
+                    observed_plan_at_rule_add.update(plan_on_disk)
+                return 0, "", ""
+            if cmd_list[1:4] == ["show", "wg-lab0", "dump"]:
+                return (
+                    0,
+                    "priv\tlocalpub\t51820\toff\n"
+                    "peerpub\t(none)\t127.0.0.1:51821\t10.99.77.2/32\t1734567890\t148\t220\toff\n",
+                    "",
+                )
+            if cmd_list[1:4] == ["addr", "show", "dev"]:
+                return 0, "inet 10.77.77.2/24 brd 10.77.77.255 scope global rndis0\n", ""
+            if cmd_list[1:3] == ["link", "show"]:
+                return 1, "", "does not exist"
+            if cmd_list[1:3] == ["netns", "list"]:
+                return 0, "", ""
+            return 0, "", ""
+
+        fake_diag = os.path.join(self.tmpdir, "diag")
+        with open(fake_diag, "w", encoding="utf-8") as fh:
+            fh.write("diag")
+
+        cfg = probe.ProbeConfig(
+            stage2_active=True,
+            duration_s=15,
+            diag_path=fake_diag,
+            install_signals=False,
+            enable_watchdog=True,
+        )
+        report = probe.run_probe(
+            cfg,
+            env=env_with_opt,
+            which_fn=lambda name: f"/sbin/{name}" if name in ("ip", "tc", "wg", "bridge") else None,
+            run_cmd=fake_run,
+            netlink_probe_fn=lambda: {
+                "available": True,
+                "status": "OK",
+                "reason": "OK",
+                "family_id": 29,
+                "family_name": "wireguard",
+                "detail": "ok",
+            },
+            deck_probe_fn=lambda **_kw: {"healthy": True, "http_status": 200},
+            wg_runner=lambda **kw: wireguard.run_wireguard_stage2(
+                **kw,
+                pubkey_runner=lambda _wg, _priv: (0, "cHVibGlja2V5YmFzZTY0Zm9ydGVzdGluZ29ubHkxMjM=\n", ""),
+                udp_probe_fn=lambda _ip, _port, _payload: None,
+            ),
+            htb_runner=lambda **_kw: {"status": "VERIFIED", "reason": "OK"},
+            peer_server_starter=lambda **_kw: {"ok": True},
+        )
+
+        self.assertEqual(report["status"], "VERIFIED")
+        self.assertTrue(report["teardown"]["verification"]["clean"])
+        # Because Stage 1 observed a rule at priority 4000, priority 3999 was selected and synced BEFORE ip rule add.
+        expected_rule = {"priority": 3999, "to": "10.99.77.0/30", "table": 51820}
+        self.assertEqual(observed_plan_at_rule_add.get("ip_rules"), [expected_rule])
+        self.assertEqual(observed_plan_at_rule_add.get("route_tables"), [51820])
+
+        rule_del_idx = seen_cmds.index(
+            ["/sbin/ip", "rule", "del", "pref", "3999", "to", "10.99.77.0/30", "lookup", "51820"]
+        )
+        route_flush_idx = seen_cmds.index(["/sbin/ip", "route", "flush", "table", "51820"])
+        link_del_idx = seen_cmds.index(["/sbin/ip", "link", "del", "dev", "wg-lab0"])
+        self.assertLess(rule_del_idx, link_del_idx)
+        self.assertLess(route_flush_idx, link_del_idx)
+
+
 if __name__ == "__main__":
     unittest.main()
