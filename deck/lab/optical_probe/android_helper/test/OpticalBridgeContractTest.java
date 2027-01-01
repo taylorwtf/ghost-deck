@@ -137,6 +137,9 @@ public final class OpticalBridgeContractTest {
 
         // 6. Hardened OpticalFrameWriter non-finite timestamp rejection
         runTimestampHardeningTests();
+
+        // 7. Regression: repeated post-open failures advance backoff until a LIVE write succeeds
+        runPostOpenFailureBackoffRegressionTest();
     }
 
     private static void runDownsamplerHardeningTests() {
@@ -287,6 +290,63 @@ public final class OpticalBridgeContractTest {
         }
         if (!rejectedCap) {
             throw new AssertionError("Expected IllegalArgumentException when maxDelayMs < initialDelayMs");
+        }
+    }
+
+    private static void runPostOpenFailureBackoffRegressionTest() throws Exception {
+        File tmpDir = Files.createTempDirectory("camera2_post_open_backoff_").toFile();
+        try {
+            OpticalFrameWriter writer = new OpticalFrameWriter(tmpDir);
+            ReconnectBackoff backoff = new ReconnectBackoff();
+            File frameFile = new File(tmpDir, "optical_frame.json");
+            double ts = 1766198500.0;
+
+            // Simulate repeated post-open failures (camera opens, but session/capture fails before
+            // any LIVE frame is written): backoff must advance 5000 -> 10000 -> 15000 -> 15000 ms
+            // without being reset prematurely on camera open.
+            long[] expectedDelaysMs = new long[]{5000L, 10000L, 15000L, 15000L};
+            for (int i = 0; i < expectedDelaysMs.length; i++) {
+                writer.writeStandby(ts, "STANDBY_CAMERA_BUSY", "0");
+                String standbyJson = new String(
+                        Files.readAllBytes(frameFile.toPath()), StandardCharsets.UTF_8);
+                if (!standbyJson.contains("\"status\":\"STANDBY\"")
+                        || !standbyJson.contains("\"reason\":\"STANDBY_CAMERA_BUSY\"")) {
+                    throw new AssertionError("Expected STANDBY frame on failure " + i + ": " + standbyJson);
+                }
+                long delayMs = backoff.nextDelayMs();
+                assertLongEq(
+                        expectedDelaysMs[i],
+                        delayMs,
+                        "post-open failure " + (i + 1) + " backoff delay");
+                ts += delayMs / 1000.0;
+            }
+
+            // Once a LIVE frame actually writes, backoff resets to 5000 ms for future failures.
+            int[] liveGrid = new int[LumaDownsampler.GRID_SIZE];
+            for (int i = 0; i < liveGrid.length; i++) {
+                liveGrid[i] = 128;
+            }
+            writer.writeLiveFrame(ts, "0", LumaDownsampler.GRID_WIDTH, LumaDownsampler.GRID_HEIGHT, liveGrid);
+            backoff.reset();
+
+            String liveJson = new String(
+                    Files.readAllBytes(frameFile.toPath()), StandardCharsets.UTF_8);
+            if (!liveJson.contains("\"status\":\"LIVE\"")) {
+                throw new AssertionError("Expected LIVE frame after recovery: " + liveJson);
+            }
+            assertLongEq(5000L, backoff.currentDelayMs(), "backoff peek after LIVE write reset");
+            assertLongEq(5000L, backoff.nextDelayMs(), "first retry delay after LIVE write reset");
+            assertLongEq(10000L, backoff.nextDelayMs(), "second retry delay after LIVE write reset");
+        } finally {
+            File[] files = tmpDir.listFiles();
+            if (files != null) {
+                for (File f : files) {
+                    //noinspection ResultOfMethodCallIgnored
+                    f.delete();
+                }
+            }
+            //noinspection ResultOfMethodCallIgnored
+            tmpDir.delete();
         }
     }
 
