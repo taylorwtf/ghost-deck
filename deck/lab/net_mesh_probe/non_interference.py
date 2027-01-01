@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import http.client
 import os
+import re
 import shutil
 import stat
 import time
@@ -40,6 +41,7 @@ def snapshot_rndis0(
             "interface": iface,
             "expected_cidr": expected_cidr,
             "present": False,
+            "link_up": False,
             "has_expected_addr": False,
             "status": "STANDBY",
             "detail": "ip binary unavailable",
@@ -51,25 +53,45 @@ def snapshot_rndis0(
             "interface": iface,
             "expected_cidr": expected_cidr,
             "present": False,
+            "link_up": False,
             "has_expected_addr": False,
             "status": "ABSENT",
             "detail": err.strip() or f"interface {iface} not present (rc={rc})",
         }
 
-    has_addr = expected_cidr in out
-    link_up = "UP" in out.splitlines()[0] if out.splitlines() else False
+    lines = out.splitlines()
+    has_addr = any(
+        len(parts) >= 2 and parts[0] in ("inet", "inet6") and parts[1] == expected_cidr
+        for parts in (line.split() for line in lines)
+    )
+    link_up = False
+    if lines:
+        flags_match = re.search(r"<([^>]*)>", lines[0])
+        if flags_match:
+            flags = [tok.strip() for tok in flags_match.group(1).split(",") if tok.strip()]
+            link_up = "UP" in flags
+
+    if has_addr and link_up:
+        status = "OK"
+        detail = f"{iface} holds {expected_cidr}"
+    elif has_addr and not link_up:
+        status = "DEGRADED"
+        detail = f"{iface} holds {expected_cidr} but link is down"
+    elif not has_addr and link_up:
+        status = "DEGRADED"
+        detail = f"{iface} present but missing {expected_cidr}"
+    else:
+        status = "DEGRADED"
+        detail = f"{iface} link is down and missing {expected_cidr}"
+
     return {
         "interface": iface,
         "expected_cidr": expected_cidr,
         "present": True,
         "link_up": link_up,
         "has_expected_addr": has_addr,
-        "status": "OK" if has_addr else "DEGRADED",
-        "detail": (
-            f"{iface} holds {expected_cidr}"
-            if has_addr
-            else f"{iface} present but missing {expected_cidr}"
-        ),
+        "status": status,
+        "detail": detail,
     }
 
 
@@ -123,6 +145,13 @@ def snapshot_deck_server(
                 pass
 
 
+def _normalize_fd_path(path: str) -> str:
+    norm = os.path.normpath(path)
+    if norm.startswith("//"):
+        norm = "/" + norm.lstrip("/")
+    return norm
+
+
 def _self_open_fds_targeting(target_path: str, proc_fd_dir: str = "/proc/self/fd") -> List[str]:
     hits: List[str] = []
     if not os.path.isdir(proc_fd_dir):
@@ -131,13 +160,24 @@ def _self_open_fds_targeting(target_path: str, proc_fd_dir: str = "/proc/self/fd
         entries = os.listdir(proc_fd_dir)
     except OSError:
         return hits
+
+    targets = {_normalize_fd_path(target_path)}
+    try:
+        if os.path.exists(target_path):
+            targets.add(_normalize_fd_path(os.path.realpath(target_path)))
+    except OSError:
+        pass
+
+    deleted_suffix = " (deleted)"
     for name in entries:
         link_path = os.path.join(proc_fd_dir, name)
         try:
             dest = os.readlink(link_path)
         except OSError:
             continue
-        if dest == target_path:
+        if dest.endswith(deleted_suffix):
+            dest = dest[: -len(deleted_suffix)]
+        if _normalize_fd_path(dest) in targets:
             hits.append(name)
     return hits
 
@@ -224,8 +264,11 @@ def compare_non_interference(
     post_r = post.get("rndis0") or {}
     if pre_r.get("present") and not post_r.get("present"):
         regressions.append("rndis0_interface_disappeared")
-    elif pre_r.get("has_expected_addr") and not post_r.get("has_expected_addr"):
-        regressions.append("rndis0_lost_expected_addr")
+    else:
+        if pre_r.get("has_expected_addr") and not post_r.get("has_expected_addr"):
+            regressions.append("rndis0_lost_expected_addr")
+        if pre_r.get("link_up") and not post_r.get("link_up"):
+            regressions.append("rndis0_link_down")
 
     pre_d = pre.get("deck_server") or {}
     post_d = post.get("deck_server") or {}

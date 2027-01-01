@@ -3284,6 +3284,217 @@ class TestNonInterferenceAndLocalHttpBenchmark(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_snapshot_rndis0_exact_cidr_and_flag_token_parsing(self) -> None:
+        # Substring CIDR 110.77.77.2/24 must not match 10.77.77.2/24.
+        snap_sub_cidr = non_interference.snapshot_rndis0(
+            ip_path="/sbin/ip",
+            run_cmd=lambda _c, _t: (
+                0,
+                "4: rndis0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500\n"
+                "    inet 110.77.77.2/24 brd 110.77.77.255 scope global rndis0\n",
+                "",
+            ),
+        )
+        self.assertTrue(snap_sub_cidr["present"])
+        self.assertTrue(snap_sub_cidr["link_up"])
+        self.assertFalse(snap_sub_cidr["has_expected_addr"])
+        self.assertEqual(snap_sub_cidr["status"], "DEGRADED")
+        self.assertIn("missing 10.77.77.2/24", snap_sub_cidr["detail"])
+
+        # CIDR on non-inet line must not match, while exact inet6 match works.
+        snap_non_inet = non_interference.snapshot_rndis0(
+            ip_path="/sbin/ip",
+            run_cmd=lambda _c, _t: (
+                0,
+                "4: rndis0: <BROADCAST,MULTICAST,UP> mtu 1500\n"
+                "    link/ether 02:00:00:00:00:01 brd 10.77.77.2/24\n",
+                "",
+            ),
+        )
+        self.assertFalse(snap_non_inet["has_expected_addr"])
+        self.assertEqual(snap_non_inet["status"], "DEGRADED")
+
+        snap_inet6 = non_interference.snapshot_rndis0(
+            expected_cidr="fd00::2/64",
+            ip_path="/sbin/ip",
+            run_cmd=lambda _c, _t: (
+                0,
+                "4: rndis0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500\n"
+                "    inet6 fd00::2/64 scope global\n",
+                "",
+            ),
+        )
+        self.assertTrue(snap_inet6["has_expected_addr"])
+        self.assertTrue(snap_inet6["link_up"])
+        self.assertEqual(snap_inet6["status"], "OK")
+
+        # LOWER_UP without exact UP flag must report link_up=False and DEGRADED.
+        snap_lower_up = non_interference.snapshot_rndis0(
+            ip_path="/sbin/ip",
+            run_cmd=lambda _c, _t: (
+                0,
+                "4: rndis0: <BROADCAST,MULTICAST,LOWER_UP> mtu 1500\n"
+                "    inet 10.77.77.2/24 brd 10.77.77.255 scope global rndis0\n",
+                "",
+            ),
+        )
+        self.assertTrue(snap_lower_up["has_expected_addr"])
+        self.assertFalse(snap_lower_up["link_up"])
+        self.assertEqual(snap_lower_up["status"], "DEGRADED")
+        self.assertIn("link is down", snap_lower_up["detail"])
+
+        # Interface name containing UP (BACKUP0) without UP flag must report link_up=False.
+        snap_backup0 = non_interference.snapshot_rndis0(
+            iface="BACKUP0",
+            ip_path="/sbin/ip",
+            run_cmd=lambda _c, _t: (
+                0,
+                "4: BACKUP0: <BROADCAST,MULTICAST> mtu 1500 state DOWN\n"
+                "    inet 10.77.77.2/24 brd 10.77.77.255 scope global BACKUP0\n",
+                "",
+            ),
+        )
+        self.assertTrue(snap_backup0["has_expected_addr"])
+        self.assertFalse(snap_backup0["link_up"])
+        self.assertEqual(snap_backup0["status"], "DEGRADED")
+
+        # Empty output and missing angle-bracketed flags default link_up to False safely.
+        snap_empty = non_interference.snapshot_rndis0(
+            ip_path="/sbin/ip",
+            run_cmd=lambda _c, _t: (0, "", ""),
+        )
+        self.assertTrue(snap_empty["present"])
+        self.assertFalse(snap_empty["link_up"])
+        self.assertFalse(snap_empty["has_expected_addr"])
+        self.assertEqual(snap_empty["status"], "DEGRADED")
+        self.assertIn("link is down", snap_empty["detail"])
+
+        snap_no_brackets = non_interference.snapshot_rndis0(
+            ip_path="/sbin/ip",
+            run_cmd=lambda _c, _t: (
+                0,
+                "4: rndis0: UP mtu 1500\n"
+                "    inet 10.77.77.2/24 brd 10.77.77.255 scope global rndis0\n",
+                "",
+            ),
+        )
+        self.assertFalse(snap_no_brackets["link_up"])
+        self.assertTrue(snap_no_brackets["has_expected_addr"])
+        self.assertEqual(snap_no_brackets["status"], "DEGRADED")
+
+        # STANDBY and ABSENT return dicts include link_up: False.
+        snap_standby = non_interference.snapshot_rndis0(ip_path="")
+        self.assertEqual(snap_standby["status"], "STANDBY")
+        self.assertIn("link_up", snap_standby)
+        self.assertFalse(snap_standby["link_up"])
+
+        snap_absent = non_interference.snapshot_rndis0(
+            ip_path="/sbin/ip",
+            run_cmd=lambda _c, _t: (1, "", "Device \"rndis0\" does not exist."),
+        )
+        self.assertEqual(snap_absent["status"], "ABSENT")
+        self.assertIn("link_up", snap_absent)
+        self.assertFalse(snap_absent["link_up"])
+
+    def test_compare_non_interference_rndis0_link_down_and_combined_regressions(self) -> None:
+        snap_up_addr = non_interference.snapshot_rndis0(
+            ip_path="/sbin/ip",
+            run_cmd=lambda _c, _t: (
+                0,
+                "4: rndis0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500\n"
+                "    inet 10.77.77.2/24 brd 10.77.77.255 scope global rndis0\n",
+                "",
+            ),
+        )
+        snap_down_addr = non_interference.snapshot_rndis0(
+            ip_path="/sbin/ip",
+            run_cmd=lambda _c, _t: (
+                0,
+                "4: rndis0: <BROADCAST,MULTICAST> mtu 1500 state DOWN\n"
+                "    inet 10.77.77.2/24 brd 10.77.77.255 scope global rndis0\n",
+                "",
+            ),
+        )
+        snap_down_no_addr = non_interference.snapshot_rndis0(
+            ip_path="/sbin/ip",
+            run_cmd=lambda _c, _t: (
+                0,
+                "4: rndis0: <BROADCAST,MULTICAST> mtu 1500 state DOWN\n",
+                "",
+            ),
+        )
+        snap_absent = non_interference.snapshot_rndis0(
+            ip_path="/sbin/ip",
+            run_cmd=lambda _c, _t: (1, "", "does not exist"),
+        )
+
+        # UP -> DOWN while keeping expected address triggers rndis0_link_down.
+        cmp_link_down = non_interference.compare_non_interference(
+            {"rndis0": snap_up_addr},
+            {"rndis0": snap_down_addr},
+        )
+        self.assertTrue(cmp_link_down["interference_detected"])
+        self.assertEqual(cmp_link_down["regressions"], ["rndis0_link_down"])
+
+        # Combined address loss and link down reports both regressions.
+        cmp_both = non_interference.compare_non_interference(
+            {"rndis0": snap_up_addr},
+            {"rndis0": snap_down_no_addr},
+        )
+        self.assertTrue(cmp_both["interference_detected"])
+        self.assertIn("rndis0_lost_expected_addr", cmp_both["regressions"])
+        self.assertIn("rndis0_link_down", cmp_both["regressions"])
+
+        # Already down in pre snapshot must not trigger false rndis0_link_down.
+        cmp_already_down = non_interference.compare_non_interference(
+            {"rndis0": snap_down_addr},
+            {"rndis0": snap_down_addr},
+        )
+        self.assertFalse(cmp_already_down["interference_detected"])
+        self.assertEqual(cmp_already_down["regressions"], [])
+
+        # Interface disappearance reports only rndis0_interface_disappeared.
+        cmp_disappeared = non_interference.compare_non_interference(
+            {"rndis0": snap_up_addr},
+            {"rndis0": snap_absent},
+        )
+        self.assertTrue(cmp_disappeared["interference_detected"])
+        self.assertEqual(cmp_disappeared["regressions"], ["rndis0_interface_disappeared"])
+
+    def test_self_open_fds_targeting_normalizes_and_strips_deleted_suffix(self) -> None:
+        fake_fd_dir = os.path.join(self.tmpdir, "proc_fd")
+        os.makedirs(fake_fd_dir)
+
+        # Non-existent target (/dev/diag) must still match lexically normalized and deleted symlinks.
+        os.symlink("//dev/diag", os.path.join(fake_fd_dir, "3"))
+        os.symlink("/dev/diag (deleted)", os.path.join(fake_fd_dir, "4"))
+        os.symlink("//dev/diag (deleted)", os.path.join(fake_fd_dir, "5"))
+        os.symlink("/dev/./diag", os.path.join(fake_fd_dir, "6"))
+        os.symlink("/dev/diag2", os.path.join(fake_fd_dir, "7"))
+        os.symlink("socket:[12345]", os.path.join(fake_fd_dir, "8"))
+
+        hits = non_interference._self_open_fds_targeting("/dev/diag", proc_fd_dir=fake_fd_dir)
+        self.assertEqual(set(hits), {"3", "4", "5", "6"})
+
+        # Existing symlink target resolves via os.path.realpath as well.
+        real_diag = os.path.join(self.tmpdir, "real_diag")
+        with open(real_diag, "w", encoding="utf-8") as fh:
+            fh.write("diag")
+        sym_diag = os.path.join(self.tmpdir, "sym_diag")
+        os.symlink(real_diag, sym_diag)
+
+        real_fd_dir = os.path.join(self.tmpdir, "proc_fd_real")
+        os.makedirs(real_fd_dir)
+        os.symlink(real_diag, os.path.join(real_fd_dir, "10"))
+        os.symlink(f"{real_diag} (deleted)", os.path.join(real_fd_dir, "11"))
+        os.symlink(f"//{real_diag.lstrip('/')}", os.path.join(real_fd_dir, "12"))
+        os.symlink(os.path.join(self.tmpdir, "other"), os.path.join(real_fd_dir, "13"))
+
+        snap = non_interference.snapshot_dev_diag(diag_path=sym_diag, proc_fd_dir=real_fd_dir)
+        self.assertEqual(set(snap["self_open_fds"]), {"10", "11", "12"})
+        self.assertFalse(snap["untouched"])
+        self.assertEqual(snap["status"], "INTERFERENCE")
+
     def test_snapshot_deck_server_handles_http_exceptions_and_value_errors(self) -> None:
         cases = [
             ("bad_status_line", b"MALFORMED_LINE\r\n\r\n"),
