@@ -6691,8 +6691,45 @@ def get_rfmap_snapshot(now=None, out_dir=None, max_stale_s=None):
 # --- END READ-ONLY /api/rfmap STATUS ---
 
 
+CONTROL_IP_TOS = 0x10  # IPTOS_LOWDELAY — matches HTB u32 class 1:10
+BULK_IP_TOS = 0x00  # default/unmarked — falls through to HTB class 1:20
+
+
+def _route_ip_tos(path):
+    """Return IP_TOS for a request path: 0x00 for bulk routes, 0x10 for control."""
+    path_only = (path or "").split("?", 1)[0]
+    if (
+        path_only.startswith("/ring/")
+        or path_only.startswith("/api/export/")
+        or path_only.startswith("/api/exportfile")
+    ):
+        return BULK_IP_TOS
+    return CONTROL_IP_TOS
+
+
+def _set_socket_ip_tos(sock, tos):
+    """Apply IP_TOS on an IPv4 socket, safely ignoring OSError on unsupported/closed sockets."""
+    if sock is None:
+        return False
+    try:
+        if getattr(sock, "family", None) != socket.AF_INET:
+            return False
+        sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, int(tos))
+        return True
+    except OSError:
+        return False
+
+
 class H(BaseHTTPRequestHandler):
     timeout = DEFAULT_REQUEST_TIMEOUT
+
+    def _apply_route_ip_tos(self, path=None, tos=None):
+        target_tos = (
+            _route_ip_tos(getattr(self, "path", "") if path is None else path)
+            if tos is None
+            else int(tos)
+        )
+        return _set_socket_ip_tos(getattr(self, "connection", None), target_tos)
 
     def setup(self):
         if self.timeout == DEFAULT_REQUEST_TIMEOUT or "DECK_HTTP_TIMEOUT" in os.environ:
@@ -7043,6 +7080,7 @@ class H(BaseHTTPRequestHandler):
             if ws_acquired:
                 ws_sem.release()
     def _send(self, code, body, ctype="application/json", extra_headers=None):
+        self._apply_route_ip_tos()
         b = body.encode() if isinstance(body, str) else body
         self.send_response(code)
         if code != 304:
@@ -7067,6 +7105,7 @@ class H(BaseHTTPRequestHandler):
             return
         self._send(200, payload_bytes, "application/json", extra_headers=hdrs)
     def _send_stream(self, code, chunks, ctype="application/octet-stream", extra_headers=None):
+        self._apply_route_ip_tos()
         self.close_connection = True
         self.send_response(code)
         self.send_header("Content-Type", ctype)
@@ -7097,6 +7136,7 @@ class H(BaseHTTPRequestHandler):
         self._send(code, json.dumps({key: message}))
     def _send_file_range(self, fp):
         import mimetypes
+        self._apply_route_ip_tos()
         if not os.path.isfile(fp):
             self._send(404, b'not found', 'text/plain'); return
         st = os.stat(fp)
@@ -7357,6 +7397,7 @@ class H(BaseHTTPRequestHandler):
             _OP_GEN_LOCK.release()
     def do_GET(self):
         path_only = self.path.split("?", 1)[0]
+        self._apply_route_ip_tos(path_only)
         if path_only == "/map" or path_only.startswith("/map/") or path_only.startswith("/ham/"):
             if not self._check_origin_and_host():
                 return
@@ -7799,6 +7840,7 @@ class H(BaseHTTPRequestHandler):
         if not self._check_origin_and_host():
             return
         path_only = self.path.split("?", 1)[0]
+        self._apply_route_ip_tos(path_only)
         fleet_bound_node_id = None
         if path_only == "/api/fleet/ingest":
             authed_tok, fleet_bound_node_id = self._require_fleet_ingest_auth()
