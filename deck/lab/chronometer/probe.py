@@ -132,6 +132,7 @@ def _build_cycle_status(
         "ref_id": fusion_result["ref_id"],
         "offset_s": fusion_result["offset_s"],
         "sample": sample.to_dict() if sample is not None else None,
+        "gnss_artifacts": fusion_result.get("gnss_artifacts"),
         "discipline": discipline_status,
         "rtc": fusion_result["rtc"],
         "capabilities": capabilities,
@@ -144,8 +145,8 @@ def _build_cycle_status(
 def run_chronometer(
     *,
     out_dir: Path = DEFAULT_OUT_DIR,
-    gnss_status_path: Path = DEFAULT_GNSS_STATUS_PATH,
-    gnss_jsonl_path: Path = DEFAULT_GNSS_JSONL_PATH,
+    gnss_status_path: Optional[Path] = None,
+    gnss_jsonl_path: Optional[Path] = None,
     decode_state_path: Path = DEFAULT_DECODE_STATE_PATH,
     rtc_path: Path = DEFAULT_RTC_PATH,
     max_gnss_age_s: float = DEFAULT_MAX_GNSS_AGE_S,
@@ -208,6 +209,7 @@ def run_chronometer(
             rtc_path=rtc_path,
             max_gnss_age_s=max_gnss_age_s,
             max_decode_state_age_s=max_decode_state_age_s,
+            env=env_map,
         )
         discipliner = ClockDiscipliner(
             apply_enabled=is_apply_enabled(env_map),
@@ -297,14 +299,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--gnss-status",
         type=Path,
-        default=DEFAULT_GNSS_STATUS_PATH,
-        help="Path to gnss_probe out/status.json.",
+        default=None,
+        help=(
+            "Explicit path to gnss_probe status.json "
+            "(defaults to lab_runtime_dir('gnss_probe') with legacy out/ fallback)."
+        ),
     )
     parser.add_argument(
         "--gnss-jsonl",
         type=Path,
-        default=DEFAULT_GNSS_JSONL_PATH,
-        help="Path to gnss_probe out/gnss_lab.jsonl.",
+        default=None,
+        help=(
+            "Explicit path to gnss_probe gnss_lab.jsonl "
+            "(defaults to lab_runtime_dir('gnss_probe') with legacy out/ fallback)."
+        ),
     )
     parser.add_argument(
         "--decode-state",

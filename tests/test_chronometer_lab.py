@@ -3980,6 +3980,150 @@ class TestChronometerLab(unittest.TestCase):
             self.assertEqual(res_missing["errno"], errno.ENOENT)
             self.assertEqual(res_missing["errno_name"], "ENOENT")
 
+    def test_gnss_artifact_resolver_runtime_preference_legacy_fallback_and_driver_standby(
+        self,
+    ) -> None:
+        from deck.lab.chronometer import (
+            DEFAULT_GNSS_OUT_DIR,
+            DEFAULT_OUT_DIR,
+            LEGACY_GNSS_OUT_DIR,
+        )
+        from deck.lab.gnss_probe import STATE_STANDBY_NO_USB_DRIVER
+        from deck.lab.runtime import (
+            ARTIFACT_SOURCE_LEGACY,
+            ARTIFACT_SOURCE_RUNTIME,
+            ENV_RUNTIME_ROOT,
+        )
+
+        # Default paths align with lab_runtime_dir under /data/local/lab/
+        self.assertEqual(DEFAULT_OUT_DIR, Path("/data/local/lab/chronometer"))
+        self.assertEqual(DEFAULT_GNSS_OUT_DIR, Path("/data/local/lab/gnss_probe"))
+        self.assertTrue(str(LEGACY_GNSS_OUT_DIR).endswith("gnss_probe/out"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rt_root = root / "runtime_root"
+            legacy_gnss = root / "legacy_gnss_out"
+            legacy_gnss.mkdir(parents=True, exist_ok=True)
+            decode_state = root / "decode_state.json"
+            missing_rtc = root / "no_rtc0"
+            chron_out = root / "chron_out"
+
+            now = parse_utc_iso("2026-12-18T12:35:00Z")
+            assert now is not None
+
+            # 1. Legacy GNSS status.json present, runtime absent -> falls back to legacy with deprecation warning
+            write_json_atomic(
+                legacy_gnss / "status.json",
+                {
+                    "ts": now - 2.0,
+                    "utc_time": "2026-12-18T12:34:58.500000Z",
+                    "state": STATE_LIVE_USB_NMEA,
+                    "sats": 7,
+                },
+            )
+            env = {ENV_OPT_IN: "1", ENV_RUNTIME_ROOT: str(rt_root)}
+            fusion = ChronometerFusion(
+                decode_state_path=decode_state,
+                rtc_path=missing_rtc,
+                env=env,
+                legacy_gnss_dir=legacy_gnss,
+            )
+            polled_legacy = fusion.poll(now_ts=now)
+            self.assertEqual(polled_legacy["state"], STATE_LIVE_GNSS)
+            self.assertAlmostEqual(polled_legacy["offset_s"], 0.5, places=3)
+            self.assertEqual(
+                polled_legacy["gnss_artifacts"]["source_tier"],
+                ARTIFACT_SOURCE_LEGACY,
+            )
+            self.assertEqual(
+                polled_legacy["gnss_artifacts"]["status_path"],
+                str(legacy_gnss / "status.json"),
+            )
+            self.assertIsNotNone(polled_legacy["gnss_artifacts"]["deprecation_warning"])
+
+            # 2. Live runtime status.json appears -> runtime strictly wins over legacy (no warning)
+            rt_gnss = rt_root / "gnss_probe"
+            rt_gnss.mkdir(parents=True, exist_ok=True)
+            write_json_atomic(
+                rt_gnss / "status.json",
+                {
+                    "ts": now - 1.0,
+                    "utc_time": "2026-12-18T12:34:59.250000Z",
+                    "state": STATE_LIVE_USB_NMEA,
+                    "sats": 10,
+                },
+            )
+            polled_rt = fusion.poll(now_ts=now)
+            self.assertEqual(polled_rt["state"], STATE_LIVE_GNSS)
+            self.assertAlmostEqual(polled_rt["offset_s"], 0.25, places=3)
+            self.assertEqual(
+                polled_rt["gnss_artifacts"]["source_tier"],
+                ARTIFACT_SOURCE_RUNTIME,
+            )
+            self.assertEqual(
+                polled_rt["gnss_artifacts"]["status_path"],
+                str(rt_gnss / "status.json"),
+            )
+            self.assertIsNone(polled_rt["gnss_artifacts"]["deprecation_warning"])
+
+            # 3. Runtime status.json reports STANDBY_NO_USB_DRIVER -> recognized, blocks stale JSONL, falls back cleanly
+            (rt_gnss / "gnss_lab.jsonl").write_text(
+                json.dumps(
+                    {
+                        "ts": now - 5.0,
+                        "utc_time": "2026-12-18T12:34:55.000000Z",
+                        "state": STATE_LIVE_USB_NMEA,
+                        "fix_valid": True,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            write_json_atomic(
+                rt_gnss / "status.json",
+                {
+                    "ts": now - 1.0,
+                    "utc_time": "2026-12-18T12:34:59Z",
+                    "state": STATE_STANDBY_NO_USB_DRIVER,
+                    "lat": None,
+                    "lon": None,
+                    "alt": None,
+                    "synthetic_rows": 0,
+                },
+            )
+            polled_no_drv = fusion.poll(now_ts=now)
+            self.assertEqual(polled_no_drv["state"], STATE_STANDBY)
+            self.assertEqual(polled_no_drv["stratum"], 16)
+            self.assertEqual(
+                polled_no_drv["gnss_artifacts"]["gnss_state"],
+                STATE_STANDBY_NO_USB_DRIVER,
+            )
+            self.assertIn(STATE_STANDBY_NO_USB_DRIVER, polled_no_drv["reason"])
+
+            # 4. run_chronometer records resolved gnss_artifacts in status.json
+            snap = run_chronometer(
+                out_dir=chron_out,
+                decode_state_path=decode_state,
+                rtc_path=missing_rtc,
+                env=env,
+                max_iterations=1,
+            )
+            self.assertIn("gnss_artifacts", snap)
+            self.assertEqual(
+                snap["gnss_artifacts"]["status_path"],
+                str(rt_gnss / "status.json"),
+            )
+            self.assertEqual(
+                snap["gnss_artifacts"]["source_tier"],
+                ARTIFACT_SOURCE_RUNTIME,
+            )
+            disk_snap = json.loads((chron_out / "status.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                disk_snap["gnss_artifacts"]["status_path"],
+                str(rt_gnss / "status.json"),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -41,6 +41,7 @@ from deck.lab.gnss_probe import (
     STATE_LIVE_USB_NMEA,
     STATE_LIVE_USB_UBX,
     STATE_STANDBY_NO_FIX,
+    STATE_STANDBY_NO_USB_DRIVER,
     STATE_STANDBY_NO_USB_SERIAL,
     STATE_STANDBY_USB_PERM_DENIED,
 )
@@ -856,11 +857,16 @@ class PosixSerialReader:
 
     @staticmethod
     def _configure_termios(fd: int, baud: int) -> None:
+        if isinstance(baud, bool) or baud not in BAUD_MAP:
+            supported = ", ".join(str(b) for b in sorted(BAUD_MAP))
+            raise ValueError(
+                f"Unsupported serial baud rate: {baud!r} (supported: {supported})"
+            )
         if not os.isatty(fd):
             return
-        baud_const = BAUD_MAP.get(baud, termios.B9600)
+        baud_const = BAUD_MAP[baud]
         attrs = termios.tcgetattr(fd)
-        # Raw 8N1, no flow control, no echo, local receiver enabled
+        # Raw 8N1, no software/hardware flow control, no echo, local receiver enabled
         attrs[0] &= ~(
             termios.IGNBRK
             | termios.BRKINT
@@ -870,9 +876,15 @@ class PosixSerialReader:
             | termios.IGNCR
             | termios.ICRNL
             | termios.IXON
+            | termios.IXOFF
+            | termios.IXANY
         )
         attrs[1] &= ~termios.OPOST
-        attrs[2] &= ~(termios.CSIZE | termios.PARENB)
+        cflag_clear = termios.CSIZE | termios.PARENB | termios.CSTOPB
+        crtscts = getattr(termios, "CRTSCTS", 0)
+        if crtscts:
+            cflag_clear |= crtscts
+        attrs[2] &= ~cflag_clear
         attrs[2] |= termios.CS8 | termios.CREAD | termios.CLOCAL
         attrs[3] &= ~(
             termios.ECHO
@@ -1140,7 +1152,11 @@ class SelfHealingGnssCapture:
                     reason = (
                         "usb_serial_permission_denied"
                         if finder_state == STATE_STANDBY_USB_PERM_DENIED
-                        else "no_usb_serial_device_detected"
+                        else (
+                            "no_usb_serial_kernel_driver_detected"
+                            if finder_state == STATE_STANDBY_NO_USB_DRIVER
+                            else "no_usb_serial_device_detected"
+                        )
                     )
                     last_snap = self._emit_status(
                         state=finder_state,

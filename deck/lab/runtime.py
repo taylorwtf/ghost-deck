@@ -66,6 +66,9 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
 DEFAULT_RUNTIME_ROOT = "/data/local/lab"
 ENV_RUNTIME_ROOT = "DECK_LAB_RUNTIME_ROOT"
 
+ARTIFACT_SOURCE_RUNTIME = "runtime"
+ARTIFACT_SOURCE_LEGACY = "legacy"
+
 STANDBY_LOCK_CONTENDED = "STANDBY_LOCK_CONTENDED"
 STANDBY_LOCK_UNSAFE_SYMLINK = "STANDBY_LOCK_UNSAFE_SYMLINK"
 STANDBY_LOCK_INVALID_FILE = "STANDBY_LOCK_INVALID_FILE"
@@ -161,6 +164,87 @@ def lab_runtime_path(
     if create_parent:
         os.makedirs(target.parent, exist_ok=True)
     return target
+
+
+@dataclasses.dataclass(frozen=True)
+class ResolvedArtifactPath:
+    """Resolved lab artifact path along with its source tier (``runtime`` vs ``legacy``)."""
+
+    path: Path
+    source_tier: str
+    runtime_path: Path
+    legacy_path: Optional[Path] = None
+    deprecation_warning: Optional[str] = None
+
+    @property
+    def is_legacy(self) -> bool:
+        return self.source_tier == ARTIFACT_SOURCE_LEGACY
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "path": str(self.path),
+            "source_tier": self.source_tier,
+            "runtime_path": str(self.runtime_path),
+            "legacy_path": str(self.legacy_path) if self.legacy_path is not None else None,
+            "deprecation_warning": self.deprecation_warning,
+        }
+
+
+def resolve_lab_artifact_path(
+    module: str,
+    *parts: str,
+    legacy_dir: Optional[Union[str, os.PathLike[str]]] = None,
+    probe_filename: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> ResolvedArtifactPath:
+    """Resolve a lab module directory or artifact path with optional legacy repo ``out/`` fallback.
+
+    Returns ``lab_runtime_dir(module)`` (tier ``"runtime"``) by default. Only falls
+    back to ``legacy_dir`` (tier ``"legacy"``) when ``legacy_dir`` is supplied, the
+    runtime artifact is absent, and the corresponding legacy artifact exists. Never
+    overrides a present runtime artifact.
+    """
+    runtime_base = lab_runtime_dir(module, create=False, env=env)
+    runtime_target = runtime_base.joinpath(*parts) if parts else runtime_base
+    legacy_base = Path(legacy_dir) if legacy_dir is not None else None
+    legacy_target = (
+        (legacy_base.joinpath(*parts) if parts else legacy_base)
+        if legacy_base is not None
+        else None
+    )
+
+    if legacy_base is not None and legacy_target is not None:
+        if probe_filename:
+            runtime_probe = runtime_base / probe_filename
+            legacy_probe = legacy_base / probe_filename
+            runtime_present = runtime_probe.is_file()
+            legacy_present = legacy_probe.is_file()
+        elif parts:
+            runtime_present = runtime_target.is_file()
+            legacy_present = legacy_target.is_file()
+        else:
+            runtime_present = runtime_target.exists()
+            legacy_present = legacy_target.exists()
+
+        if not runtime_present and legacy_present:
+            return ResolvedArtifactPath(
+                path=legacy_target,
+                source_tier=ARTIFACT_SOURCE_LEGACY,
+                runtime_path=runtime_target,
+                legacy_path=legacy_target,
+                deprecation_warning=(
+                    f"Using deprecated legacy {module} artifact path {legacy_target}; "
+                    f"migrate to {runtime_target}"
+                ),
+            )
+
+    return ResolvedArtifactPath(
+        path=runtime_target,
+        source_tier=ARTIFACT_SOURCE_RUNTIME,
+        runtime_path=runtime_target,
+        legacy_path=legacy_target,
+        deprecation_warning=None,
+    )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1876,6 +1960,8 @@ def prune_sqlite_tables(
 
 
 __all__ = [
+    "ARTIFACT_SOURCE_LEGACY",
+    "ARTIFACT_SOURCE_RUNTIME",
     "DEFAULT_JSONL_BACKUPS",
     "DEFAULT_MAX_JSONL_BYTES",
     "DEFAULT_MAX_JSONL_READ_BYTES",
@@ -1908,6 +1994,7 @@ __all__ = [
     "LockContentionError",
     "LockResult",
     "MIN_SYNCED_EPOCH_S",
+    "ResolvedArtifactPath",
     "RotatingJsonlWriter",
     "STANDBY_LOCK_CONTENDED",
     "STANDBY_LOCK_INVALID_FILE",
@@ -1937,6 +2024,7 @@ __all__ = [
     "read_regular_file_bytes_with_status",
     "read_regular_file_text_with_status",
     "release_exclusive_lock",
+    "resolve_lab_artifact_path",
     "sqlite_db_bytes",
     "utc_iso",
     "write_json_atomic",

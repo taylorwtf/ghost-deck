@@ -1877,5 +1877,214 @@ class TestSelfHealingRecoveryAndGates(unittest.TestCase):
                     )
 
 
+class TestDriverStandbyReadOnlyPreflightTermiosAndSymbolGates(unittest.TestCase):
+    def test_standby_no_usb_driver_emitted_when_no_kernel_driver_present(self) -> None:
+        from deck.lab.gnss_probe import STANDBY_STATES, STATE_STANDBY_NO_USB_DRIVER
+        from deck.lab.gnss_probe.gates import evaluate_gate_1
+        from deck.lab.gnss_probe.verify import verify_zero_mock_status
+
+        self.assertIn(STATE_STANDBY_NO_USB_DRIVER, STANDBY_STATES)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dev_root = root / "dev"
+            proc_root = root / "proc"
+            sys_root = root / "sys"
+            out_dir = root / "out"
+            for d in (dev_root, proc_root, sys_root):
+                d.mkdir(parents=True, exist_ok=True)
+            # Stock TB-X704V kernel: /proc/modules absent/empty and no USB serial drivers in /sys
+            (proc_root / "modules").write_text("", encoding="utf-8")
+
+            code, report = run_probe(
+                out_dir=out_dir,
+                env={ENV_OPT_IN: "1"},
+                dev_root=str(dev_root),
+                usb_bus_root=str(root / "dev" / "bus" / "usb"),
+                proc_root=str(proc_root),
+                sys_root=str(sys_root),
+                diag_path=str(dev_root / "diag"),
+                qmux_paths=(),
+                preflight_only=True,
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(report["state"], STATE_STANDBY_NO_USB_DRIVER)
+            self.assertEqual(report["synthetic_rows"], 0)
+            self.assertFalse(report["preflight"]["kernel_serial_drivers"]["any_serial_driver_present"])
+
+            status = json.loads((out_dir / "status.json").read_text(encoding="utf-8"))
+            self.assertEqual(status["state"], STATE_STANDBY_NO_USB_DRIVER)
+            self.assertEqual(status["synthetic_rows"], 0)
+            self.assertIsNone(status["lat"])
+            self.assertIsNone(status["lon"])
+            self.assertIsNone(status["alt"])
+
+            # verify_zero_mock_status accepts null-coord STANDBY_NO_USB_DRIVER and rejects non-null coords
+            zm_ok = verify_zero_mock_status(status)
+            self.assertTrue(zm_ok["passed"])
+            bad_status = dict(status, lat=37.7749)
+            zm_bad = verify_zero_mock_status(bad_status)
+            self.assertFalse(zm_bad["passed"])
+
+            # evaluate_gate_1 recognizes STANDBY_NO_USB_DRIVER when no capture log exists yet
+            g1 = evaluate_gate_1(out_dir)
+            self.assertEqual(g1["status"], "PENDING")
+            self.assertEqual(g1.get("gnss_state"), STATE_STANDBY_NO_USB_DRIVER)
+            self.assertIn(STATE_STANDBY_NO_USB_DRIVER, g1["reason"])
+
+    def test_scan_serial_devices_and_probe_require_write_modes(self) -> None:
+        from deck.lab.gnss_probe.probe import scan_serial_devices
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dev_root = root / "dev"
+            proc_root = root / "proc"
+            sys_root = root / "sys"
+            out_dir = root / "out"
+            for d in (dev_root, proc_root, sys_root):
+                d.mkdir(parents=True, exist_ok=True)
+            tty_dev = dev_root / "ttyACM0"
+            tty_dev.write_bytes(b"")
+
+            def _readonly_access(path: str, mode: int) -> bool:
+                if path == str(tty_dev):
+                    return mode == os.R_OK
+                return os.access(path, mode)
+
+            # Default require_write=False accepts read-only tty node
+            ro_scan = scan_serial_devices(
+                dev_root=str(dev_root),
+                access_fn=_readonly_access,
+                require_write=False,
+            )
+            self.assertEqual(ro_scan["state"], "USB_SERIAL_READY")
+            self.assertEqual(ro_scan["usable_devices"], [str(tty_dev)])
+            self.assertEqual(ro_scan["permission_denied_devices"], [])
+
+            # require_write=True rejects read-only tty node with STANDBY_USB_PERM_DENIED
+            rw_scan = scan_serial_devices(
+                dev_root=str(dev_root),
+                access_fn=_readonly_access,
+                require_write=True,
+            )
+            self.assertEqual(rw_scan["state"], STATE_STANDBY_USB_PERM_DENIED)
+            self.assertEqual(rw_scan["usable_devices"], [])
+            self.assertEqual(rw_scan["permission_denied_devices"], [str(tty_dev)])
+
+            # run_probe with device_override also respects require_write=False vs True
+            code_ro, rep_ro = run_probe(
+                out_dir=out_dir,
+                env={ENV_OPT_IN: "1"},
+                dev_root=str(dev_root),
+                usb_bus_root=str(root / "dev" / "bus" / "usb"),
+                proc_root=str(proc_root),
+                sys_root=str(sys_root),
+                diag_path=str(dev_root / "diag"),
+                qmux_paths=(),
+                device_override=str(tty_dev),
+                require_write=False,
+                access_fn=_readonly_access,
+            )
+            self.assertEqual(code_ro, 0)
+            self.assertEqual(rep_ro["state"], "USB_SERIAL_READY")
+
+            code_rw, rep_rw = run_probe(
+                out_dir=out_dir,
+                env={ENV_OPT_IN: "1"},
+                dev_root=str(dev_root),
+                usb_bus_root=str(root / "dev" / "bus" / "usb"),
+                proc_root=str(proc_root),
+                sys_root=str(sys_root),
+                diag_path=str(dev_root / "diag"),
+                qmux_paths=(),
+                device_override=str(tty_dev),
+                require_write=True,
+                access_fn=_readonly_access,
+            )
+            self.assertEqual(code_rw, 0)
+            self.assertEqual(rep_rw["state"], STATE_STANDBY_USB_PERM_DENIED)
+
+    def test_configure_termios_rejects_unmapped_baud_and_clears_flow_and_stop_flags(self) -> None:
+        import termios
+
+        master_fd, slave_fd = pty.openpty()
+        try:
+            # Unmapped baud rates must fail fast with ValueError
+            for bad_baud in (0, 12345, -9600, True):
+                with self.assertRaises(ValueError):
+                    PosixSerialReader._configure_termios(slave_fd, bad_baud)
+
+            # Set IXOFF, IXANY, CSTOPB, and CRTSCTS (when present) before configuring
+            attrs = termios.tcgetattr(slave_fd)
+            attrs[0] |= termios.IXON | termios.IXOFF | termios.IXANY
+            attrs[2] |= termios.CSTOPB
+            crtscts = getattr(termios, "CRTSCTS", 0)
+            if crtscts:
+                attrs[2] |= crtscts
+            termios.tcsetattr(slave_fd, termios.TCSANOW, attrs)
+
+            PosixSerialReader._configure_termios(slave_fd, 115200)
+
+            after = termios.tcgetattr(slave_fd)
+            self.assertEqual(after[0] & termios.IXON, 0)
+            self.assertEqual(after[0] & termios.IXOFF, 0)
+            self.assertEqual(after[0] & termios.IXANY, 0)
+            self.assertEqual(after[2] & termios.CSTOPB, 0)
+            if crtscts:
+                self.assertEqual(after[2] & crtscts, 0)
+            self.assertEqual(after[4], termios.B115200)
+            self.assertEqual(after[5], termios.B115200)
+        finally:
+            for fd in (master_fd, slave_fd):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    def test_gates_verifies_production_symbols_without_hardcoded_line_numbers(self) -> None:
+        from deck.lab.gnss_probe.gates import (
+            GATE4_SYMBOL_TARGETS,
+            verify_promotion_target_symbols,
+        )
+
+        # Real repo symbols verify cleanly and target descriptions contain no ':L<num>' citations
+        sym_res = verify_promotion_target_symbols(REPO_ROOT)
+        self.assertTrue(sym_res["passed"], sym_res["reason"])
+        self.assertEqual(sym_res["missing"], [])
+        for spec in GATE4_SYMBOL_TARGETS:
+            self.assertNotRegex(spec["description"], r":L\d+")
+
+        # Missing symbol in a synthetic repo root blocks Gate 4
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_repo = Path(tmp)
+            (fake_repo / "deck").mkdir(parents=True, exist_ok=True)
+            (fake_repo / "deck" / "rf_collector.py").write_text("def db_init():\n    pass\n", encoding="utf-8")
+            (fake_repo / "deck" / "deck_server.py").write_text("def geojson_export():\n    pass\n", encoding="utf-8")
+
+            missing_res = verify_promotion_target_symbols(fake_repo)
+            self.assertFalse(missing_res["passed"])
+            self.assertIn("deck/rf_collector.py::main", missing_res["missing"])
+            self.assertIn("deck/deck_server.py::iter_geojson_export", missing_res["missing"])
+
+            out_dir = fake_repo / "out"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            report = evaluate_all_gates(out_dir=out_dir, repo_root=fake_repo)
+            self.assertFalse(report["graduation_ready"])
+            g4 = report["gates"][-1]
+            self.assertEqual(g4["status"], "BLOCKED")
+            self.assertFalse(g4["target_symbols"]["passed"])
+            for target_str in g4["targets"]:
+                self.assertNotRegex(target_str, r":L\d+")
+
+        # GRADUATION.md documents lab_runtime_dir("gnss_probe") and removes drifted line numbers
+        grad_md = (REPO_ROOT / "deck" / "lab" / "gnss_probe" / "GRADUATION.md").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('lab_runtime_dir("gnss_probe")', grad_md)
+        self.assertNotIn("deck/rf_collector.py:L282", grad_md)
+        self.assertNotIn("deck/rf_collector.py:L43", grad_md)
+        self.assertNotIn("deck/deck_server.py:L1310", grad_md)
+
+
 if __name__ == "__main__":
     unittest.main()

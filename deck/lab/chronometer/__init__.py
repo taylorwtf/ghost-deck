@@ -17,22 +17,55 @@ Enforces Ghost Deck operating rules:
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
-from typing import Tuple
+from typing import Mapping, Optional, Tuple, Union
+
+try:
+    from deck.lab.runtime import (
+        ResolvedArtifactPath,
+        lab_runtime_dir,
+        resolve_lab_artifact_path,
+    )
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _lab_dir = Path(__file__).resolve().parent.parent
+    if str(_lab_dir) not in sys.path:
+        sys.path.append(str(_lab_dir))
+    from runtime import (  # type: ignore
+        ResolvedArtifactPath,
+        lab_runtime_dir,
+        resolve_lab_artifact_path,
+    )
 
 LAB_DIR = Path(__file__).resolve().parent
-DEFAULT_OUT_DIR = LAB_DIR / "out"
+LEGACY_OUT_DIR = LAB_DIR / "out"
+DEFAULT_OUT_DIR = lab_runtime_dir("chronometer")
 DEFAULT_STATUS_PATH = DEFAULT_OUT_DIR / "status.json"
 DEFAULT_JSONL_PATH = DEFAULT_OUT_DIR / "chronometer_lab.jsonl"
 DEFAULT_CAPABILITIES_PATH = DEFAULT_OUT_DIR / "capabilities.json"
 DEFAULT_LOCK_PATH = DEFAULT_OUT_DIR / "chronometer.lock"
 
-# Upstream reference source defaults
-DEFAULT_GNSS_OUT_DIR = LAB_DIR.parent / "gnss_probe" / "out"
+# Upstream reference source defaults (runtime dir first, legacy repo out/ fallback)
+LEGACY_GNSS_OUT_DIR = LAB_DIR.parent / "gnss_probe" / "out"
+DEFAULT_GNSS_OUT_DIR = lab_runtime_dir("gnss_probe")
 DEFAULT_GNSS_STATUS_PATH = DEFAULT_GNSS_OUT_DIR / "status.json"
 DEFAULT_GNSS_JSONL_PATH = DEFAULT_GNSS_OUT_DIR / "gnss_lab.jsonl"
 DEFAULT_DECODE_STATE_PATH = Path("/data/adb/edge-core/decode_state.json")
 DEFAULT_RTC_PATH = Path("/dev/rtc0")
+
+
+def resolve_gnss_artifact_dir(
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    legacy_dir: Optional[Union[str, Path]] = LEGACY_GNSS_OUT_DIR,
+) -> ResolvedArtifactPath:
+    """Resolve upstream ``gnss_probe`` artifact directory with legacy ``out/`` fallback."""
+    return resolve_lab_artifact_path(
+        "gnss_probe",
+        legacy_dir=legacy_dir,
+        probe_filename="status.json",
+        env=env,
+    )
 
 # Explicit opt-in & control environment variables
 ENV_OPT_IN = "DECK_LAB_CHRONOMETER"

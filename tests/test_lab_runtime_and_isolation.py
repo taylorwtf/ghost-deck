@@ -67,6 +67,64 @@ class TestRuntimeHelper(unittest.TestCase):
         with self.assertRaises(ValueError):
             runtime.lab_runtime_dir("../escape", env={})
 
+    def test_resolve_lab_artifact_path_runtime_preference_and_legacy_fallback(self) -> None:
+        runtime_root = Path(self.tmpdir) / "runtime_root"
+        legacy_dir = Path(self.tmpdir) / "legacy_gnss_out"
+        env = {runtime.ENV_RUNTIME_ROOT: str(runtime_root)}
+
+        # 1. Neither runtime nor legacy exists -> defaults to runtime tier without warning
+        res_empty = runtime.resolve_lab_artifact_path(
+            "gnss_probe",
+            legacy_dir=legacy_dir,
+            probe_filename="status.json",
+            env=env,
+        )
+        self.assertEqual(res_empty.path, runtime_root / "gnss_probe")
+        self.assertEqual(res_empty.source_tier, runtime.ARTIFACT_SOURCE_RUNTIME)
+        self.assertFalse(res_empty.is_legacy)
+        self.assertIsNone(res_empty.deprecation_warning)
+
+        # 2. Legacy status.json exists while runtime is absent -> falls back to legacy with warning
+        legacy_dir.mkdir(parents=True, exist_ok=True)
+        (legacy_dir / "status.json").write_text('{"state": "STANDBY_NO_FIX"}\n', encoding="utf-8")
+        res_legacy = runtime.resolve_lab_artifact_path(
+            "gnss_probe",
+            legacy_dir=legacy_dir,
+            probe_filename="status.json",
+            env=env,
+        )
+        self.assertEqual(res_legacy.path, legacy_dir)
+        self.assertEqual(res_legacy.source_tier, runtime.ARTIFACT_SOURCE_LEGACY)
+        self.assertTrue(res_legacy.is_legacy)
+        self.assertIsNotNone(res_legacy.deprecation_warning)
+        self.assertIn("deprecated", res_legacy.deprecation_warning or "")
+
+        # Also works when resolving a specific file path with *parts
+        res_legacy_file = runtime.resolve_lab_artifact_path(
+            "gnss_probe",
+            "status.json",
+            legacy_dir=legacy_dir,
+            env=env,
+        )
+        self.assertEqual(res_legacy_file.path, legacy_dir / "status.json")
+        self.assertEqual(res_legacy_file.source_tier, runtime.ARTIFACT_SOURCE_LEGACY)
+
+        # 3. Runtime status.json appears -> runtime strictly wins over legacy (never overridden)
+        rt_dir = runtime_root / "gnss_probe"
+        rt_dir.mkdir(parents=True, exist_ok=True)
+        (rt_dir / "status.json").write_text('{"state": "LIVE_USB_NMEA"}\n', encoding="utf-8")
+        res_runtime = runtime.resolve_lab_artifact_path(
+            "gnss_probe",
+            legacy_dir=legacy_dir,
+            probe_filename="status.json",
+            env=env,
+        )
+        self.assertEqual(res_runtime.path, rt_dir)
+        self.assertEqual(res_runtime.source_tier, runtime.ARTIFACT_SOURCE_RUNTIME)
+        self.assertFalse(res_runtime.is_legacy)
+        self.assertIsNone(res_runtime.deprecation_warning)
+        self.assertEqual(res_runtime.to_dict()["source_tier"], runtime.ARTIFACT_SOURCE_RUNTIME)
+
     def test_flock_manager_pid_contention_symlink_and_release(self) -> None:
         lock_path = os.path.join(self.tmpdir, "nested", "daemon.lock")
         lock1 = runtime.LabInstanceLock(lock_path)

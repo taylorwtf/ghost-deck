@@ -22,9 +22,14 @@ import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Deque, Dict, Optional, Tuple, Union
+from typing import Any, Callable, Deque, Dict, Mapping, Optional, Tuple, Union
 
-from deck.lab.gnss_probe import STATE_LIVE_USB_NMEA, STATE_LIVE_USB_UBX
+from deck.lab.gnss_probe import (
+    STANDBY_STATES as GNSS_STANDBY_STATES,
+    STATE_LIVE_USB_NMEA,
+    STATE_LIVE_USB_UBX,
+    STATE_STANDBY_NO_USB_DRIVER,
+)
 from deck.lab.gnss_probe.nmea_capture import (
     demux_gnss_stream,
     parse_rmc,
@@ -38,10 +43,12 @@ from . import (
     DEFAULT_MAX_DECODE_STATE_AGE_S,
     DEFAULT_MAX_GNSS_AGE_S,
     DEFAULT_RTC_PATH,
+    LEGACY_GNSS_OUT_DIR,
     MODEM_QC_STRATUM,
     STATE_LIVE_GNSS,
     STATE_LIVE_MODEM_QC,
     STATE_STANDBY,
+    resolve_gnss_artifact_dir,
 )
 from .capabilities import read_rtc_time
 from .io_utils import (
@@ -277,35 +284,69 @@ def _fresh_non_live_gnss_ts(
     return None
 
 
-def _read_gnss_status_record(
-    status_path: Union[str, Path] = DEFAULT_GNSS_STATUS_PATH,
+def _read_gnss_status_record_with_state(
+    status_path: Optional[Union[str, Path]] = None,
     now_ts: Optional[float] = None,
     max_age_s: float = DEFAULT_MAX_GNSS_AGE_S,
     max_bytes: int = DEFAULT_MAX_JSON_READ_BYTES,
-) -> Tuple[Optional[TimeSample], Optional[float]]:
-    """Read ``gnss_probe/out/status.json`` returning ``(live_sample, fresh_non_live_ts)``."""
-    loaded = read_regular_file_bytes(status_path, max_bytes=max_bytes)
+    env: Optional[Mapping[str, str]] = None,
+    legacy_gnss_dir: Optional[Union[str, Path]] = LEGACY_GNSS_OUT_DIR,
+) -> Tuple[Optional[TimeSample], Optional[float], Optional[str]]:
+    """Read GNSS ``status.json`` returning ``(live_sample, fresh_non_live_ts, gnss_state)``."""
+    effective_path = (
+        Path(status_path)
+        if status_path is not None
+        else (
+            resolve_gnss_artifact_dir(env=env, legacy_dir=legacy_gnss_dir).path
+            / DEFAULT_GNSS_STATUS_PATH.name
+        )
+    )
+    loaded = read_regular_file_bytes(effective_path, max_bytes=max_bytes)
     if loaded is None:
-        return None, None
+        return None, None, None
     raw, _st = loaded
     try:
         data = json.loads(raw.decode("utf-8"))
     except ValueError:
-        return None, None
+        return None, None, None
     now = time.time() if now_ts is None else float(now_ts)
+    raw_state = data.get("state") if isinstance(data, dict) else None
+    gnss_state = str(raw_state) if isinstance(raw_state, str) and raw_state else None
     sample = _sample_from_gnss_record(data, "gnss_status", now, max_age_s)
     if sample is not None:
-        return sample, None
-    return None, _fresh_non_live_gnss_ts(data, now, max_age_s)
+        return sample, None, gnss_state
+    non_live_ts = _fresh_non_live_gnss_ts(data, now, max_age_s)
+    observed_state = (
+        gnss_state
+        if (non_live_ts is not None or gnss_state in GNSS_STANDBY_STATES)
+        else None
+    )
+    return None, non_live_ts, observed_state
+
+
+def _read_gnss_status_record(
+    status_path: Optional[Union[str, Path]] = None,
+    now_ts: Optional[float] = None,
+    max_age_s: float = DEFAULT_MAX_GNSS_AGE_S,
+    max_bytes: int = DEFAULT_MAX_JSON_READ_BYTES,
+) -> Tuple[Optional[TimeSample], Optional[float]]:
+    """Read GNSS ``status.json`` returning ``(live_sample, fresh_non_live_ts)``."""
+    sample, non_live_ts, _state = _read_gnss_status_record_with_state(
+        status_path=status_path,
+        now_ts=now_ts,
+        max_age_s=max_age_s,
+        max_bytes=max_bytes,
+    )
+    return sample, non_live_ts
 
 
 def read_gnss_status_file(
-    status_path: Union[str, Path] = DEFAULT_GNSS_STATUS_PATH,
+    status_path: Optional[Union[str, Path]] = None,
     now_ts: Optional[float] = None,
     max_age_s: float = DEFAULT_MAX_GNSS_AGE_S,
     max_bytes: int = DEFAULT_MAX_JSON_READ_BYTES,
 ) -> Optional[TimeSample]:
-    """Read a live GNSS UTC reference from ``gnss_probe/out/status.json``."""
+    """Read a live GNSS UTC reference from ``gnss_probe`` ``status.json``."""
     sample, _non_live_ts = _read_gnss_status_record(
         status_path=status_path,
         now_ts=now_ts,
@@ -316,14 +357,19 @@ def read_gnss_status_file(
 
 
 def read_gnss_jsonl_tail(
-    jsonl_path: Union[str, Path] = DEFAULT_GNSS_JSONL_PATH,
+    jsonl_path: Optional[Union[str, Path]] = None,
     now_ts: Optional[float] = None,
     max_age_s: float = DEFAULT_MAX_GNSS_AGE_S,
     tail_bytes: int = 16384,
 ) -> Optional[TimeSample]:
-    """Read the newest valid GNSS UTC reference from ``gnss_probe/out/gnss_lab.jsonl``."""
+    """Read the newest valid GNSS UTC reference from ``gnss_probe`` ``gnss_lab.jsonl``."""
+    effective_path = (
+        Path(jsonl_path)
+        if jsonl_path is not None
+        else (resolve_gnss_artifact_dir().path / DEFAULT_GNSS_JSONL_PATH.name)
+    )
     raw = read_regular_file_tail_bytes(
-        jsonl_path,
+        effective_path,
         tail_bytes=tail_bytes,
         max_tail_bytes=DEFAULT_MAX_JSON_READ_BYTES,
     )
@@ -532,21 +578,71 @@ class ChronometerFusion:
 
     def __init__(
         self,
-        gnss_status_path: Union[str, Path] = DEFAULT_GNSS_STATUS_PATH,
-        gnss_jsonl_path: Union[str, Path] = DEFAULT_GNSS_JSONL_PATH,
+        gnss_status_path: Optional[Union[str, Path]] = None,
+        gnss_jsonl_path: Optional[Union[str, Path]] = None,
         decode_state_path: Union[str, Path] = DEFAULT_DECODE_STATE_PATH,
         rtc_path: Union[str, Path] = DEFAULT_RTC_PATH,
         max_gnss_age_s: float = DEFAULT_MAX_GNSS_AGE_S,
         max_decode_state_age_s: float = DEFAULT_MAX_DECODE_STATE_AGE_S,
         ioctl_fn: Callable[..., Any] = fcntl.ioctl,
+        env: Optional[Mapping[str, str]] = None,
+        legacy_gnss_dir: Optional[Union[str, Path]] = LEGACY_GNSS_OUT_DIR,
     ) -> None:
-        self.gnss_status_path = Path(gnss_status_path)
-        self.gnss_jsonl_path = Path(gnss_jsonl_path)
+        self._explicit_gnss_status_path = (
+            Path(gnss_status_path) if gnss_status_path is not None else None
+        )
+        self._explicit_gnss_jsonl_path = (
+            Path(gnss_jsonl_path) if gnss_jsonl_path is not None else None
+        )
+        self._env = env
+        self._legacy_gnss_dir = Path(legacy_gnss_dir) if legacy_gnss_dir is not None else None
         self.decode_state_path = Path(decode_state_path)
         self.max_gnss_age_s = float(max_gnss_age_s)
         self.max_decode_state_age_s = float(max_decode_state_age_s)
         self.rtc_monitor = RtcDriftMonitor(rtc_path=rtc_path, ioctl_fn=ioctl_fn)
         self._live_gnss_sample: Optional[TimeSample] = None
+        self.gnss_status_path: Path = DEFAULT_GNSS_STATUS_PATH
+        self.gnss_jsonl_path: Path = DEFAULT_GNSS_JSONL_PATH
+        self.gnss_artifact_source: str = "runtime"
+        self._resolve_gnss_artifacts()
+
+    def _resolve_gnss_artifacts(self) -> Dict[str, Any]:
+        """Resolve upstream GNSS status/JSONL paths, preferring runtime dir over legacy out/."""
+        if (
+            self._explicit_gnss_status_path is not None
+            and self._explicit_gnss_jsonl_path is not None
+        ):
+            status_path = self._explicit_gnss_status_path
+            jsonl_path = self._explicit_gnss_jsonl_path
+            source_tier = "explicit"
+            deprecation_warning = None
+        else:
+            resolved = resolve_gnss_artifact_dir(
+                env=self._env,
+                legacy_dir=self._legacy_gnss_dir,
+            )
+            status_path = (
+                self._explicit_gnss_status_path
+                if self._explicit_gnss_status_path is not None
+                else (resolved.path / DEFAULT_GNSS_STATUS_PATH.name)
+            )
+            jsonl_path = (
+                self._explicit_gnss_jsonl_path
+                if self._explicit_gnss_jsonl_path is not None
+                else (resolved.path / DEFAULT_GNSS_JSONL_PATH.name)
+            )
+            source_tier = resolved.source_tier
+            deprecation_warning = resolved.deprecation_warning
+
+        self.gnss_status_path = status_path
+        self.gnss_jsonl_path = jsonl_path
+        self.gnss_artifact_source = source_tier
+        return {
+            "status_path": str(status_path),
+            "jsonl_path": str(jsonl_path),
+            "source_tier": source_tier,
+            "deprecation_warning": deprecation_warning,
+        }
 
     def feed_nmea_sentence(
         self, sentence: str, local_ts: Optional[float] = None
@@ -566,7 +662,9 @@ class ChronometerFusion:
             self._live_gnss_sample = sample
         return sample
 
-    def _select_gnss_sample(self, now_ts: float) -> Optional[TimeSample]:
+    def _select_gnss_sample_with_state(
+        self, now_ts: float
+    ) -> Tuple[Optional[TimeSample], Optional[str]]:
         candidates = []
 
         if self._live_gnss_sample is not None:
@@ -588,8 +686,10 @@ class ChronometerFusion:
                     )
                 )
 
-        status_sample, status_non_live_ts = _read_gnss_status_record(
-            self.gnss_status_path, now_ts=now_ts, max_age_s=self.max_gnss_age_s
+        status_sample, status_non_live_ts, gnss_state = _read_gnss_status_record_with_state(
+            self.gnss_status_path,
+            now_ts=now_ts,
+            max_age_s=self.max_gnss_age_s,
         )
         if status_sample is not None:
             candidates.append(status_sample)
@@ -603,10 +703,16 @@ class ChronometerFusion:
             candidates.append(jsonl_sample)
 
         if not candidates:
-            return None
+            return None, gnss_state
         # Pick the freshest GNSS reference sample
         candidates.sort(key=lambda item: item.local_ts, reverse=True)
-        return candidates[0]
+        chosen = candidates[0]
+        chosen_state = (chosen.metadata or {}).get("gnss_state") or gnss_state
+        return chosen, chosen_state
+
+    def _select_gnss_sample(self, now_ts: float) -> Optional[TimeSample]:
+        sample, _state = self._select_gnss_sample_with_state(now_ts)
+        return sample
 
     def poll(
         self,
@@ -616,9 +722,11 @@ class ChronometerFusion:
         """Poll all configured time sources and return fused state + RTC holdover."""
         now = time.time() if now_ts is None else float(now_ts)
         rtc_info = self.rtc_monitor.sample(local_ts=now, mono_ts=mono_ts)
+        gnss_artifacts = self._resolve_gnss_artifacts()
 
         # 1. Primary: GNSS UTC
-        gnss_sample = self._select_gnss_sample(now)
+        gnss_sample, gnss_state = self._select_gnss_sample_with_state(now)
+        gnss_artifacts["gnss_state"] = gnss_state
         if gnss_sample is not None:
             return {
                 "ts": round(now, 3),
@@ -631,6 +739,7 @@ class ChronometerFusion:
                 "offset_s": round(gnss_sample.offset_s, 6),
                 "sample": gnss_sample,
                 "rtc": rtc_info,
+                "gnss_artifacts": gnss_artifacts,
             }
 
         # 2. Secondary: Modem qc_offset
@@ -640,29 +749,42 @@ class ChronometerFusion:
             max_age_s=self.max_decode_state_age_s,
         )
         if modem_sample is not None:
+            reason = (
+                f"GNSS standby ({STATE_STANDBY_NO_USB_DRIVER}); using secondary modem qc_offset"
+                if gnss_state == STATE_STANDBY_NO_USB_DRIVER
+                else "GNSS absent/unlocked; using secondary modem qc_offset"
+            )
             return {
                 "ts": round(now, 3),
                 "utc_time": utc_iso(now),
                 "state": STATE_LIVE_MODEM_QC,
-                "reason": "GNSS absent/unlocked; using secondary modem qc_offset",
+                "reason": reason,
                 "active_source": modem_sample.source,
                 "stratum": modem_sample.stratum,
                 "ref_id": modem_sample.ref_id,
                 "offset_s": round(modem_sample.offset_s, 6),
                 "sample": modem_sample,
                 "rtc": rtc_info,
+                "gnss_artifacts": gnss_artifacts,
             }
 
         # 3. ZERO-MOCK fallback: STANDBY
+        standby_reason = (
+            f"GNSS standby ({STATE_STANDBY_NO_USB_DRIVER}); "
+            "no fresh modem qc_offset source available"
+            if gnss_state == STATE_STANDBY_NO_USB_DRIVER
+            else "no fresh GNSS UTC or modem qc_offset source available"
+        )
         return {
             "ts": round(now, 3),
             "utc_time": utc_iso(now),
             "state": STATE_STANDBY,
-            "reason": "no fresh GNSS UTC or modem qc_offset source available",
+            "reason": standby_reason,
             "active_source": None,
             "stratum": 16,
             "ref_id": "INIT",
             "offset_s": None,
             "sample": None,
             "rtc": rtc_info,
+            "gnss_artifacts": gnss_artifacts,
         }

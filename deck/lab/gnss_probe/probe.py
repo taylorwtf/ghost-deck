@@ -39,6 +39,7 @@ from deck.lab.gnss_probe import (
     RSS_BUDGET_MB,
     SERIAL_DRIVER_NAMES,
     STATE_STANDBY_LOCK_CONTENTION,
+    STATE_STANDBY_NO_USB_DRIVER,
     STATE_STANDBY_NO_USB_SERIAL,
     STATE_STANDBY_OPT_IN_DISABLED,
     STATE_STANDBY_USB_PERM_DENIED,
@@ -66,8 +67,13 @@ from deck.lab.gnss_probe.nmea_capture import (
 def scan_serial_devices(
     dev_root: str = "/dev",
     access_fn: Callable[[str, int], bool] = os.access,
+    require_write: bool = False,
 ) -> Dict[str, Any]:
-    """Scan ``/dev/ttyACM*`` and ``/dev/ttyUSB*`` and check R/W permissions."""
+    """Scan ``/dev/ttyACM*`` and ``/dev/ttyUSB*`` and check access permissions.
+
+    Read-only capture (``require_write=False``, default) requires ``os.R_OK``;
+    write-capable flows (``require_write=True``) require ``os.R_OK`` and ``os.W_OK``.
+    """
     patterns = (
         os.path.join(dev_root, "ttyACM*"),
         os.path.join(dev_root, "ttyUSB*"),
@@ -77,17 +83,20 @@ def scan_serial_devices(
         for path in sorted(glob.glob(pat)):
             readable = bool(access_fn(path, os.R_OK))
             writable = bool(access_fn(path, os.W_OK))
+            rw_ok = readable and writable
+            access_ok = rw_ok if require_write else readable
             devices.append(
                 {
                     "path": path,
                     "readable": readable,
                     "writable": writable,
-                    "rw_ok": readable and writable,
+                    "rw_ok": rw_ok,
+                    "access_ok": access_ok,
                 }
             )
 
-    usable = [d["path"] for d in devices if d["rw_ok"]]
-    denied = [d["path"] for d in devices if not d["rw_ok"]]
+    usable = [d["path"] for d in devices if d["access_ok"]]
+    denied = [d["path"] for d in devices if not d["access_ok"]]
     if usable:
         state = "USB_SERIAL_READY"
     elif denied:
@@ -97,6 +106,7 @@ def scan_serial_devices(
 
     return {
         "state": state,
+        "require_write": bool(require_write),
         "devices": devices,
         "usable_devices": usable,
         "permission_denied_devices": denied,
@@ -249,9 +259,14 @@ def run_hardware_preflight(
     proc_root: str = "/proc",
     sys_root: str = "/sys",
     access_fn: Callable[[str, int], bool] = os.access,
+    require_write: bool = False,
 ) -> Dict[str, Any]:
     """Run all hardware feasibility preflight checks."""
-    serial_scan = scan_serial_devices(dev_root=dev_root, access_fn=access_fn)
+    serial_scan = scan_serial_devices(
+        dev_root=dev_root,
+        access_fn=access_fn,
+        require_write=require_write,
+    )
     bus_usb = scan_dev_bus_usb(usb_bus_root=usb_bus_root, access_fn=access_fn)
     drivers = scan_kernel_serial_drivers(proc_root=proc_root, sys_root=sys_root)
     otg_vbus = check_otg_vbus_permissions(sys_root=sys_root, access_fn=access_fn)
@@ -287,6 +302,7 @@ def run_probe(
     baud: int = 9600,
     capture_seconds: Optional[float] = 0.0,
     preflight_only: bool = False,
+    require_write: bool = False,
     access_fn: Callable[[str, int], bool] = os.access,
     reader_factory: Optional[Callable[[str, int], Any]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
@@ -353,6 +369,7 @@ def run_probe(
             proc_root=proc_root,
             sys_root=sys_root,
             access_fn=access_fn,
+            require_write=require_write,
         )
         modem_audit = run_modem_audit(
             diag_path=diag_path,
@@ -369,17 +386,31 @@ def run_probe(
             "probe_allowed_now": modem_audit["diag_gnss"]["probe_allowed_now"],
         }
 
-        def _find_device() -> Tuple[Optional[str], str]:
+        def _find_device(
+            require_write_override: Optional[bool] = None,
+        ) -> Tuple[Optional[str], str]:
+            need_write = (
+                require_write
+                if require_write_override is None
+                else bool(require_write_override)
+            )
             if device_override:
                 if not os.path.exists(device_override):
                     return None, STATE_STANDBY_NO_USB_SERIAL
-                if not (
-                    access_fn(device_override, os.R_OK)
-                    and access_fn(device_override, os.W_OK)
-                ):
+                readable = bool(access_fn(device_override, os.R_OK))
+                has_access = (
+                    readable and bool(access_fn(device_override, os.W_OK))
+                    if need_write
+                    else readable
+                )
+                if not has_access:
                     return None, STATE_STANDBY_USB_PERM_DENIED
                 return device_override, "USB_SERIAL_READY"
-            scan = scan_serial_devices(dev_root=dev_root, access_fn=access_fn)
+            scan = scan_serial_devices(
+                dev_root=dev_root,
+                access_fn=access_fn,
+                require_write=need_write,
+            )
             if scan["usable_devices"]:
                 return scan["usable_devices"][0], "USB_SERIAL_READY"
             return None, scan["state"]
@@ -387,24 +418,24 @@ def run_probe(
         if preflight_only or capture_seconds == 0:
             chosen_dev, dev_state = _find_device()
             rss_mb = preflight["rss"]["combined_rss_mb"]
-            final_state = (
-                STATE_STANDBY_NO_USB_SERIAL
-                if dev_state == STATE_STANDBY_NO_USB_SERIAL
-                else (
-                    STATE_STANDBY_USB_PERM_DENIED
-                    if dev_state == STATE_STANDBY_USB_PERM_DENIED
-                    else "USB_SERIAL_READY"
+            any_driver = bool(
+                (preflight.get("kernel_serial_drivers") or {}).get(
+                    "any_serial_driver_present"
                 )
             )
-            reason = (
-                "no_usb_serial_device_detected"
-                if final_state == STATE_STANDBY_NO_USB_SERIAL
-                else (
-                    "usb_serial_permission_denied"
-                    if final_state == STATE_STANDBY_USB_PERM_DENIED
-                    else "preflight_only_complete"
-                )
-            )
+            if dev_state == STATE_STANDBY_NO_USB_SERIAL:
+                if not any_driver:
+                    final_state = STATE_STANDBY_NO_USB_DRIVER
+                    reason = "no_usb_serial_kernel_driver_detected"
+                else:
+                    final_state = STATE_STANDBY_NO_USB_SERIAL
+                    reason = "no_usb_serial_device_detected"
+            elif dev_state == STATE_STANDBY_USB_PERM_DENIED:
+                final_state = STATE_STANDBY_USB_PERM_DENIED
+                reason = "usb_serial_permission_denied"
+            else:
+                final_state = "USB_SERIAL_READY"
+                reason = "preflight_only_complete"
             snap = build_status_snapshot(
                 state=final_state,
                 reason=reason,
@@ -473,6 +504,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Capture duration in seconds (0 = single preflight/check, <0 = run until SIGTERM/SIGINT).",
     )
     parser.add_argument("--preflight-only", action="store_true", help="Run preflight + modem audit only.")
+    parser.add_argument(
+        "--require-write",
+        action="store_true",
+        help="Require both read and write permissions on serial device nodes (for future UBX write flows).",
+    )
     parser.add_argument("--dev-root", default="/dev")
     parser.add_argument("--usb-bus-root", default="/dev/bus/usb")
     parser.add_argument("--proc-root", default="/proc")
@@ -492,6 +528,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         baud=args.baud,
         capture_seconds=args.capture_seconds,
         preflight_only=args.preflight_only,
+        require_write=args.require_write,
     )
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
