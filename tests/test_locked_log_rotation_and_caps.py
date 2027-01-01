@@ -2,6 +2,8 @@
 """Tests for locked cross-process log rotation, stale-lock recovery,
 per-writer storage caps, and talk_ptt WAV quota pruning."""
 
+import fcntl
+import io
 import json
 import os
 import shutil
@@ -837,6 +839,198 @@ class TestTalkPttWavQuota(unittest.TestCase):
             _assert_valid_jsonl(self, talk_ptt.TALK_JSONL)
             _assert_valid_jsonl(self, talk_ptt.ALERTS)
         finally:
+            for k, v in orig.items():
+                setattr(talk_ptt, k, v)
+
+    def test_append_alerts_jsonl_returns_false_on_flock_timeout(self):
+        alerts_path = os.path.join(self.tmpdir, "alerts.jsonl")
+        lock_path = alerts_path + ".lock"
+        stderr_buf = io.StringIO()
+
+        with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                with mock.patch.object(talk_ptt.sys, "stderr", stderr_buf):
+                    ok = talk_ptt.append_alerts_jsonl(
+                        {"ts": 100.0, "type": "talk", "detail": "contended"},
+                        path=alerts_path,
+                        lock_timeout=0.05,
+                    )
+            finally:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+        self.assertFalse(ok)
+        self.assertIn("alerts ledger write failed", stderr_buf.getvalue())
+        self.assertFalse(os.path.exists(alerts_path))
+
+        # Once the lock is released, subsequent writes succeed and return True.
+        self.assertTrue(
+            talk_ptt.append_alerts_jsonl(
+                {"ts": 101.0, "type": "talk", "detail": "recovered"},
+                path=alerts_path,
+                lock_timeout=0.2,
+            )
+        )
+        rows = _assert_valid_jsonl(self, alerts_path)
+        self.assertEqual(rows[-1]["detail"], "recovered")
+
+    def test_append_talk_jsonl_returns_false_on_oserror_even_with_broken_stderr(self):
+        # Directory path triggers a real IsADirectoryError (OSError) when opened for append.
+        bad_path = os.path.join(self.tmpdir, "not_a_file")
+        os.makedirs(bad_path)
+
+        class _BrokenStderr:
+            def write(self, _msg):
+                raise ValueError("I/O operation on closed file")
+
+        with mock.patch.object(talk_ptt.sys, "stderr", _BrokenStderr()):
+            ok = talk_ptt.append_talk_jsonl({"ts": 100.0, "type": "init"}, path=bad_path)
+
+        self.assertFalse(ok)
+
+    def test_stop_rec_under_alerts_lock_timeout_and_shutdown_prunes_and_releases_locks(self):
+        for why in ("ts-up", "shutdown"):
+            with self.subTest(why=why):
+                case_dir = os.path.join(self.tmpdir, f"lock_timeout_{why}")
+                talk_dir = os.path.join(case_dir, "talk")
+                os.makedirs(talk_dir)
+                base_t = 1700001000
+                old_wavs = []
+                for idx in range(4):
+                    p = os.path.join(talk_dir, f"talk_{100 + idx}.wav")
+                    with open(p, "wb") as fh:
+                        fh.write(b"\x01" * 200)
+                    os.utime(p, (base_t + idx, base_t + idx))
+                    old_wavs.append(p)
+
+                fake_proc = mock.MagicMock()
+
+                def fake_popen(cmd, **_kwargs):
+                    with open(cmd[1], "wb") as fh:
+                        fh.write(b"\x02" * 200)
+                    return fake_proc
+
+                alerts_path = os.path.join(case_dir, "alerts.jsonl")
+                alerts_lock_path = alerts_path + ".lock"
+                talk_path = os.path.join(case_dir, "talk.jsonl")
+                alsa_lock_path = os.path.join(case_dir, "alsa.lock")
+
+                orig = {
+                    "TALK_DIR": talk_ptt.TALK_DIR,
+                    "TALK_JSONL": talk_ptt.TALK_JSONL,
+                    "ALERTS": talk_ptt.ALERTS,
+                    "ALSA_LOCK": talk_ptt.ALSA_LOCK,
+                    "ALERTS_LOCK_TIMEOUT": talk_ptt.ALERTS_LOCK_TIMEOUT,
+                    "TALK_MAX_BYTES": talk_ptt.TALK_MAX_BYTES,
+                    "TALK_MAX_FILES": talk_ptt.TALK_MAX_FILES,
+                }
+                stderr_buf = io.StringIO()
+                try:
+                    talk_ptt.TALK_DIR = talk_dir
+                    talk_ptt.TALK_JSONL = talk_path
+                    talk_ptt.ALERTS = alerts_path
+                    talk_ptt.ALSA_LOCK = alsa_lock_path
+                    talk_ptt.ALERTS_LOCK_TIMEOUT = 0.05
+                    talk_ptt.TALK_MAX_BYTES = 100000
+                    talk_ptt.TALK_MAX_FILES = 2
+
+                    with open(alerts_lock_path, "a+", encoding="utf-8") as lock_fh:
+                        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        try:
+                            with mock.patch.object(talk_ptt.subprocess, "Popen", side_effect=fake_popen), \
+                                    mock.patch.object(talk_ptt.sys, "stderr", stderr_buf):
+                                talk_ptt.start_rec(300.0)
+                                active_wav = talk_ptt.rec_path
+                                self.assertTrue(os.path.isfile(active_wav))
+                                talk_ptt.stop_rec(302.0, why)
+                        finally:
+                            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+                    # Daemon state and ALSA lock must be cleanly released.
+                    self.assertFalse(talk_ptt.active)
+                    self.assertIsNone(talk_ptt.rec_proc)
+                    self.assertIsNone(talk_ptt.rec_path)
+                    self.assertIsNone(talk_ptt.alsa_lock_fh)
+                    with open(alsa_lock_path, "r+", encoding="utf-8") as check_fh:
+                        fcntl.flock(check_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        fcntl.flock(check_fh.fileno(), fcntl.LOCK_UN)
+
+                    # talk.jsonl was written and WAV files were pruned to cap (2 files).
+                    rows = _assert_valid_jsonl(self, talk_path)
+                    self.assertEqual(rows[-1]["why"], why)
+                    remaining = sorted(
+                        n for n in os.listdir(talk_dir) if n.startswith("talk_") and n.endswith(".wav")
+                    )
+                    self.assertLessEqual(len(remaining), 2)
+                    self.assertTrue(os.path.isfile(active_wav))
+                    self.assertIn("alerts ledger write failed", stderr_buf.getvalue())
+                finally:
+                    talk_ptt._release_alsa_lock()
+                    for k, v in orig.items():
+                        setattr(talk_ptt, k, v)
+
+    def test_stop_rec_isolates_talk_jsonl_oserror_and_missing_wav(self):
+        case_dir = os.path.join(self.tmpdir, "talk_oserror")
+        talk_dir = os.path.join(case_dir, "talk")
+        bad_talk_jsonl = os.path.join(case_dir, "talk_jsonl_dir")
+        os.makedirs(talk_dir)
+        os.makedirs(bad_talk_jsonl)
+        base_t = 1700002000
+        old_wavs = []
+        for idx in range(3):
+            p = os.path.join(talk_dir, f"talk_{200 + idx}.wav")
+            with open(p, "wb") as fh:
+                fh.write(b"\x01" * 200)
+            os.utime(p, (base_t + idx, base_t + idx))
+            old_wavs.append(p)
+
+        fake_proc = mock.MagicMock()
+
+        def fake_popen(cmd, **_kwargs):
+            # Intentionally do NOT create cmd[1] so os.path.getsize() hits OSError/missing file.
+            return fake_proc
+
+        alerts_path = os.path.join(case_dir, "alerts.jsonl")
+        alsa_lock_path = os.path.join(case_dir, "alsa.lock")
+
+        orig = {
+            "TALK_DIR": talk_ptt.TALK_DIR,
+            "TALK_JSONL": talk_ptt.TALK_JSONL,
+            "ALERTS": talk_ptt.ALERTS,
+            "ALSA_LOCK": talk_ptt.ALSA_LOCK,
+            "TALK_MAX_BYTES": talk_ptt.TALK_MAX_BYTES,
+            "TALK_MAX_FILES": talk_ptt.TALK_MAX_FILES,
+        }
+        stderr_buf = io.StringIO()
+        try:
+            talk_ptt.TALK_DIR = talk_dir
+            talk_ptt.TALK_JSONL = bad_talk_jsonl
+            talk_ptt.ALERTS = alerts_path
+            talk_ptt.ALSA_LOCK = alsa_lock_path
+            talk_ptt.TALK_MAX_BYTES = 100000
+            talk_ptt.TALK_MAX_FILES = 1
+
+            with mock.patch.object(talk_ptt.subprocess, "Popen", side_effect=fake_popen), \
+                    mock.patch.object(talk_ptt.sys, "stderr", stderr_buf):
+                talk_ptt.start_rec(400.0)
+                talk_ptt.stop_rec(401.5, "fp-gap")
+
+            # alerts.jsonl still written with bytes=0 despite talk.jsonl OSError.
+            rows = _assert_valid_jsonl(self, alerts_path)
+            self.assertEqual(len(rows), 1)
+            self.assertIn("bytes=0", rows[0]["detail"])
+            self.assertIn("talk ledger write failed", stderr_buf.getvalue())
+
+            # Old WAV files still pruned down to max_files=1.
+            remaining = [
+                n for n in os.listdir(talk_dir) if n.startswith("talk_") and n.endswith(".wav")
+            ]
+            self.assertEqual(len(remaining), 1)
+            self.assertTrue(os.path.isfile(old_wavs[-1]))
+            self.assertFalse(talk_ptt.active)
+            self.assertIsNone(talk_ptt.alsa_lock_fh)
+        finally:
+            talk_ptt._release_alsa_lock()
             for k, v in orig.items():
                 setattr(talk_ptt, k, v)
 
