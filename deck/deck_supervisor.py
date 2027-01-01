@@ -56,6 +56,14 @@ SNTP_PORT = _parse_sntp_port(os.environ.get("DECK_SNTP_PORT"), default=SNTP_DEFA
 SNTP_TIMEOUT = _parse_sntp_timeout(
     os.environ.get("DECK_SNTP_TIMEOUT"), default=SNTP_DEFAULT_TIMEOUT
 )
+SNTP_STEADY_INTERVAL = 1800.0
+SNTP_RETRY_BASE = 20.0
+SNTP_RETRY_MAX = 300.0
+DATE_CMD_DEFAULT_TIMEOUT = 10.0
+DATE_CMD_TIMEOUT = _parse_positive_timeout(
+    os.environ.get("DECK_DATE_CMD_TIMEOUT"),
+    default=DATE_CMD_DEFAULT_TIMEOUT,
+)
 
 PYTHON_BIN = "/usr/bin/python3"
 ANDROID_SYSTEM_BIN = "/system/bin"
@@ -860,6 +868,10 @@ def _log(msg):
     write_log("[SUP] %s" % msg, expected_uid=EXPECTED_UID)
 
 
+def _sntp_host():
+    return os.environ.get("DECK_SNTP_HOST", SNTP_HOST).strip()
+
+
 def sntp(log_fn=None):
     """Best-effort clock discipline: correct system time if >2s off."""
     def emit(msg):
@@ -868,12 +880,15 @@ def sntp(log_fn=None):
         else:
             log_fn("[SUP] %s" % msg)
 
-    host = os.environ.get("DECK_SNTP_HOST", SNTP_HOST).strip()
+    host = _sntp_host()
     if not host:
         return False
     port = _parse_sntp_port(os.environ.get("DECK_SNTP_PORT"), default=SNTP_PORT)
     timeout = _parse_sntp_timeout(
         os.environ.get("DECK_SNTP_TIMEOUT"), default=SNTP_TIMEOUT
+    )
+    date_timeout = _parse_positive_timeout(
+        os.environ.get("DECK_DATE_CMD_TIMEOUT"), default=DATE_CMD_TIMEOUT
     )
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
@@ -891,7 +906,14 @@ def sntp(log_fn=None):
             emit("NTP sync error: invalid transmit timestamp (%d)" % t)
             return False
         if abs(t - time.time()) > 2:
-            rc = subprocess.call(["/bin/date", "-u", "-s", "@%d" % int(t)])
+            try:
+                rc = subprocess.call(
+                    ["/bin/date", "-u", "-s", "@%d" % int(t)],
+                    timeout=date_timeout,
+                )
+            except subprocess.TimeoutExpired as exc:
+                emit("NTP step timed out: %s" % exc)
+                return False
             if rc == 0:
                 emit("NTP step to %d" % int(t))
             else:
@@ -942,6 +964,8 @@ def daily_export():
 
 
 last_sntp = 0.0
+next_sntp_at = None
+sntp_failures = 0
 last_export_day = None
 last_export_attempt = None
 EXPORT_RETRY_COOLDOWN = 60.0
@@ -1138,16 +1162,30 @@ def _spawn_daemon(cmd, log_path, kmsg_path, expected_uid):
             lf.close()
 
 
-def maybe_daily_export(now=None):
+def maybe_daily_export(now=None, periodic_state=None):
     global last_export_day, last_export_attempt
-    if now is None:
-        now = time.time()
+    mono_now = time.monotonic() if now is None else now
     day = time.strftime("%Y%m%d")
-    if time.strftime("%H%M") < "0010" and last_export_day != day:
-        if last_export_attempt is None or (now - last_export_attempt) >= EXPORT_RETRY_COOLDOWN:
-            last_export_attempt = now
+    if periodic_state is None:
+        exp_day = last_export_day
+        exp_attempt = last_export_attempt
+    else:
+        periodic_state.setdefault("last_export_day", None)
+        periodic_state.setdefault("last_export_attempt", None)
+        exp_day = periodic_state["last_export_day"]
+        exp_attempt = periodic_state["last_export_attempt"]
+
+    if time.strftime("%H%M") < "0010" and exp_day != day:
+        if exp_attempt is None or (mono_now - exp_attempt) >= EXPORT_RETRY_COOLDOWN:
+            if periodic_state is None:
+                last_export_attempt = mono_now
+            else:
+                periodic_state["last_export_attempt"] = mono_now
             if daily_export():
-                last_export_day = day
+                if periodic_state is None:
+                    last_export_day = day
+                else:
+                    periodic_state["last_export_day"] = day
                 return True
     return False
 
@@ -1243,9 +1281,10 @@ def run_cycle(
     enable_sensor_daemon=None,
     input_devices_path=None,
     input_dev_dir=None,
+    periodic_state=None,
 ):
     """Execute one supervision cycle using a single /proc snapshot and in-process trust checks."""
-    global last_sntp
+    global last_sntp, next_sntp_at, sntp_failures
 
     base_deck = DECK if deck_dir is None else deck_dir
     target_log = LOG if log_path is None else log_path
@@ -1410,11 +1449,44 @@ def run_cycle(
 
     # 5. Periodic clock discipline and daily export
     if run_periodic:
-        ts = time.time() if now is None else now
-        if ts - last_sntp > 1800:
-            last_sntp = ts
-            sntp(log_fn=log_line)
-        maybe_daily_export(ts)
+        mono_now = time.monotonic() if now is None else now
+        if _sntp_host():
+            if periodic_state is None:
+                due_at = next_sntp_at
+                failures = sntp_failures
+            else:
+                periodic_state.setdefault("next_sntp_at", None)
+                periodic_state.setdefault("sntp_failures", 0)
+                due_at = periodic_state["next_sntp_at"]
+                failures = periodic_state["sntp_failures"]
+
+            if due_at is None or mono_now >= due_at:
+                if sntp(log_fn=log_line):
+                    failures = 0
+                    due_at = mono_now + SNTP_STEADY_INTERVAL
+                else:
+                    failures += 1
+                    delay = min(
+                        SNTP_RETRY_MAX,
+                        SNTP_RETRY_BASE * (2 ** min(failures - 1, 10)),
+                    )
+                    due_at = mono_now + delay
+
+                if periodic_state is None:
+                    last_sntp = mono_now
+                    sntp_failures = failures
+                    next_sntp_at = due_at
+                else:
+                    periodic_state["sntp_failures"] = failures
+                    periodic_state["next_sntp_at"] = due_at
+        elif periodic_state is not None:
+            periodic_state.setdefault("next_sntp_at", None)
+            periodic_state.setdefault("sntp_failures", 0)
+
+        if periodic_state is None:
+            maybe_daily_export(mono_now)
+        else:
+            maybe_daily_export(mono_now, periodic_state=periodic_state)
 
 
 def main():

@@ -897,6 +897,49 @@ class TestSupervisorDailyExport(unittest.TestCase):
             self.assertFalse(deck_supervisor.maybe_daily_export(now=1120.0))
             self.assertEqual(m_open.call_count, 2)
 
+    def test_maybe_daily_export_with_periodic_state_is_isolated_from_globals(self):
+        def fake_strftime(fmt):
+            return "20261217" if fmt == "%Y%m%d" else "0003"
+
+        state_a = {}
+        state_b = {}
+        with mock.patch.object(deck_supervisor.time, "strftime", side_effect=fake_strftime), \
+             mock.patch.object(deck_supervisor, "daily_export", side_effect=[False, True, True]) as m_exp:
+            self.assertFalse(deck_supervisor.maybe_daily_export(now=1000.0, periodic_state=state_a))
+            self.assertEqual(state_a["last_export_attempt"], 1000.0)
+            self.assertIsNone(state_a["last_export_day"])
+            self.assertIsNone(deck_supervisor.last_export_attempt)
+            self.assertIsNone(deck_supervisor.last_export_day)
+
+            # Separate state_b runs independently without waiting on state_a cooldown
+            self.assertTrue(deck_supervisor.maybe_daily_export(now=1000.0, periodic_state=state_b))
+            self.assertEqual(state_b["last_export_day"], "20261217")
+            self.assertIsNone(deck_supervisor.last_export_day)
+
+            # state_a retries after 60s
+            self.assertTrue(deck_supervisor.maybe_daily_export(now=1060.0, periodic_state=state_a))
+            self.assertEqual(state_a["last_export_day"], "20261217")
+            self.assertEqual(m_exp.call_count, 3)
+
+    def test_maybe_daily_export_uses_monotonic_clock_across_backward_wall_step(self):
+        def fake_strftime(fmt):
+            return "20261217" if fmt == "%Y%m%d" else "0004"
+
+        pstate = {}
+        mono_values = iter([200.0, 230.0, 260.0])
+        wall_values = iter([1765000000.0, 1764996400.0, 1764990000.0])
+        with mock.patch.object(deck_supervisor.time, "strftime", side_effect=fake_strftime), \
+             mock.patch.object(deck_supervisor.time, "monotonic", side_effect=lambda: next(mono_values)), \
+             mock.patch.object(deck_supervisor.time, "time", side_effect=lambda: next(wall_values)), \
+             mock.patch.object(deck_supervisor, "daily_export", side_effect=[False, True]) as m_exp:
+            self.assertFalse(deck_supervisor.maybe_daily_export(periodic_state=pstate))
+            self.assertEqual(m_exp.call_count, 1)
+            self.assertFalse(deck_supervisor.maybe_daily_export(periodic_state=pstate))
+            self.assertEqual(m_exp.call_count, 1)
+            self.assertTrue(deck_supervisor.maybe_daily_export(periodic_state=pstate))
+            self.assertEqual(m_exp.call_count, 2)
+            self.assertEqual(pstate["last_export_day"], "20261217")
+
 
 if __name__ == "__main__":
     unittest.main()

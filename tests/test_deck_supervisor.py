@@ -687,7 +687,10 @@ class TestDeckSupervisorSNTPAndLogging(unittest.TestCase):
             ok = deck_supervisor.sntp(log_fn=logs.append)
 
         self.assertTrue(ok)
-        m_call.assert_called_once_with(["/bin/date", "-u", "-s", "@%d" % target_ts])
+        m_call.assert_called_once_with(
+            ["/bin/date", "-u", "-s", "@%d" % target_ts],
+            timeout=deck_supervisor.DATE_CMD_TIMEOUT,
+        )
         sock.__exit__.assert_called_once()
         self.assertEqual(logs, ["[SUP] NTP step to %d" % target_ts])
 
@@ -1968,6 +1971,238 @@ class TestDeckSupervisorSensorDaemon(unittest.TestCase):
 
         self.assertFalse(shed_state["shed_daemons"])
         self.assertIn(["/usr/bin/python3", "-u", self.sensor_script], spawned)
+
+
+class TestDeckSupervisorPeriodicState(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.uid = os.getuid()
+        self.deck = os.path.join(self.tmpdir.name, "deck")
+        self.log_dir = os.path.join(self.deck, "logs")
+        self.log_path = os.path.join(self.log_dir, "deck.log")
+        self.kmsg_path = os.path.join(self.tmpdir.name, "kmsg")
+        with open(self.kmsg_path, "w", encoding="utf-8"):
+            pass
+        self.proc_root = os.path.join(self.tmpdir.name, "proc")
+        self.cap_path = os.path.join(self.tmpdir.name, "battery_capacity")
+        os.makedirs(self.log_dir, mode=0o700)
+        os.chmod(self.deck, 0o700)
+        os.chmod(self.log_dir, 0o700)
+        os.makedirs(self.proc_root, mode=0o700)
+        with open(self.cap_path, "w", encoding="utf-8") as fh:
+            fh.write("80\n")
+        _make_fake_proc(self.proc_root, {"500": [deck_supervisor.KIOSK_PKG]})
+
+    def _run_periodic_cycle(self, now=None, periodic_state=None):
+        deck_supervisor.run_cycle(
+            deck_dir=self.deck,
+            daemons=[],
+            log_path=self.log_path,
+            kmsg_path=self.kmsg_path,
+            proc_root=self.proc_root,
+            expected_uid=self.uid,
+            legacy_ble=os.path.join(self.tmpdir.name, "no_legacy_ble.sh"),
+            refusal_state={},
+            shed_state={},
+            now=now,
+            run_periodic=True,
+            kiosk_wait=0,
+            enable_wifi_motion_lab=False,
+            battery_capacity_path=self.cap_path,
+            enable_sensor_daemon=False,
+            periodic_state=periodic_state,
+        )
+
+    def test_sntp_exponential_backoff_cap_and_reset_on_success(self):
+        pstate = {}
+        results = [False, False, False, False, False, False, True, True]
+        with mock.patch.dict(os.environ, {"DECK_SNTP_HOST": "129.6.1.1"}), \
+             mock.patch.object(deck_supervisor, "sntp", side_effect=results) as m_sntp, \
+             mock.patch.object(deck_supervisor, "maybe_daily_export"):
+            # Failure 1 at t=100 -> next retry at t=120 (+20s)
+            self._run_periodic_cycle(now=100.0, periodic_state=pstate)
+            self.assertEqual(m_sntp.call_count, 1)
+            self.assertEqual(pstate["sntp_failures"], 1)
+            self.assertEqual(pstate["next_sntp_at"], 120.0)
+
+            # Before deadline (t=119.9): skipped
+            self._run_periodic_cycle(now=119.9, periodic_state=pstate)
+            self.assertEqual(m_sntp.call_count, 1)
+
+            # Failure 2 at t=120 -> +40s (160.0)
+            self._run_periodic_cycle(now=120.0, periodic_state=pstate)
+            self.assertEqual(m_sntp.call_count, 2)
+            self.assertEqual(pstate["sntp_failures"], 2)
+            self.assertEqual(pstate["next_sntp_at"], 160.0)
+
+            # Failure 3 at t=160 -> +80s (240.0)
+            self._run_periodic_cycle(now=160.0, periodic_state=pstate)
+            self.assertEqual(m_sntp.call_count, 3)
+            self.assertEqual(pstate["sntp_failures"], 3)
+            self.assertEqual(pstate["next_sntp_at"], 240.0)
+
+            # Failure 4 at t=240 -> +160s (400.0)
+            self._run_periodic_cycle(now=240.0, periodic_state=pstate)
+            self.assertEqual(m_sntp.call_count, 4)
+            self.assertEqual(pstate["sntp_failures"], 4)
+            self.assertEqual(pstate["next_sntp_at"], 400.0)
+
+            # Failure 5 at t=400 -> capped at +300s (700.0)
+            self._run_periodic_cycle(now=400.0, periodic_state=pstate)
+            self.assertEqual(m_sntp.call_count, 5)
+            self.assertEqual(pstate["sntp_failures"], 5)
+            self.assertEqual(pstate["next_sntp_at"], 700.0)
+
+            # Failure 6 at t=700 -> remains capped at +300s (1000.0)
+            self._run_periodic_cycle(now=700.0, periodic_state=pstate)
+            self.assertEqual(m_sntp.call_count, 6)
+            self.assertEqual(pstate["sntp_failures"], 6)
+            self.assertEqual(pstate["next_sntp_at"], 1000.0)
+
+            # Success at t=1000 -> resets failures to 0 and schedules +1800s (2800.0)
+            self._run_periodic_cycle(now=1000.0, periodic_state=pstate)
+            self.assertEqual(m_sntp.call_count, 7)
+            self.assertEqual(pstate["sntp_failures"], 0)
+            self.assertEqual(pstate["next_sntp_at"], 2800.0)
+
+            # Still before 2800.0 -> skipped
+            self._run_periodic_cycle(now=2799.0, periodic_state=pstate)
+            self.assertEqual(m_sntp.call_count, 7)
+
+            # At 2800.0 -> runs steady-state sync
+            self._run_periodic_cycle(now=2800.0, periodic_state=pstate)
+            self.assertEqual(m_sntp.call_count, 8)
+            self.assertEqual(pstate["sntp_failures"], 0)
+            self.assertEqual(pstate["next_sntp_at"], 4600.0)
+
+    def test_empty_sntp_host_skips_sntp_and_backoff(self):
+        for empty_val in ("", "   "):
+            pstate = {}
+            with mock.patch.dict(os.environ, {"DECK_SNTP_HOST": empty_val}), \
+                 mock.patch.object(deck_supervisor, "sntp") as m_sntp, \
+                 mock.patch.object(deck_supervisor, "maybe_daily_export"):
+                self._run_periodic_cycle(now=100.0, periodic_state=pstate)
+                self._run_periodic_cycle(now=120.0, periodic_state=pstate)
+            m_sntp.assert_not_called()
+            self.assertEqual(pstate["sntp_failures"], 0)
+            self.assertIsNone(pstate["next_sntp_at"])
+
+    def test_two_periodic_state_dicts_are_isolated_from_each_other_and_globals(self):
+        orig_next = deck_supervisor.next_sntp_at
+        orig_fail = deck_supervisor.sntp_failures
+        orig_day = deck_supervisor.last_export_day
+        orig_att = deck_supervisor.last_export_attempt
+        pstate_a = {}
+        pstate_b = {}
+
+        def fake_strftime(fmt):
+            return "20261217" if fmt == "%Y%m%d" else "0003"
+
+        with mock.patch.dict(os.environ, {"DECK_SNTP_HOST": "129.6.1.1"}), \
+             mock.patch.object(deck_supervisor, "sntp", side_effect=[False, True]) as m_sntp, \
+             mock.patch.object(deck_supervisor, "daily_export", side_effect=[False, True]) as m_exp, \
+             mock.patch.object(deck_supervisor.time, "strftime", side_effect=fake_strftime):
+            self._run_periodic_cycle(now=500.0, periodic_state=pstate_a)
+            self._run_periodic_cycle(now=500.0, periodic_state=pstate_b)
+
+        self.assertEqual(m_sntp.call_count, 2)
+        self.assertEqual(m_exp.call_count, 2)
+        self.assertEqual(pstate_a["sntp_failures"], 1)
+        self.assertEqual(pstate_a["next_sntp_at"], 520.0)
+        self.assertIsNone(pstate_a["last_export_day"])
+        self.assertEqual(pstate_a["last_export_attempt"], 500.0)
+
+        self.assertEqual(pstate_b["sntp_failures"], 0)
+        self.assertEqual(pstate_b["next_sntp_at"], 2300.0)
+        self.assertEqual(pstate_b["last_export_day"], "20261217")
+        self.assertEqual(pstate_b["last_export_attempt"], 500.0)
+
+        # Module globals untouched
+        self.assertEqual(deck_supervisor.next_sntp_at, orig_next)
+        self.assertEqual(deck_supervisor.sntp_failures, orig_fail)
+        self.assertEqual(deck_supervisor.last_export_day, orig_day)
+        self.assertEqual(deck_supervisor.last_export_attempt, orig_att)
+
+    def test_backward_wall_clock_step_does_not_delay_sntp_or_export_retries(self):
+        pstate = {}
+        wall_clocks = iter([1765000000.0, 1764990000.0, 1764986400.0])  # -10000s, -3600s
+        mono_clocks = iter([100.0, 120.0, 160.0])
+
+        def fake_strftime(fmt):
+            return "20261217" if fmt == "%Y%m%d" else "0003"
+
+        with mock.patch.dict(os.environ, {"DECK_SNTP_HOST": "129.6.1.1"}), \
+             mock.patch.object(deck_supervisor.time, "time", side_effect=lambda: next(wall_clocks)), \
+             mock.patch.object(deck_supervisor.time, "monotonic", side_effect=lambda: next(mono_clocks)), \
+             mock.patch.object(deck_supervisor.time, "strftime", side_effect=fake_strftime), \
+             mock.patch.object(deck_supervisor, "sntp", side_effect=[False, True]) as m_sntp, \
+             mock.patch.object(deck_supervisor, "daily_export", side_effect=[False, True]) as m_exp:
+            # t_mono=100: both SNTP and export fail
+            self._run_periodic_cycle(now=None, periodic_state=pstate)
+            self.assertEqual(m_sntp.call_count, 1)
+            self.assertEqual(m_exp.call_count, 1)
+
+            # t_mono=120 (wall stepped -10000s): SNTP retries (+20s) and succeeds; export still in 60s cooldown
+            self._run_periodic_cycle(now=None, periodic_state=pstate)
+            self.assertEqual(m_sntp.call_count, 2)
+            self.assertEqual(pstate["sntp_failures"], 0)
+            self.assertEqual(pstate["next_sntp_at"], 1920.0)
+            self.assertEqual(m_exp.call_count, 1)
+
+            # t_mono=160 (wall stepped -3600s): export cooldown elapsed (+60s) and succeeds
+            self._run_periodic_cycle(now=None, periodic_state=pstate)
+            self.assertEqual(m_exp.call_count, 2)
+            self.assertEqual(pstate["last_export_day"], "20261217")
+
+    def test_date_timeout_expired_in_run_cycle_increments_failures_and_logs(self):
+        pstate = {}
+        target_ts = 1765000000
+        packet = bytearray(48)
+        packet[0] = 0x1C
+        packet[1] = 1
+        struct.pack_into("!I", packet, 40, target_ts + 2208988800)
+        sock = mock.MagicMock()
+        sock.__enter__.return_value = sock
+        sock.__exit__.return_value = False
+        sock.recv.return_value = bytes(packet)
+
+        with mock.patch.dict(os.environ, {"DECK_SNTP_HOST": "129.6.1.1"}), \
+             mock.patch.object(deck_supervisor.socket, "socket", return_value=sock), \
+             mock.patch.object(deck_supervisor.time, "time", return_value=target_ts - 60), \
+             mock.patch.object(
+                 deck_supervisor.subprocess,
+                 "call",
+                 side_effect=subprocess.TimeoutExpired(["/bin/date"], 10.0),
+             ), \
+             mock.patch.object(deck_supervisor, "maybe_daily_export"):
+            self._run_periodic_cycle(now=300.0, periodic_state=pstate)
+
+        self.assertEqual(pstate["sntp_failures"], 1)
+        self.assertEqual(pstate["next_sntp_at"], 320.0)
+        with open(self.log_path, "r", encoding="utf-8") as fh:
+            content = fh.read()
+        self.assertIn("[SUP] NTP step timed out:", content)
+
+    def test_default_none_periodic_state_syncs_module_globals(self):
+        def fake_strftime(fmt):
+            return "20261217" if fmt == "%Y%m%d" else "0003"
+
+        with mock.patch.dict(os.environ, {"DECK_SNTP_HOST": "129.6.1.1"}), \
+             mock.patch.object(deck_supervisor, "last_sntp", 0.0), \
+             mock.patch.object(deck_supervisor, "next_sntp_at", None), \
+             mock.patch.object(deck_supervisor, "sntp_failures", 0), \
+             mock.patch.object(deck_supervisor, "last_export_day", None), \
+             mock.patch.object(deck_supervisor, "last_export_attempt", None), \
+             mock.patch.object(deck_supervisor.time, "strftime", side_effect=fake_strftime), \
+             mock.patch.object(deck_supervisor, "sntp", return_value=False), \
+             mock.patch.object(deck_supervisor, "daily_export", return_value=True):
+            self._run_periodic_cycle(now=1000.0, periodic_state=None)
+            self.assertEqual(deck_supervisor.last_sntp, 1000.0)
+            self.assertEqual(deck_supervisor.sntp_failures, 1)
+            self.assertEqual(deck_supervisor.next_sntp_at, 1020.0)
+            self.assertEqual(deck_supervisor.last_export_attempt, 1000.0)
+            self.assertEqual(deck_supervisor.last_export_day, "20261217")
 
 
 if __name__ == "__main__":

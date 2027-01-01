@@ -1,6 +1,7 @@
 import os
 import socket
 import struct
+import subprocess
 import sys
 import threading
 import unittest
@@ -44,6 +45,8 @@ class TestDeckSupervisorSNTP(unittest.TestCase):
         self.assertEqual(deck_supervisor.SNTP_DEFAULT_HOST, "129.6.1.1")
         self.assertEqual(deck_supervisor.SNTP_DEFAULT_PORT, 123)
         self.assertEqual(deck_supervisor.SNTP_DEFAULT_TIMEOUT, 2.0)
+        self.assertEqual(deck_supervisor.DATE_CMD_DEFAULT_TIMEOUT, 10.0)
+        self.assertEqual(deck_supervisor.DATE_CMD_TIMEOUT, 10.0)
 
     def test_valid_48_byte_reply_steps_clock_and_closes_socket(self):
         target_ts = 1765000000
@@ -61,6 +64,7 @@ class TestDeckSupervisorSNTP(unittest.TestCase):
             os.environ.pop("DECK_SNTP_HOST", None)
             os.environ.pop("DECK_SNTP_PORT", None)
             os.environ.pop("DECK_SNTP_TIMEOUT", None)
+            os.environ.pop("DECK_DATE_CMD_TIMEOUT", None)
             ok = deck_supervisor.sntp()
 
         self.assertTrue(ok)
@@ -68,7 +72,10 @@ class TestDeckSupervisorSNTP(unittest.TestCase):
         sock.settimeout.assert_called_once_with(2.0)
         sock.sendto.assert_called_once_with(b"\x1b" + 47 * b"\0", ("129.6.1.1", 123))
         sock.__exit__.assert_called_once()
-        m_call.assert_called_once_with(["/bin/date", "-u", "-s", "@%d" % target_ts])
+        m_call.assert_called_once_with(
+            ["/bin/date", "-u", "-s", "@%d" % target_ts],
+            timeout=deck_supervisor.DATE_CMD_TIMEOUT,
+        )
         self.assertEqual(logs, ["NTP step to %d" % target_ts])
 
     def test_sub_2_second_drift_is_noop(self):
@@ -285,10 +292,72 @@ class TestDeckSupervisorSNTP(unittest.TestCase):
 
         thread.join(timeout=2.0)
         self.assertTrue(ok)
-        m_call.assert_called_once_with(["/bin/date", "-u", "-s", "@%d" % target_ts])
+        m_call.assert_called_once_with(
+            ["/bin/date", "-u", "-s", "@%d" % target_ts],
+            timeout=deck_supervisor.DATE_CMD_TIMEOUT,
+        )
         self.assertEqual(logs, ["NTP step to %d" % target_ts])
         resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
         self.assertEqual(resource_warnings, [])
+
+    def test_date_cmd_timeout_expired_logs_error_and_returns_false(self):
+        target_ts = 1765000000
+        sock = _make_mock_socket(reply=_build_ntp_reply(unix_seconds=target_ts))
+        logs = []
+
+        with mock.patch.dict(os.environ, {}, clear=False), \
+             mock.patch.object(deck_supervisor.socket, "socket", return_value=sock), \
+             mock.patch.object(deck_supervisor.time, "time", return_value=target_ts - 120), \
+             mock.patch.object(
+                 deck_supervisor.subprocess,
+                 "call",
+                 side_effect=subprocess.TimeoutExpired(
+                     ["/bin/date", "-u", "-s", "@%d" % target_ts],
+                     deck_supervisor.DATE_CMD_TIMEOUT,
+                 ),
+             ) as m_call, \
+             mock.patch.object(deck_supervisor, "_log", side_effect=logs.append):
+            os.environ.pop("DECK_DATE_CMD_TIMEOUT", None)
+            ok = deck_supervisor.sntp()
+
+        self.assertFalse(ok)
+        sock.__exit__.assert_called_once()
+        m_call.assert_called_once_with(
+            ["/bin/date", "-u", "-s", "@%d" % target_ts],
+            timeout=deck_supervisor.DATE_CMD_TIMEOUT,
+        )
+        self.assertEqual(len(logs), 1)
+        self.assertIn("NTP step timed out", logs[0])
+
+    def test_date_cmd_timeout_env_override_and_invalid_fallback(self):
+        target_ts = 1765000000
+        sock = _make_mock_socket(reply=_build_ntp_reply(unix_seconds=target_ts))
+        with mock.patch.dict(os.environ, {"DECK_DATE_CMD_TIMEOUT": "3.5"}), \
+             mock.patch.object(deck_supervisor.socket, "socket", return_value=sock), \
+             mock.patch.object(deck_supervisor.time, "time", return_value=target_ts - 30), \
+             mock.patch.object(deck_supervisor.subprocess, "call", return_value=0) as m_call, \
+             mock.patch.object(deck_supervisor, "_log"):
+            ok = deck_supervisor.sntp()
+        self.assertTrue(ok)
+        m_call.assert_called_once_with(
+            ["/bin/date", "-u", "-s", "@%d" % target_ts],
+            timeout=3.5,
+        )
+
+        for bad_val in ("", "0", "-1", "nan", "inf", "bad"):
+            sock2 = _make_mock_socket(reply=_build_ntp_reply(unix_seconds=target_ts))
+            with mock.patch.dict(os.environ, {"DECK_DATE_CMD_TIMEOUT": bad_val}), \
+                 mock.patch.object(deck_supervisor, "DATE_CMD_TIMEOUT", 10.0), \
+                 mock.patch.object(deck_supervisor.socket, "socket", return_value=sock2), \
+                 mock.patch.object(deck_supervisor.time, "time", return_value=target_ts - 30), \
+                 mock.patch.object(deck_supervisor.subprocess, "call", return_value=0) as m_call2, \
+                 mock.patch.object(deck_supervisor, "_log"):
+                ok = deck_supervisor.sntp()
+            self.assertTrue(ok)
+            m_call2.assert_called_once_with(
+                ["/bin/date", "-u", "-s", "@%d" % target_ts],
+                timeout=10.0,
+            )
 
 
 if __name__ == "__main__":
