@@ -10,9 +10,11 @@ import math
 import os
 import stat
 import sys
-from typing import Any, Callable, Dict, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from . import (
+    DEFAULT_LOCK_DIR,
+    DOMAIN_LOCK_FILENAMES,
     ENV_OPT_IN,
     VERIFY_MISSING,
     VERIFY_READONLY,
@@ -27,6 +29,7 @@ try:
         LabInstanceLock,
         LockContentionError,
         RotatingJsonlWriter,
+        STANDBY_LOCK_CONTENDED,
         STANDBY_LOCK_UNSAFE_SYMLINK,
         append_jsonl as _runtime_append_jsonl,
         atomic_write_text as _runtime_atomic_write_text,
@@ -45,6 +48,7 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         LabInstanceLock,
         LockContentionError,
         RotatingJsonlWriter,
+        STANDBY_LOCK_CONTENDED,
         STANDBY_LOCK_UNSAFE_SYMLINK,
         append_jsonl as _runtime_append_jsonl,
         atomic_write_text as _runtime_atomic_write_text,
@@ -62,6 +66,28 @@ def is_opt_in_enabled(env: Optional[Mapping[str, str]] = None) -> bool:
 
 class LockBusyError(LockContentionError):
     """Raised when another writer already holds the non-blocking flock or lockfile is unsafe."""
+
+    def __init__(
+        self,
+        lock_path: str,
+        *,
+        owner_pid: Optional[int] = None,
+        reason: str = STANDBY_LOCK_CONTENDED,
+        message: Optional[str] = None,
+        domain: Optional[str] = None,
+    ) -> None:
+        self.domain = domain
+        super().__init__(
+            lock_path,
+            owner_pid=owner_pid,
+            reason=reason,
+            message=message,
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        payload = super().to_dict()
+        payload["lock_domain"] = self.domain
+        return payload
 
 
 class SingleInstanceLock(LabInstanceLock):
@@ -83,6 +109,109 @@ class SingleInstanceLock(LabInstanceLock):
                     else f"Lock already held: {res.lock_path}"
                 ),
             )
+
+
+class DomainLockSet:
+    """Deadlock-free multi-domain flock manager backed by ``SingleInstanceLock``.
+
+    Maps named sysfs domains (``pmic``, ``cpufreq``, ``devfreq``) to individual
+    lockfiles under ``lock_dir`` (defaulting to ``DEFAULT_LOCK_DIR``). Multiple
+    domains are acquired in deterministic alphabetical order and released in
+    reverse order. If any domain fails to acquire, all previously acquired locks
+    are immediately released in reverse order before raising ``LockBusyError``.
+    """
+
+    def __init__(
+        self,
+        domains: Iterable[str],
+        *,
+        lock_dir: Optional[str] = None,
+        registry: Optional[Mapping[str, str]] = None,
+    ) -> None:
+        if isinstance(domains, (str, bytes)):
+            raise TypeError(
+                "domains must be an iterable of domain names, not a bare string"
+            )
+        reg = DOMAIN_LOCK_FILENAMES if registry is None else registry
+        raw_domains = list(domains)
+        if not raw_domains:
+            raise ValueError("At least one lock domain must be specified")
+        unknown = sorted({d for d in raw_domains if d not in reg})
+        if unknown:
+            raise ValueError(
+                f"Unknown lock domain(s): {unknown!r}; "
+                f"expected subset of {tuple(sorted(reg))}"
+            )
+
+        self.lock_dir = lock_dir if lock_dir is not None else DEFAULT_LOCK_DIR
+        self.domains: Tuple[str, ...] = tuple(sorted(set(raw_domains)))
+        self.lock_paths: Dict[str, str] = {
+            domain: os.path.join(self.lock_dir, reg[domain])
+            for domain in self.domains
+        }
+        self._acquired: List[Tuple[str, SingleInstanceLock]] = []
+
+    @property
+    def locked(self) -> bool:
+        return len(self._acquired) == len(self.domains) and all(
+            lock.locked for _, lock in self._acquired
+        )
+
+    @property
+    def held_domains(self) -> Tuple[str, ...]:
+        return tuple(domain for domain, lock in self._acquired if lock.locked)
+
+    def acquire(self) -> None:
+        """Acquire all configured domain locks in alphabetical order (idempotent)."""
+        if self.locked:
+            return
+        for domain in self.domains:
+            lock_path = self.lock_paths[domain]
+            lock = SingleInstanceLock(lock_path)
+            try:
+                lock.acquire()
+            except LockBusyError as exc:
+                self.release()
+                if exc.reason == STANDBY_LOCK_UNSAFE_SYMLINK:
+                    msg = (
+                        f"Unsafe symlink lockfile rejected for domain '{domain}': "
+                        f"{exc.lock_path}"
+                    )
+                else:
+                    pid_suffix = (
+                        f" (owner_pid={exc.owner_pid})"
+                        if exc.owner_pid is not None
+                        else ""
+                    )
+                    msg = (
+                        f"Lock already held for domain '{domain}': "
+                        f"{exc.lock_path}{pid_suffix}"
+                    )
+                raise LockBusyError(
+                    exc.lock_path,
+                    owner_pid=exc.owner_pid,
+                    reason=exc.reason,
+                    domain=domain,
+                    message=msg,
+                ) from exc
+            except BaseException:
+                self.release()
+                raise
+            self._acquired.append((domain, lock))
+
+    def release(self) -> None:
+        """Release all acquired domain locks in reverse acquisition order (idempotent)."""
+        acquired = self._acquired
+        self._acquired = []
+        for _, lock in reversed(acquired):
+            lock.release()
+
+    def __enter__(self) -> "DomainLockSet":
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.release()
 
 
 def atomic_write_text(path: str, content: str) -> None:
@@ -347,6 +476,7 @@ def validate_finite_seconds(
 
 
 __all__ = [
+    "DomainLockSet",
     "LockBusyError",
     "SingleInstanceLock",
     "append_jsonl",
