@@ -1850,8 +1850,8 @@ def atlas(n=24, node_id=None):
                 rows = [tuple(r) + (local_nid, 1) for r in raw_rows]
             if not rows:
                 return out
-            keys = list(dict.fromkeys("w:" + r[0].lower() for r in rows))
-            selected = set(r[0].lower() for r in rows)
+            keys = list(dict.fromkeys("w:" + r[0].strip().lower() for r in rows))
+            selected = set(r[0].strip().lower() for r in rows)
             labels = {}
             hist = {}
             scope_hist_node = (
@@ -1861,20 +1861,25 @@ def atlas(n=24, node_id=None):
             for i in range(0, len(keys), chunk_size):
                 chunk = keys[i:i + chunk_size]
                 ph = ",".join("?" * len(chunk))
-                for k, t in c.execute(f"select key,txt from notes where key in ({ph})", chunk):
-                    labels[k] = t
+                for k, t in c.execute(
+                    f"select key,txt from notes where lower(trim(key)) in ({ph}) order by rowid asc",
+                    chunk,
+                ):
+                    nk = _norm_contact_key(k)
+                    if nk and (nk not in labels or k == nk or not labels[nk]):
+                        labels[nk] = t
                 if scope_hist_node:
                     hist_cur = c.execute(
-                        f"select key,count(*) from rssi_hist where node_id=? and key in ({ph}) group by key",
+                        f"select lower(trim(key)),count(*) from rssi_hist where node_id=? and lower(trim(key)) in ({ph}) group by lower(trim(key))",
                         [node_id] + chunk,
                     )
                 else:
                     hist_cur = c.execute(
-                        f"select key,count(*) from rssi_hist where key in ({ph}) group by key",
+                        f"select lower(trim(key)),count(*) from rssi_hist where lower(trim(key)) in ({ph}) group by lower(trim(key))",
                         chunk,
                     )
                 for k, cnt in hist_cur:
-                    hist[k] = cnt
+                    hist[k] = hist.get(k, 0) + cnt
             sight = {}
             scope_events_node = (
                 node_id is not None and table_has_column(c, "events", "node_id")
@@ -1897,10 +1902,10 @@ def atlas(n=24, node_id=None):
                     sight[key] = sight.get(key, 0) + 1
             for r in rows:
                 b = r[0]
-                b_lo = b.lower()
+                b_lo = b.strip().lower()
                 first, last = r[5], r[6]
                 dwell_s = max(0, int(last - first)) if (first is not None and last is not None) else 0
-                out.append({"bssid": b, "oui": b[:8].upper(), "ssid": r[1], "chan": r[2],
+                out.append({"bssid": b, "oui": b_lo[:8].upper(), "ssid": r[1], "chan": r[2],
                             "mhz": r[3], "rssi": r[4], "first": first, "last": last,
                             "dwell_s": dwell_s, "hist_n": hist.get("w:" + b_lo, 0),
                             "sight_n": sight.get(b_lo, 0), "label": labels.get("w:" + b_lo, ""),
@@ -3828,13 +3833,40 @@ def query_hists(conn, mins=40, now=None, node_id=None):
             cur = conn.execute(sql, params)
         else:
             raise
+    bucket_s, _ = _hists_bucket_params(mins)
     out = {}
+    first_raw = {}
+    merged_keys = set()
     for k, ts, v in cur:
-        pts = out.get(k)
+        if isinstance(k, str) and k.startswith("w:"):
+            nk = "w:" + k[2:].strip().lower()
+        else:
+            nk = k
+        prev_raw = first_raw.get(nk)
+        if prev_raw is None:
+            first_raw[nk] = k
+        elif prev_raw != k:
+            merged_keys.add(nk)
+        pts = out.get(nk)
         if pts is None:
-            out[k] = [[round(ts), v]]
+            out[nk] = [[round(ts), v]]
         else:
             pts.append([round(ts), v])
+    if merged_keys:
+        for nk in merged_keys:
+            pts = out[nk]
+            if bucket_s > 0:
+                by_ts = {}
+                for pt_ts, pt_v in pts:
+                    by_ts.setdefault(pt_ts, []).append(pt_v)
+                merged_pts = []
+                for pt_ts in sorted(by_ts):
+                    vals = [val for val in by_ts[pt_ts] if val is not None]
+                    avg_v = round(sum(vals) / len(vals), 1) if vals else None
+                    merged_pts.append([pt_ts, avg_v])
+                out[nk] = merged_pts
+            else:
+                pts.sort(key=lambda pt: pt[0])
     return out
 
 
@@ -3859,17 +3891,29 @@ def _local_day_windows_7d(now=None):
 def _count_active_days_7d(conn, key, now=None):
     """Count distinct local calendar days with rssi_hist rows over the last 7 days via indexed EXISTS probes."""
     active = 0
+    is_wifi = isinstance(key, str) and key.startswith("w:")
+    key_lo = ("w:" + key[2:].strip().lower()) if is_wifi else key
     for lo, hi, strict_lo in _local_day_windows_7d(now=now):
         if strict_lo:
             hit = conn.execute(
                 "SELECT EXISTS (SELECT 1 FROM rssi_hist WHERE key=? AND ts>? AND ts<?)",
                 (key, lo, hi),
             ).fetchone()[0]
+            if not hit and is_wifi:
+                hit = conn.execute(
+                    "SELECT EXISTS (SELECT 1 FROM rssi_hist WHERE LOWER(key)=? AND ts>? AND ts<?)",
+                    (key_lo, lo, hi),
+                ).fetchone()[0]
         else:
             hit = conn.execute(
                 "SELECT EXISTS (SELECT 1 FROM rssi_hist WHERE key=? AND ts>=? AND ts<?)",
                 (key, lo, hi),
             ).fetchone()[0]
+            if not hit and is_wifi:
+                hit = conn.execute(
+                    "SELECT EXISTS (SELECT 1 FROM rssi_hist WHERE LOWER(key)=? AND ts>=? AND ts<?)",
+                    (key_lo, lo, hi),
+                ).fetchone()[0]
         if hit:
             active += 1
     return active
@@ -3879,7 +3923,8 @@ def _query_presence_1h(conn, since_ts):
     """Count distinct keys seen since since_ts using rssi_hist_keys, with legacy fallback to rssi_hist."""
     try:
         pres = conn.execute(
-            "SELECT COUNT(DISTINCT key) FROM rssi_hist_keys WHERE last_ts > ?",
+            "SELECT COUNT(DISTINCT CASE WHEN SUBSTR(key, 1, 2) = 'w:' THEN LOWER(key) ELSE key END) "
+            "FROM rssi_hist_keys WHERE last_ts > ?",
             (since_ts,),
         ).fetchone()[0]
         if pres > 0:
@@ -3891,7 +3936,8 @@ def _query_presence_1h(conn, since_ts):
         if not ("no such table" in msg and "rssi_hist_keys" in msg):
             raise
     return conn.execute(
-        "SELECT COUNT(DISTINCT key) FROM rssi_hist WHERE ts > ?",
+        "SELECT COUNT(DISTINCT CASE WHEN SUBSTR(key, 1, 2) = 'w:' THEN LOWER(key) ELSE key END) "
+        "FROM rssi_hist WHERE ts > ?",
         (since_ts,),
     ).fetchone()[0]
 
@@ -5465,6 +5511,8 @@ def insights_bundle():
                     row_sy = fsy
                     row_sxx = fsxx
                     row_sxy = fsxy
+            if isinstance(key, str) and key.startswith("w:"):
+                key = "w:" + key[2:].strip().lower()
             st = agg.get(key)
             if st is None:
                 hours = [0] * 24
@@ -5497,8 +5545,16 @@ def insights_bundle():
                     st[12] += row_sxy
         names = {}
         try:
-            for b, nm, m in c.execute("SELECT bssid,ssid,mhz FROM wifi"):
-                names["w:" + b] = nm or "<hidden>"
+            for b, nm, m in c.execute(
+                "SELECT bssid,ssid,mhz FROM wifi ORDER BY COALESCE(last, 0) DESC, bssid DESC"
+            ):
+                if not b:
+                    continue
+                wkey = "w:" + str(b).strip().lower()
+                if nm and (wkey not in names or names[wkey] == "<hidden>"):
+                    names[wkey] = nm
+                elif wkey not in names:
+                    names[wkey] = "<hidden>"
         except Exception:
             pass
         notes = {}
@@ -5580,10 +5636,16 @@ def insights_bundle():
                             _FIRST_SEEN_DB_ID = db_id
                         cached_mn = _FIRST_SEEN_CACHE.get(key)
                 if cached_mn is None:
-                    has_older = c.execute(
-                        "SELECT 1 FROM rssi_hist WHERE key=? AND ts<? LIMIT 1",
-                        (key, t24),
-                    ).fetchone()
+                    if isinstance(key, str) and key.startswith("w:"):
+                        has_older = c.execute(
+                            "SELECT 1 FROM rssi_hist WHERE LOWER(key)=? AND ts<? LIMIT 1",
+                            (key, t24),
+                        ).fetchone()
+                    else:
+                        has_older = c.execute(
+                            "SELECT 1 FROM rssi_hist WHERE key=? AND ts<? LIMIT 1",
+                            (key, t24),
+                        ).fetchone()
                     cached_mn = (t24 - 1.0) if has_older is not None else first24
                     if db_id is not None:
                         with _FIRST_SEEN_LOCK:
@@ -7704,10 +7766,23 @@ class H(BaseHTTPRequestHandler):
                         (key[2:].lower(),),
                     ).fetchone()
                     if r:
-                        out["facts"] = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
+                        facts = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
+                        if isinstance(facts.get("bssid"), str):
+                            facts["bssid"] = facts["bssid"].strip().lower()
+                        out["facts"] = facts
                 elif lte_pci is not None:
                     out["facts"] = _lookup_lte_contact_facts(c, lte_pci, earfcn=lte_earfcn)
-                for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (key,)):
+                if key.startswith("w:"):
+                    hist_cur = c.execute(
+                        "SELECT ts,v FROM rssi_hist WHERE LOWER(key)=? ORDER BY ts DESC LIMIT 720",
+                        (key,),
+                    )
+                else:
+                    hist_cur = c.execute(
+                        "SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720",
+                        (key,),
+                    )
+                for ts, v in hist_cur:
                     out["hist"].append([round(ts), v])
                 out["hist"].reverse()
                 if lte_pci is not None:

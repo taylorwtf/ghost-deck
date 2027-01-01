@@ -99,14 +99,30 @@ def _wifi_row_rank(row):
     )
 
 
+def _norm_bssid(bssid):
+    if not isinstance(bssid, str):
+        return bssid
+    return bssid.strip().lower()
+
+
+def _norm_watch_key(key):
+    if not isinstance(key, str):
+        return key
+    s = key.strip()
+    if s.startswith("w:"):
+        return "w:" + s[2:].strip().lower()
+    return s
+
+
 def _dedupe_wifi_rows(rows):
     best = {}
     for row in rows:
-        bssid = row[0]
-        rank = _wifi_row_rank(row)
+        bssid = _norm_bssid(row[0])
+        norm_row = (bssid,) + tuple(row[1:])
+        rank = _wifi_row_rank(norm_row)
         prev = best.get(bssid)
         if prev is None or rank > prev[0]:
-            best[bssid] = (rank, row)
+            best[bssid] = (rank, norm_row)
     return [
         row
         for _, (_, row) in sorted(
@@ -335,14 +351,54 @@ def ha_push(entity, state, attrs):
         return False
 
 
+def _merge_bssid_entry(prev, cur, cur_is_canonical=False):
+    if not isinstance(prev, dict):
+        return dict(cur) if isinstance(cur, dict) else cur
+    if not isinstance(cur, dict):
+        return prev
+    merged = dict(prev)
+    for k, v in cur.items():
+        if k not in merged or (cur_is_canonical and v not in (None, "")):
+            merged[k] = v
+    prev_first = _finite_num(prev.get("first"))
+    cur_first = _finite_num(cur.get("first"))
+    if prev_first is not None and cur_first is not None:
+        merged["first"] = prev.get("first") if prev_first <= cur_first else cur.get("first")
+    elif cur_first is not None:
+        merged["first"] = cur.get("first")
+    elif prev_first is not None:
+        merged["first"] = prev.get("first")
+    prev_ssid = prev.get("ssid")
+    cur_ssid = cur.get("ssid")
+    if cur_is_canonical and cur_ssid not in (None, ""):
+        merged["ssid"] = cur_ssid
+    elif prev_ssid in (None, "") and cur_ssid not in (None, ""):
+        merged["ssid"] = cur_ssid
+    return merged
+
+
 def normalize_base(base):
-    """Normalize baseline structure and migrate legacy list-formatted ssid_bss entries."""
+    """Normalize baseline structure, lowercase BSSID keys, and migrate legacy list-formatted ssid_bss entries."""
     dirty = False
     if not isinstance(base, dict):
         return {"bssids": {}, "ssid_bss": {}}, True
-    if not isinstance(base.get("bssids"), dict):
+    raw_bssids = base.get("bssids")
+    if not isinstance(raw_bssids, dict):
         base["bssids"] = {}
         dirty = True
+    else:
+        norm_bssids = {}
+        for k, v in raw_bssids.items():
+            nk = _norm_bssid(k)
+            if nk != k:
+                dirty = True
+            if nk in norm_bssids:
+                norm_bssids[nk] = _merge_bssid_entry(norm_bssids[nk], v, cur_is_canonical=(k == nk))
+                dirty = True
+            else:
+                norm_bssids[nk] = dict(v) if isinstance(v, dict) else v
+        if dirty:
+            base["bssids"] = norm_bssids
     ssid_bss = base.get("ssid_bss")
     if not isinstance(ssid_bss, dict):
         base["ssid_bss"] = {}
@@ -350,6 +406,29 @@ def normalize_base(base):
     else:
         for ssid, entries in list(ssid_bss.items()):
             if isinstance(entries, dict):
+                norm_entries = {}
+                canonical_keys = set()
+                entries_dirty = False
+                for b, mhz in entries.items():
+                    nb = _norm_bssid(b)
+                    if nb != b:
+                        entries_dirty = True
+                    if nb in norm_entries:
+                        entries_dirty = True
+                        is_canon = (b == nb)
+                        if (is_canon and mhz is not None) or (
+                            nb not in canonical_keys and norm_entries[nb] is None and mhz is not None
+                        ):
+                            norm_entries[nb] = mhz
+                        if is_canon:
+                            canonical_keys.add(nb)
+                    else:
+                        norm_entries[nb] = mhz
+                        if b == nb:
+                            canonical_keys.add(nb)
+                if entries_dirty:
+                    ssid_bss[ssid] = norm_entries
+                    dirty = True
                 continue
             migrated = {}
             if isinstance(entries, list):
@@ -358,12 +437,54 @@ def normalize_base(base):
                         isinstance(item, (list, tuple))
                         and len(item) == 2
                         and isinstance(item[0], str)
-                        and item[0]
+                        and item[0].strip()
                         and isinstance(item[1], (int, float))
                         and not isinstance(item[1], bool)
                     ):
-                        migrated[item[0]] = item[1]
+                        migrated[_norm_bssid(item[0])] = item[1]
             ssid_bss[ssid] = migrated
+            dirty = True
+    raw_ws = base.get("watch_state")
+    if isinstance(raw_ws, dict):
+        norm_ws = {}
+        ws_dirty = False
+        for k, v in raw_ws.items():
+            nk = _norm_watch_key(k)
+            if nk != k:
+                ws_dirty = True
+            if nk in norm_ws:
+                ws_dirty = True
+                prev_last = _finite_num(norm_ws[nk].get("last")) if isinstance(norm_ws[nk], dict) else None
+                cur_last = _finite_num(v.get("last")) if isinstance(v, dict) else None
+                if cur_last is not None and (prev_last is None or cur_last > prev_last):
+                    norm_ws[nk] = dict(v)
+            else:
+                norm_ws[nk] = dict(v) if isinstance(v, dict) else v
+        if ws_dirty:
+            base["watch_state"] = norm_ws
+            dirty = True
+    raw_ce = base.get("cipher_evt")
+    if isinstance(raw_ce, dict):
+        norm_ce = {}
+        ce_dirty = False
+        for k, v in raw_ce.items():
+            if isinstance(k, str) and "|" in k:
+                bpart, cpart = k.rsplit("|", 1)
+                nk = _norm_bssid(bpart) + "|" + cpart
+            else:
+                nk = k
+            if nk != k:
+                ce_dirty = True
+            if nk in norm_ce:
+                ce_dirty = True
+                prev_v = _finite_num(norm_ce[nk])
+                cur_v = _finite_num(v)
+                if cur_v is not None and (prev_v is None or cur_v > prev_v):
+                    norm_ce[nk] = v
+            else:
+                norm_ce[nk] = v
+        if ce_dirty:
+            base["cipher_evt"] = norm_ce
             dirty = True
     return base, dirty
 
@@ -448,9 +569,9 @@ def run_cycle(base, alerts, dirty=False):
         next_dirty = True
         next_alert_t = {}
     else:
-        next_base = copy.deepcopy(base)
+        next_base, norm_dirty = normalize_base(copy.deepcopy(base))
         next_alerts = copy.deepcopy(alerts)
-        next_dirty = bool(dirty)
+        next_dirty = bool(dirty) or norm_dirty
         next_alert_t = dict(ALERT_T)
     try:
         with open(STATE) as f:
@@ -498,10 +619,14 @@ def run_cycle(base, alerts, dirty=False):
                     lte_pci_last[ck] = cell_t
         # watchlist rule: watched contact reappearing after >=30m gap -> HIGH
         try:
-            wk = set(
-                r[0] for r in db.execute("SELECT key FROM watch")
-                if isinstance(r[0], str) and r[0].startswith(("w:", "L:", "c:"))
-            )
+            wk = set()
+            for r in db.execute("SELECT key FROM watch"):
+                raw_k = r[0]
+                if not isinstance(raw_k, str):
+                    continue
+                k_norm = _norm_watch_key(raw_k)
+                if k_norm.startswith(("w:", "L:", "c:")):
+                    wk.add(k_norm)
             wl = next_base.get("watch_state")
             if not isinstance(wl, dict):
                 wl = {}
