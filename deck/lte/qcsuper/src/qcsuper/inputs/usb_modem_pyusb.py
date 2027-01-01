@@ -3,6 +3,7 @@
 
 from .usb_modem_pyusb_devfinder import PyusbDevInterface
 from logging import error, warning, info, debug
+from ._hdlc_framer import HdlcStreamFramer
 from ._hdlc_mixin import HdlcMixin
 from ._base_input import BaseInput
 
@@ -57,6 +58,10 @@ class UsbModemPyusbConnector(HdlcMixin, BaseInput):
 
         self.received_first_packet = False
 
+        self.hdlc_framer = HdlcStreamFramer(
+            warn_fn=lambda *a, **kw: warning(*a, **kw)
+        )
+
         super().__init__()
 
     def __del__(self):
@@ -99,68 +104,46 @@ class UsbModemPyusbConnector(HdlcMixin, BaseInput):
                     self.shutdown_event.notify()
             exit()
 
-        read_buffer = b''
+        framer = getattr(self, 'hdlc_framer', None)
+        if framer is None:
+            framer = HdlcStreamFramer(
+                warn_fn=lambda *a, **kw: warning(*a, **kw)
+            )
+            self.hdlc_framer = framer
 
         num_reconnect_retries = 0
 
         while True:
-            # Read more bytes until a trailer character is found
-
             read_size = self.dev_intf.read_endpoint.wMaxPacketSize or 0x200
 
-            while self.TRAILER_CHAR not in read_buffer:
-                try:
-                    data_read = bytes(
-                        self.dev_intf.read_endpoint.read(
-                            read_size, timeout=0x7FFFFFFF
-                        )
+            try:
+                data_read = bytes(
+                    self.dev_intf.read_endpoint.read(
+                        read_size, timeout=0x7FFFFFFF
                     )
-                    assert data_read
+                )
+                assert data_read
 
-                except Exception:
-                    info('Connection from the USB link closed')
-                    debug('Reason for closing the link: ' + format_exc())
+            except Exception:
+                info('Connection from the USB link closed')
+                debug('Reason for closing the link: ' + format_exc())
 
-                    # Retry loop.
+                # Retry loop.
 
-                    if num_reconnect_retries >= 3:
-                        error(
-                            'Connection to the USB link lost despite retries'
-                        )
-                        exit()
-                    sleep(2)
-                    num_reconnect_retries += 1
-                    continue
+                if num_reconnect_retries >= 3:
+                    error(
+                        'Connection to the USB link lost despite retries'
+                    )
+                    exit()
+                sleep(2)
+                num_reconnect_retries += 1
+                continue
 
-                else:
-                    num_reconnect_retries = 0
-                    read_buffer += data_read
+            num_reconnect_retries = 0
 
-            # Decapsulate and dispatch
+            for unframed_message in framer.feed(data_read):
+                self.received_first_packet = True
+                self.dispatch_received_diag_packet(unframed_message)
 
-            while self.TRAILER_CHAR in read_buffer:
-                end_pos = read_buffer.index(self.TRAILER_CHAR) + 1
-                raw_payload = read_buffer[:end_pos]
-                read_buffer = read_buffer[end_pos:]
-
-                if raw_payload == self.TRAILER_CHAR:
-                    warning('(Received an empty diag frame)')
-                elif len(raw_payload) < 3:
-                    warning('(Received a too short diag frame)')
-
-                else:
-                    try:
-                        unframed_message = self.hdlc_decapsulate(
-                            payload=raw_payload
-                        )
-
-                    except self.InvalidFrameError:
-                        # The first packet that we receive over the Diag input may
-                        # be partial
-
-                        continue
-
-                    finally:
-                        self.received_first_packet = True
-
-                    self.dispatch_received_diag_packet(unframed_message)
+            if framer.valid_frames or framer.dropped_frames:
+                self.received_first_packet = True
