@@ -710,13 +710,17 @@ class TestDeckServerAuth(unittest.TestCase):
             self.assertEqual(rows, [])
 
             # Cookie-only authentication must still succeed for /api/exportfile downloads
-            code, body, _ = self._request(
+            code, body, hdrs = self._request(
                 "GET",
                 "/api/exportfile?dir=20261220_120000&table=wifi",
                 headers={"Cookie": f"deck_token={self.token}"},
             )
             self.assertEqual(code, 200)
             self.assertEqual(body, csv_payload)
+            self.assertEqual(
+                hdrs.get("Content-Disposition"),
+                'attachment; filename="20261220_120000_wifi.csv"',
+            )
 
             # WebSocket upgrades must continue to accept ?token= query authentication
             ws_key = base64.b64encode(b"0123456789abcdef").decode("ascii")
@@ -734,18 +738,147 @@ class TestDeckServerAuth(unittest.TestCase):
         finally:
             deck_server.EXPORT_DIR = orig_export_dir
 
-    def test_index_html_export_links_omit_query_token_and_signin_sets_cookie(self):
+    def test_post_auth_session_sets_httponly_cookie_and_rejects_invalid_or_cross_site(self):
+        # Valid Bearer token with same-origin headers returns 200 and HttpOnly SameSite=Strict cookie
+        code, body, hdrs = self._request(
+            "POST",
+            "/api/auth/session",
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Origin": f"http://127.0.0.1:{self.port}",
+                "Sec-Fetch-Site": "same-origin",
+            },
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body), {"ok": True})
+        cookie = hdrs.get("Set-Cookie", "")
+        self.assertEqual(
+            cookie,
+            f"deck_token={self.token}; Path=/; HttpOnly; SameSite=Strict",
+        )
+
+        # HTTPS request (via X-Forwarded-Proto or https Origin) appends Secure attribute
+        code_https, _, hdrs_https = self._request(
+            "POST",
+            "/api/auth/session",
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Origin": f"https://127.0.0.1:{self.port}",
+                "X-Forwarded-Proto": "https",
+            },
+        )
+        self.assertEqual(code_https, 200)
+        self.assertEqual(
+            hdrs_https.get("Set-Cookie", ""),
+            f"deck_token={self.token}; Path=/; HttpOnly; SameSite=Strict; Secure",
+        )
+
+        # Invalid token returns 401 and emits no Set-Cookie
+        code_bad, _, hdrs_bad = self._request(
+            "POST",
+            "/api/auth/session",
+            headers={
+                "Authorization": "Bearer invalid-token",
+                "Origin": f"http://127.0.0.1:{self.port}",
+            },
+        )
+        self.assertEqual(code_bad, 401)
+        self.assertIn("ghost-deck", hdrs_bad.get("WWW-Authenticate", ""))
+        self.assertEqual(hdrs_bad.get("Set-Cookie", ""), "")
+
+        # Missing token and query-only token return 401 and emit no Set-Cookie
+        for path in ("/api/auth/session", f"/api/auth/session?deck_token={self.token}"):
+            code_unauth, _, hdrs_unauth = self._request(
+                "POST",
+                path,
+                headers={"Origin": f"http://127.0.0.1:{self.port}"},
+            )
+            self.assertEqual(code_unauth, 401)
+            self.assertEqual(hdrs_unauth.get("Set-Cookie", ""), "")
+
+        # Cross-site Origin or Sec-Fetch-Site returns 403 and emits no Set-Cookie
+        for bad_headers in (
+            {"Authorization": f"Bearer {self.token}", "Origin": "https://evil.example"},
+            {"Authorization": f"Bearer {self.token}", "Origin": "null"},
+            {"Authorization": f"Bearer {self.token}", "Sec-Fetch-Site": "cross-site"},
+        ):
+            code_xsite, _, hdrs_xsite = self._request(
+                "POST",
+                "/api/auth/session",
+                headers=bad_headers,
+            )
+            self.assertEqual(code_xsite, 403)
+            self.assertEqual(hdrs_xsite.get("Set-Cookie", ""), "")
+
+    def test_non_loopback_query_token_bootstrap_session_exchange_and_exportfile_download(self):
+        orig_loopback = deck_server.H._client_is_loopback
+        orig_export_dir = deck_server.EXPORT_DIR
+        export_dir = os.path.join(self.tmpdir, "export_remote")
+        bundle_dir = os.path.join(export_dir, "20261221_093000")
+        os.makedirs(bundle_dir, exist_ok=True)
+        csv_payload = b"bssid,ssid\n11:22:33:44:55:66,remote-net\n"
+        with open(os.path.join(bundle_dir, "wifi.csv"), "wb") as fh:
+            fh.write(csv_payload)
+
+        deck_server.H._client_is_loopback = lambda self: False
+        deck_server.EXPORT_DIR = export_dir
+        try:
+            # 1. Non-loopback GET /?deck_token=<tok> must NOT emit Set-Cookie or inject <meta name="deck-token">
+            code_get, body_get, hdrs_get = self._request("GET", f"/?deck_token={self.token}")
+            self.assertEqual(code_get, 200)
+            self.assertEqual(hdrs_get.get("Set-Cookie", ""), "")
+            self.assertNotIn(self.token.encode("utf-8"), body_get)
+
+            # 2. Uncookied /api/exportfile still returns 401
+            code_unauth, _, _ = self._request("GET", "/api/exportfile?dir=20261221_093000&table=wifi")
+            self.assertEqual(code_unauth, 401)
+
+            # 3. Client exchanges bearer token via POST /api/auth/session -> receives HttpOnly cookie
+            code_sess, _, hdrs_sess = self._request(
+                "POST",
+                "/api/auth/session",
+                headers={
+                    "Authorization": f"Bearer {self.token}",
+                    "Origin": f"http://127.0.0.1:{self.port}",
+                },
+            )
+            self.assertEqual(code_sess, 200)
+            set_cookie = hdrs_sess.get("Set-Cookie", "")
+            self.assertIn(f"deck_token={self.token}", set_cookie)
+            self.assertIn("Path=/", set_cookie)
+            self.assertIn("HttpOnly", set_cookie)
+            self.assertIn("SameSite=Strict", set_cookie)
+
+            # 4. Subsequent native anchor GET /api/exportfile with that cookie succeeds with Content-Disposition
+            cookie_pair = set_cookie.split(";", 1)[0]
+            code_dl, body_dl, hdrs_dl = self._request(
+                "GET",
+                "/api/exportfile?dir=20261221_093000&table=wifi",
+                headers={"Cookie": cookie_pair},
+            )
+            self.assertEqual(code_dl, 200)
+            self.assertEqual(body_dl, csv_payload)
+            self.assertEqual(
+                hdrs_dl.get("Content-Disposition"),
+                'attachment; filename="20261221_093000_wifi.csv"',
+            )
+        finally:
+            deck_server.H._client_is_loopback = orig_loopback
+            deck_server.EXPORT_DIR = orig_export_dir
+
+    def test_index_html_export_links_omit_query_token_and_signin_uses_session_cookie_endpoint(self):
         with open(os.path.join(DECK_DIR, "index.html"), "r", encoding="utf-8") as fh:
             html = fh.read()
         self.assertIn('/api/exportfile?dir=\'+encodeURIComponent(e.dir)+\'&table=\'+encodeURIComponent(t)+\'">', html)
         self.assertNotIn("&deck_token=", html)
-        self.assertIn('document.cookie="deck_token="+encodeURIComponent(v)+"; Path=/; SameSite=Strict";', html)
+        self.assertNotIn("document.cookie", html)
+        self.assertIn("_exchangeSessionCookie(tok);", html)
 
-    def test_index_html_auth_prompt_verifies_token_against_api_version(self):
+    def test_index_html_auth_prompt_verifies_token_against_api_auth_session(self):
         with open(os.path.join(DECK_DIR, "index.html"), "r", encoding="utf-8") as fh:
             html = fh.read()
         self.assertIn(
-            '_origFetch.call(window,"/api/version",{method:"GET",cache:"no-store",credentials:"same-origin",headers:{"Authorization":"Bearer "+v}})',
+            '_origFetch.call(window,"/api/auth/session",{method:"POST",cache:"no-store",credentials:"same-origin",headers:{"Authorization":"Bearer "+v}})',
             html,
         )
         self.assertNotIn(

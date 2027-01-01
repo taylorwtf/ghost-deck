@@ -1197,7 +1197,7 @@ assert(!/`/.test(idxAuthIife), "index.html auth IIFE must not use template liter
 assert(!/\?\./.test(idxAuthIife), "index.html auth IIFE must not use optional chaining");
 assert(!/\?\?/.test(idxAuthIife), "index.html auth IIFE must not use nullish coalescing");
 
-function makeIndexEnv(fetchImpl, metaToken) {
+function makeIndexEnv(fetchImpl, metaToken, initialSearch) {
   const tokenVal = metaToken === undefined ? "tok-123" : metaToken;
   const elements = {};
   const ss = {};
@@ -1238,15 +1238,21 @@ function makeIndexEnv(fetchImpl, metaToken) {
     location: {
       origin: "http://127.0.0.1:8400",
       pathname: "/",
-      search: "",
+      search: initialSearch || "",
       hash: "",
       reload: function () { reloads += 1; },
     },
     sessionStorage: {
       getItem: function (k) { return Object.prototype.hasOwnProperty.call(ss, k) ? ss[k] : null; },
       setItem: function (k, v) { ss[k] = String(v); },
+      removeItem: function (k) { delete ss[k]; },
     },
-    history: { replaceState: function () {} },
+    history: {
+      replaceState: function (_s, _t, url) {
+        const qIdx = String(url || "").indexOf("?");
+        sandbox.location.search = qIdx !== -1 ? String(url).slice(qIdx) : "";
+      },
+    },
     Headers,
     Request,
     setTimeout: function (fn) { fn(); return 1; },
@@ -1371,11 +1377,11 @@ function makeIndexEnv(fetchImpl, metaToken) {
   assert(idxEnv.elements["deckAuthOverlay"], "index.html: 401 with realm=\"ghost-deck\" on Request object must open overlay");
 
   // Cookie-only mode (no meta/query/sessionStorage token): credentials default to same-origin, no Authorization header,
-  // and showDeckAuthPrompt verifies token with cache:'no-store' and credentials:'same-origin'.
+  // and showDeckAuthPrompt verifies token via POST /api/auth/session with cache:'no-store' and credentials:'same-origin'.
   const cookieCalls = [];
   const cookieEnv = makeIndexEnv((input, init) => {
     cookieCalls.push({ input, init });
-    if (input === "/api/version") {
+    if (input === "/api/auth/session") {
       return Promise.resolve({ ok: true, status: 200, headers: new Headers() });
     }
     return Promise.resolve({ ok: false, status: 401, headers: new Headers({ "WWW-Authenticate": 'Bearer realm="ghost-deck"' }) });
@@ -1389,14 +1395,42 @@ function makeIndexEnv(fetchImpl, metaToken) {
   cookieEnv.elements["deckAuthInput"].value = "verified-tok-456";
   cookieEnv.elements["deckAuthBtn"].onclick();
   await new Promise((r) => setImmediate(r));
-  const verifyCall = cookieCalls.find((c) => c.input === "/api/version");
-  assert(verifyCall, "showDeckAuthPrompt must verify token against /api/version");
-  assert.strictEqual(verifyCall.init.method, "GET");
-  assert.strictEqual(verifyCall.init.cache, "no-store", "showDeckAuthPrompt /api/version fetch must set cache:'no-store'");
-  assert.strictEqual(verifyCall.init.credentials, "same-origin", "showDeckAuthPrompt /api/version fetch must set credentials:'same-origin'");
+  const verifyCall = cookieCalls.find((c) => c.input === "/api/auth/session");
+  assert(verifyCall, "showDeckAuthPrompt must verify token against /api/auth/session");
+  assert.strictEqual(verifyCall.init.method, "POST");
+  assert.strictEqual(verifyCall.init.cache, "no-store", "showDeckAuthPrompt /api/auth/session fetch must set cache:'no-store'");
+  assert.strictEqual(verifyCall.init.credentials, "same-origin", "showDeckAuthPrompt /api/auth/session fetch must set credentials:'same-origin'");
   assert.strictEqual(verifyCall.init.headers["Authorization"], "Bearer verified-tok-456");
   assert.strictEqual(cookieEnv.getReloads(), 1, "Valid token verification must reload");
-  assert(cookieEnv.document.cookie.includes("deck_token=verified-tok-456"), "Valid token verification must set deck_token cookie");
+  assert.strictEqual(cookieEnv.document.cookie, "", "showDeckAuthPrompt must rely on server-set HttpOnly cookie instead of writing document.cookie");
+  assert.strictEqual(cookieEnv.ss["deck_token"], "verified-tok-456", "Valid token verification must store token in sessionStorage");
+
+  // Query-token bootstrap: stores token in sessionStorage, strips ?deck_token= from URL, and exchanges via POST /api/auth/session
+  const qOkCalls = [];
+  const qOkEnv = makeIndexEnv((input, init) => {
+    qOkCalls.push({ input, init });
+    return Promise.resolve({ ok: true, status: 200, headers: new Headers() });
+  }, "", "?deck_token=query-valid-789&tab=fx");
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(qOkEnv.ss["deck_token"], "query-valid-789", "Query token bootstrap must store token in sessionStorage");
+  assert.strictEqual(qOkEnv.sandbox.location.search, "?tab=fx", "Query token bootstrap must strip deck_token from URL");
+  assert.strictEqual(qOkCalls.length, 1, "Query token bootstrap must call POST /api/auth/session once");
+  assert.strictEqual(qOkCalls[0].input, "/api/auth/session");
+  assert.strictEqual(qOkCalls[0].init.method, "POST");
+  assert.strictEqual(qOkCalls[0].init.credentials, "same-origin");
+  assert.strictEqual(qOkCalls[0].init.headers["Authorization"], "Bearer query-valid-789");
+  assert.strictEqual(qOkEnv.elements["deckAuthOverlay"], undefined, "Valid query token exchange must not open auth prompt");
+
+  // Invalid query-token bootstrap: 401 clears stored token and opens auth prompt
+  const qBadCalls = [];
+  const qBadEnv = makeIndexEnv((input, init) => {
+    qBadCalls.push({ input, init });
+    return Promise.resolve({ ok: false, status: 401, headers: new Headers({ "WWW-Authenticate": 'Bearer realm="ghost-deck"' }) });
+  }, "", "?deck_token=query-invalid-000");
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(qBadCalls.length, 1, "Invalid query token bootstrap must attempt POST /api/auth/session");
+  assert.strictEqual(qBadEnv.ss["deck_token"], undefined, "Invalid query token 401 must clear sessionStorage token");
+  assert(qBadEnv.elements["deckAuthOverlay"], "Invalid query token 401 must open deckAuthOverlay");
 })().catch((err) => {
   console.error(err);
   process.exit(1);
