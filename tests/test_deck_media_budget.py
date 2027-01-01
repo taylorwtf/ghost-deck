@@ -184,19 +184,27 @@ class TestDeckAssetServingAndOperatorFallback(unittest.TestCase):
         self.assertIn("/assets/operator_hud.webp", by_portrait)
         self.assertEqual(by_portrait["/assets/operator_hud.webp"]["video"], "/assets/operator_splash.mp4")
 
-        # Legacy active.json pointing to removed operator_hud.png falls back to operator_hud.webp
-        active_path = os.path.join(self.assets_dir, "active.json")
-        with open(active_path, "w", encoding="utf-8") as fh:
+        # Legacy assets/active.json pointing to removed operator_hud.png migrates to operator_active.json (0o600)
+        legacy_active_path = os.path.join(self.assets_dir, "active.json")
+        private_active_path = os.path.join(self.tmpdir, "operator_active.json")
+        with open(legacy_active_path, "w", encoding="utf-8") as fh:
             json.dump(
                 {"id": "default", "name": "RECON01", "video": "/assets/operator_splash.mp4", "portrait": "/assets/operator_hud.png", "source": "local"},
                 fh,
             )
+        # Even while a stale JSON file sits in assets/, GET /assets/active.json must return 404
+        st_json, _, _ = self._get("/assets/active.json")
+        self.assertEqual(st_json, 404)
+
         status, body, _ = self._get("/api/operator/list")
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body.decode("utf-8"))["active"]["portrait"], "/assets/operator_hud.webp")
+        self.assertTrue(os.path.isfile(private_active_path))
+        self.assertEqual(os.stat(private_active_path).st_mode & 0o777, 0o600)
+        self.assertFalse(os.path.exists(legacy_active_path))
 
-        # Legacy active.json pointing to removed operator_rig.png falls back to operator_rig.webp
-        with open(active_path, "w", encoding="utf-8") as fh:
+        # Private operator_active.json pointing to removed operator_rig.png falls back to operator_rig.webp
+        with open(private_active_path, "w", encoding="utf-8") as fh:
             json.dump({"id": "rig", "name": "RIG01", "video": "", "portrait": "/assets/operator_rig.png", "source": "local"}, fh)
         status, body, _ = self._get("/api/operator/list")
         self.assertEqual(status, 200)
@@ -206,7 +214,7 @@ class TestDeckAssetServingAndOperatorFallback(unittest.TestCase):
         grok_png = os.path.join(self.assets_dir, "grok_1700000000.png")
         with open(grok_png, "wb") as fh:
             fh.write(b"\x89PNG\r\n\x1a\n")
-        with open(active_path, "w", encoding="utf-8") as fh:
+        with open(private_active_path, "w", encoding="utf-8") as fh:
             json.dump({"id": "grok_1700000000", "name": "GROK-0000", "video": "", "portrait": "/assets/grok_1700000000.png", "source": "grok"}, fh)
         status, body, _ = self._get("/api/operator/list")
         self.assertEqual(status, 200)

@@ -291,7 +291,7 @@ class TestDeckServerLimits(unittest.TestCase):
             self.assertEqual(status, 200)
 
     def test_send_file_range_handles_write_timeout_and_socket_errors(self):
-        asset_path = os.path.join(self.assets_dir, "sample.bin")
+        asset_path = os.path.join(self.assets_dir, "sample.mp4")
         with open(asset_path, "wb") as fh:
             fh.write(b"A" * (128 * 1024))
 
@@ -312,7 +312,7 @@ class TestDeckServerLimits(unittest.TestCase):
 
     def test_stalled_assets_write_times_out_and_frees_slot(self):
         # Create an asset large enough to fill loopback socket send+recv buffers
-        asset_path = os.path.join(self.assets_dir, "large.bin")
+        asset_path = os.path.join(self.assets_dir, "large.mp4")
         chunk_1m = b"Z" * (1024 * 1024)
         with open(asset_path, "wb") as fh:
             for _ in range(16):
@@ -330,7 +330,7 @@ class TestDeckServerLimits(unittest.TestCase):
                 client.settimeout(2.0)
                 client.connect(("127.0.0.1", port))
                 req = (
-                    f"GET /assets/large.bin HTTP/1.1\r\n"
+                    f"GET /assets/large.mp4 HTTP/1.1\r\n"
                     f"Host: 127.0.0.1:{port}\r\n"
                     f"Connection: close\r\n\r\n"
                 ).encode("ascii")
