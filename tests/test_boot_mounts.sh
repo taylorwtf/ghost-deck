@@ -340,11 +340,19 @@ teardown_case
 # 7. Idempotency: repeated prep() skips already-mounted targets (0 mounts, 0 sleeps)
 # ==============================================================================
 setup_case "idempotent_prep"
+HOST_MODULES_SRC="$CASE_DIR/no_host_modules"
 cat > "$PROC_MOUNTS" <<EOF
 proc $CH/proc proc rw 0 0
 tmpfs $CH/dev tmpfs rw 0 0
 devpts $CH/dev/pts devpts rw 0 0
 tmpfs $CH/data/misc/wifi/sockets tmpfs rw 0 0
+tmpfs $CH/system tmpfs rw 0 0
+tmpfs $CH/apex/com.android.runtime tmpfs rw 0 0
+sysfs $CH/sys sysfs rw 0 0
+debugfs $CH/sys/kernel/debug debugfs rw 0 0
+tracefs $CH/sys/kernel/tracing tracefs rw 0 0
+configfs $CH/sys/kernel/config configfs rw 0 0
+pstore $CH/sys/fs/pstore pstore ro 0 0
 EOF
 cat > "$MOCK_BIN/mount" <<EOF
 #!/bin/sh
@@ -363,6 +371,7 @@ MOUNT_CALLS=$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')
 SLEEP_CALLS=$(wc -l < "$STATE_DIR/sleep.log" | tr -d ' ')
 assert_eq "idempotent prep() invokes mount 0 times" "0" "$MOUNT_CALLS"
 assert_eq "idempotent prep() invokes sleep 0 times" "0" "$SLEEP_CALLS"
+HOST_MODULES_SRC=""
 teardown_case
 
 # ==============================================================================
@@ -3283,6 +3292,272 @@ assert_not_contains "write error does not discard stderr" "no stderr" "$LOG_CONT
 chmod 644 "$USB_SRC/input_current_max"
 USB_SYSFS_SRC="/sys/class/power_supply/usb"
 USB_INPUT_CURRENT_MAX_UA=""
+teardown_case
+
+# ==============================================================================
+# 18. Nested kernel mounts (debugfs, tracefs, configfs, ro pstore), /lib/modules,
+#     and read-only a506_zap PIL status bind mount
+# ==============================================================================
+
+# 18a. Nested mounts succeed when full sysfs is mounted and are idempotent on 2nd prep()
+setup_case "nested_sysfs_mounts_and_idempotent"
+HOST_MODULES_SRC="$CASE_DIR/no_host_modules"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+case "\$_tgt" in
+  "$CH/sys") printf 'sysfs %s sysfs rw,relatime 0 0\n' "\$_tgt" >> "$PROC_MOUNTS" ;;
+  "$CH/sys/kernel/debug") printf 'debugfs %s debugfs rw,relatime 0 0\n' "\$_tgt" >> "$PROC_MOUNTS" ;;
+  "$CH/sys/kernel/tracing") printf 'tracefs %s tracefs rw,relatime 0 0\n' "\$_tgt" >> "$PROC_MOUNTS" ;;
+  "$CH/sys/kernel/config") printf 'configfs %s configfs rw,relatime 0 0\n' "\$_tgt" >> "$PROC_MOUNTS" ;;
+  "$CH/sys/fs/pstore") printf 'pstore %s pstore ro,relatime 0 0\n' "\$_tgt" >> "$PROC_MOUNTS" ;;
+  *) printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS" ;;
+esac
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "18a: prep() mounts nested kernel filesystems when full sysfs succeeds"
+else
+  fail "18a: prep() mounts nested kernel filesystems when full sysfs succeeds" "returned non-zero: $MOUNT_ERR"
+fi
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+assert_contains "18a: mounts debugfs at \$CH/sys/kernel/debug" "-t debugfs debugfs $CH/sys/kernel/debug" "$MOUNT_LOG_CONTENT"
+assert_contains "18a: mounts tracefs at \$CH/sys/kernel/tracing" "-t tracefs tracefs $CH/sys/kernel/tracing" "$MOUNT_LOG_CONTENT"
+assert_contains "18a: mounts configfs at \$CH/sys/kernel/config" "-t configfs configfs $CH/sys/kernel/config" "$MOUNT_LOG_CONTENT"
+assert_contains "18a: mounts pstore read-only at \$CH/sys/fs/pstore" "-t pstore -o ro pstore $CH/sys/fs/pstore" "$MOUNT_LOG_CONTENT"
+
+: > "$STATE_DIR/mount.log"
+if prep; then
+  pass "18a: second prep() succeeds idempotently with nested mounts"
+else
+  fail "18a: second prep() succeeds idempotently with nested mounts" "returned non-zero"
+fi
+assert_eq "18a: second prep() invokes mount 0 times" "0" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
+HOST_MODULES_SRC=""
+teardown_case
+
+# 18b. Nested sysfs mounts are skipped when full sysfs mount fails
+setup_case "nested_sysfs_skipped_when_sysfs_fails"
+HOST_MODULES_SRC="$CASE_DIR/no_host_modules"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+if [ "\$_tgt" = "$CH/sys" ]; then
+  printf 'EPERM: sysfs blocked\n' >&2
+  exit 32
+fi
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "18b: prep() returns 0 when full sysfs fails"
+else
+  fail "18b: prep() returns 0 when full sysfs fails" "returned non-zero"
+fi
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+assert_not_contains "18b: skips debugfs when sysfs not mounted" "$CH/sys/kernel/debug" "$MOUNT_LOG_CONTENT"
+assert_not_contains "18b: skips tracefs when sysfs not mounted" "$CH/sys/kernel/tracing" "$MOUNT_LOG_CONTENT"
+assert_not_contains "18b: skips configfs when sysfs not mounted" "$CH/sys/kernel/config" "$MOUNT_LOG_CONTENT"
+assert_not_contains "18b: skips pstore when sysfs not mounted" "$CH/sys/fs/pstore" "$MOUNT_LOG_CONTENT"
+HOST_MODULES_SRC=""
+teardown_case
+
+# 18c. Symlink refusal on nested targets and intermediate parent ($CH/sys/kernel)
+setup_case "nested_sysfs_symlink_refusal"
+HOST_MODULES_SRC="$CASE_DIR/no_host_modules"
+ESCAPE_DIR="$CASE_DIR/escape"
+mkdir -p "$ESCAPE_DIR" "$CH/sys/fs"
+ln -s "$ESCAPE_DIR" "$CH/sys/kernel"
+ln -s "$ESCAPE_DIR" "$CH/sys/fs/pstore"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "18c: prep() stays healthy when nested targets have symlinks"
+else
+  fail "18c: prep() stays healthy when nested targets have symlinks" "returned non-zero"
+fi
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_not_contains "18c: refuses debugfs under symlinked \$CH/sys/kernel" "$CH/sys/kernel/debug" "$MOUNT_LOG_CONTENT"
+assert_not_contains "18c: refuses tracefs under symlinked \$CH/sys/kernel" "$CH/sys/kernel/tracing" "$MOUNT_LOG_CONTENT"
+assert_not_contains "18c: refuses configfs under symlinked \$CH/sys/kernel" "$CH/sys/kernel/config" "$MOUNT_LOG_CONTENT"
+assert_not_contains "18c: refuses symlinked \$CH/sys/fs/pstore" "$CH/sys/fs/pstore" "$MOUNT_LOG_CONTENT"
+assert_contains "18c: logs symlink refusal for debugfs" "WARN optional mount refused: debugfs target" "$LOG_CONTENT"
+assert_contains "18c: logs symlink refusal for pstore" "WARN optional mount refused: pstore target" "$LOG_CONTENT"
+HOST_MODULES_SRC=""
+teardown_case
+
+# 18d. Stock-kernel missing nested filesystems degrade gracefully (optional, prep() returns 0)
+setup_case "nested_sysfs_optional_degraded"
+HOST_MODULES_SRC="$CASE_DIR/no_host_modules"
+MOUNT_MAX_ATTEMPTS=2
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+case "\$_tgt" in
+  "$CH/sys/kernel/debug"|"$CH/sys/kernel/tracing"|"$CH/sys/kernel/config"|"$CH/sys/fs/pstore")
+    printf 'ENODEV: unknown filesystem\n' >&2
+    exit 32
+    ;;
+esac
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "18d: prep() returns 0 when all optional nested kernel mounts fail"
+else
+  fail "18d: prep() returns 0 when all optional nested kernel mounts fail" "returned non-zero"
+fi
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_contains "18d: logs optional mount degraded warning" "WARN optional mount degraded" "$LOG_CONTENT"
+assert_contains "18d: logs ENODEV stderr" "ENODEV: unknown filesystem" "$LOG_CONTENT"
+HOST_MODULES_SRC=""
+teardown_case
+
+# 18e. Host kernel modules bind mount: trusted succeeds + idempotent, symlink/untrusted refused
+setup_case "host_modules_bind_mount"
+MOD_SRC="$CASE_DIR/host_modules"
+mkdir -p "$MOD_SRC"
+chmod 755 "$MOD_SRC"
+HOST_MODULES_SRC="$MOD_SRC"
+HOST_MODULES_DST="$CH/lib/modules"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "18e: prep() bind-mounts trusted host modules dir into \$CH/lib/modules"
+else
+  fail "18e: prep() bind-mounts trusted host modules dir into \$CH/lib/modules" "returned non-zero"
+fi
+assert_contains "18e: invokes bind mount for host modules" "-o bind $MOD_SRC $CH/lib/modules" "$(cat "$STATE_DIR/mount.log")"
+
+: > "$STATE_DIR/mount.log"
+if prep; then
+  pass "18e: second prep() skips already-mounted \$CH/lib/modules"
+else
+  fail "18e: second prep() skips already-mounted \$CH/lib/modules" "returned non-zero"
+fi
+assert_eq "18e: second prep() invokes mount 0 times" "0" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
+
+# Symlinked source & symlinked target refusal
+MOD_SYM="$CASE_DIR/host_modules_sym"
+ln -s "$MOD_SRC" "$MOD_SYM"
+HOST_MODULES_SRC="$MOD_SYM"
+HOST_MODULES_DST="$CH/lib/modules_sym_test"
+: > "$STATE_DIR/mount.log"
+if prep; then
+  pass "18e: prep() stays healthy when host modules source is a symlink"
+else
+  fail "18e: prep() stays healthy when host modules source is a symlink" "returned non-zero"
+fi
+assert_not_contains "18e: refuses symlinked host modules source" "$HOST_MODULES_DST" "$(cat "$STATE_DIR/mount.log")"
+assert_contains "18e: logs symlinked host modules source refusal" "kernel modules source $MOD_SYM is a symlink" "$(cat "$HOST_LOG")"
+
+HOST_MODULES_SRC="$MOD_SRC"
+ln -s "$MOD_SRC" "$CH/lib/modules_sym_test"
+: > "$STATE_DIR/mount.log"
+if prep; then
+  pass "18e: prep() stays healthy when \$CH/lib/modules target is a symlink"
+else
+  fail "18e: prep() stays healthy when \$CH/lib/modules target is a symlink" "returned non-zero"
+fi
+assert_not_contains "18e: refuses symlinked \$CH/lib/modules target" "$HOST_MODULES_DST" "$(cat "$STATE_DIR/mount.log")"
+assert_contains "18e: logs symlinked host modules target refusal" "kernel modules target $HOST_MODULES_DST" "$(cat "$HOST_LOG")"
+HOST_MODULES_SRC=""
+HOST_MODULES_DST=""
+teardown_case
+
+# 18f. Host a506_zap PIL status directory bind mount (read-only + fail-closed on remount-ro failure)
+setup_case "pil_status_ro_bind_mount"
+HOST_MODULES_SRC="$CASE_DIR/no_host_modules"
+PIL_DIR="$CASE_DIR/host_pil"
+mkdir -p "$PIL_DIR"
+printf 'status=OK_HEALTHY detail=/firmware/image\n' > "$PIL_DIR/pil_status"
+PIL_STATUS_FILE="$PIL_DIR/pil_status"
+PIL_STATUS_CHROOT_DST="$CH/data/adb/a506_zap"
+: > "$STATE_DIR/umount.log"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+if [ "\${1:-}" = "-o" ] && [ "\${2:-}" = "remount,ro,bind" ]; then
+  _tmp="$PROC_MOUNTS.tmp"
+  awk -v tgt="\$3" '\$2 == tgt { \$4 = "ro,bind" } { print }' "$PROC_MOUNTS" > "\$_tmp" && mv "\$_tmp" "$PROC_MOUNTS"
+  exit 0
+fi
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+cat > "$MOCK_BIN/umount" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/umount.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/umount"
+
+if prep; then
+  pass "18f: prep() bind-mounts PIL status dir read-only into chroot"
+else
+  fail "18f: prep() bind-mounts PIL status dir read-only into chroot" "returned non-zero"
+fi
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+assert_contains "18f: bind-mounts PIL status dir" "-o bind $PIL_DIR $PIL_STATUS_CHROOT_DST" "$MOUNT_LOG_CONTENT"
+assert_contains "18f: remounts PIL status dir read-only" "-o remount,ro,bind $PIL_STATUS_CHROOT_DST" "$MOUNT_LOG_CONTENT"
+
+: > "$STATE_DIR/mount.log"
+if prep; then
+  pass "18f: second prep() skips already-mounted read-only PIL status dir"
+else
+  fail "18f: second prep() skips already-mounted read-only PIL status dir" "returned non-zero"
+fi
+assert_eq "18f: second prep() invokes mount 0 times" "0" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
+
+# Fail-closed unmount when remount,ro,bind fails
+PIL_STATUS_CHROOT_DST="$CH/data/adb/a506_zap_ro_fail"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+if [ "\${1:-}" = "-o" ] && [ "\${2:-}" = "remount,ro,bind" ]; then
+  printf 'EPERM: ro remount failed\n' >&2
+  exit 32
+fi
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+if prep; then
+  pass "18f: prep() stays healthy when PIL status ro remount fails"
+else
+  fail "18f: prep() stays healthy when PIL status ro remount fails" "returned non-zero"
+fi
+assert_contains "18f: unmounts PIL status dir fail-closed on ro remount failure" "$PIL_STATUS_CHROOT_DST" "$(cat "$STATE_DIR/umount.log")"
+PIL_STATUS_FILE="/data/adb/a506_zap/pil_status"
+PIL_STATUS_CHROOT_DST=""
+HOST_MODULES_SRC=""
 teardown_case
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"

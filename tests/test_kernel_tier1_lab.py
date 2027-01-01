@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -432,8 +433,17 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
             kernel_tier1.ENV_OPT_IN: "1",
             runtime.ENV_RUNTIME_ROOT: str(self.runtime_root),
         }
+        self._listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._listener.bind(("127.0.0.1", 0))
+        self._listener.listen(64)
+        self._endpoint_port = int(self._listener.getsockname()[1])
 
     def tearDown(self) -> None:
+        try:
+            self._listener.close()
+        except OSError:
+            pass
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def _create_passing_proc_tree(self) -> tuple[Path, Path, Path, Path]:
@@ -456,8 +466,92 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
         )
 
         pstore = self.tmpdir / "pstore"
-        pstore.mkdir()
+        pstore.mkdir(exist_ok=True)
         return cfg_gz, modules, version, pstore
+
+    def _create_passing_gate2_fixtures(
+        self, pstore: Path
+    ) -> tuple[dict[str, object], list[str]]:
+        tracing_dir = self.tmpdir / "tracing"
+        (tracing_dir / "events").mkdir(parents=True, exist_ok=True)
+        (tracing_dir / "available_tracers").write_text(
+            "function_graph function nop\n", encoding="utf-8"
+        )
+
+        configfs_dir = self.tmpdir / "configfs"
+        configfs_dir.mkdir(exist_ok=True)
+
+        nf_tables_proc = self.tmpdir / "proc_net_netfilter"
+        nf_tables_proc.mkdir(exist_ok=True)
+
+        lib_modules_dir = self.tmpdir / "lib_modules"
+        lib_modules_dir.mkdir(exist_ok=True)
+        (lib_modules_dir / "wlan.ko").write_bytes(b"\x7fELF")
+
+        proc_mounts = self.tmpdir / "proc_mounts"
+        proc_mounts.write_text(
+            f"pstore {pstore} pstore ro,relatime 0 0\n"
+            f"configfs {configfs_dir} configfs rw,relatime 0 0\n"
+            f"tracefs {tracing_dir} tracefs rw,relatime 0 0\n",
+            encoding="utf-8",
+        )
+
+        pil_status = self.tmpdir / "pil_status"
+        pil_status.write_text(
+            "status=OK_HEALTHY detail=/firmware/image\n", encoding="utf-8"
+        )
+
+        bcb_misc = self.tmpdir / "bcb_misc.bin"
+        bcb_misc.write_bytes(b"\x00" * 2048)
+
+        proc_root = self.tmpdir / "fake_proc"
+        pid_dir = proc_root / "4242"
+        pid_dir.mkdir(parents=True, exist_ok=True)
+        (pid_dir / "cmdline").write_bytes(
+            b"/bin/sh\x00/root/deck/deck_watchdog.sh\x00"
+        )
+
+        diag_path = self.tmpdir / "fake_diag"
+        diag_path.write_bytes(b"")
+
+        kwargs: dict[str, object] = {
+            "proc_mounts_path": proc_mounts,
+            "tracing_dirs": (tracing_dir,),
+            "configfs_dir": configfs_dir,
+            "nf_tables_proc_path": nf_tables_proc,
+            "lib_modules_dir": lib_modules_dir,
+            "pil_status_path": pil_status,
+            "bcb_misc_path": bcb_misc,
+            "proc_root": proc_root,
+            "diag_path": diag_path,
+            "endpoint_host": "127.0.0.1",
+            "endpoint_port": self._endpoint_port,
+        }
+        cli_args = [
+            "--proc-mounts",
+            str(proc_mounts),
+            "--tracing-dir",
+            str(tracing_dir),
+            "--configfs-dir",
+            str(configfs_dir),
+            "--nf-tables-proc",
+            str(nf_tables_proc),
+            "--lib-modules-dir",
+            str(lib_modules_dir),
+            "--pil-status",
+            str(pil_status),
+            "--bcb-misc",
+            str(bcb_misc),
+            "--proc-root",
+            str(proc_root),
+            "--diag-path",
+            str(diag_path),
+            "--endpoint-host",
+            "127.0.0.1",
+            "--endpoint-port",
+            str(self._endpoint_port),
+        ]
+        return kwargs, cli_args
 
     def test_opt_in_disabled_returns_standby(self) -> None:
         report = audit_probe.run_audit(env={})
@@ -641,19 +735,24 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
 
     def test_full_passing_audit_writes_report_and_rotating_jsonl(self) -> None:
         cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
+        gate2_kwargs, _ = self._create_passing_gate2_fixtures(pstore)
         report = audit_probe.run_audit(
             env=self.env_on,
             config_gz_path=cfg_gz,
             modules_path=modules,
             version_path=version,
             pstore_dir=pstore,
+            **gate2_kwargs,  # type: ignore[arg-type]
         )
         self.assertEqual(report["status"], "PASS", report)
         self.assertEqual(report["reason"], "OK")
         self.assertTrue(report["kconfig"]["ok"])
         self.assertEqual(report["modules"]["module_count"], 2)
         self.assertTrue(report["version"]["vermagic_match"])
+        self.assertTrue(report["pstore"]["mounted"])
         self.assertTrue(report["pstore"]["clean"])
+        self.assertTrue(report["tier1_interfaces"]["ok"])
+        self.assertTrue(report["production_guards"]["ok"])
 
         latest = self.runtime_root / "kernel_tier1" / "latest_audit.json"
         history = self.runtime_root / "kernel_tier1" / "audit_history.jsonl"
@@ -662,9 +761,13 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
         lines = [json.loads(l) for l in history.read_text(encoding="utf-8").splitlines() if l.strip()]
         self.assertEqual(len(lines), 1)
         self.assertEqual(lines[0]["status"], "PASS")
+        self.assertTrue(lines[0]["pstore_mounted"])
+        self.assertTrue(lines[0]["tier1_interfaces_ok"])
+        self.assertTrue(lines[0]["production_guards_ok"])
 
     def test_audit_probe_fails_when_module_unload_missing(self) -> None:
         cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
+        gate2_kwargs, _ = self._create_passing_gate2_fixtures(pstore)
         frag_text = kernel_tier1.DEFAULT_FRAGMENT_PATH.read_text(encoding="utf-8")
         cfg_gz.write_bytes(
             gzip.compress(
@@ -679,6 +782,7 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
             modules_path=modules,
             version_path=version,
             pstore_dir=pstore,
+            **gate2_kwargs,  # type: ignore[arg-type]
         )
         self.assertEqual(report["status"], "FAIL")
         self.assertIn("KCONFIG_TIER1_VALIDATION_FAILED", report["failures"])
@@ -686,6 +790,7 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
 
     def test_pstore_crash_artifact_and_vermagic_mismatch_fail(self) -> None:
         cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
+        gate2_kwargs, _ = self._create_passing_gate2_fixtures(pstore)
         (pstore / "console-ramoops-0").write_text("Kernel panic - not syncing\n", encoding="utf-8")
         version.write_text("Linux version 4.9.337-other (gcc) #1 SMP\n", encoding="utf-8")
 
@@ -695,6 +800,7 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
             modules_path=modules,
             version_path=version,
             pstore_dir=pstore,
+            **gate2_kwargs,  # type: ignore[arg-type]
         )
         self.assertEqual(report["status"], "FAIL")
         self.assertIn("VERMAGIC_MISMATCH", report["failures"])
@@ -702,6 +808,7 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
 
     def test_build_manifest_vermagic_parity_pass_and_mismatch(self) -> None:
         cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
+        gate2_kwargs, _ = self._create_passing_gate2_fixtures(pstore)
         custom_release = "3.18.140-lineageos-g1234abcd5678"
         manifest = self.tmpdir / "build_manifest.json"
         manifest.write_text(
@@ -728,6 +835,7 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
             version_path=version,
             pstore_dir=pstore,
             build_manifest_path=manifest,
+            **gate2_kwargs,  # type: ignore[arg-type]
         )
         self.assertEqual(report["status"], "PASS", report)
         self.assertTrue(report["version"]["vermagic_match"])
@@ -746,6 +854,7 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
             version_path=version,
             pstore_dir=pstore,
             build_manifest_path=manifest,
+            **gate2_kwargs,  # type: ignore[arg-type]
         )
         self.assertEqual(report_mismatch["status"], "FAIL")
         self.assertIn("VERMAGIC_MISMATCH", report_mismatch["failures"])
@@ -883,6 +992,7 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
 
     def test_cli_defaults_to_expected_kernel_release_without_manifest(self) -> None:
         cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
+        _, gate2_cli = self._create_passing_gate2_fixtures(pstore)
         proc = subprocess.run(
             [
                 sys.executable,
@@ -895,6 +1005,7 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
                 str(version),
                 "--pstore-dir",
                 str(pstore),
+                *gate2_cli,
                 "--compact",
             ],
             capture_output=True,
@@ -927,6 +1038,7 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
 
     def test_fifo_inputs_fail_fast_and_release_audit_lock(self) -> None:
         cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
+        gate2_kwargs, _ = self._create_passing_gate2_fixtures(pstore)
         fifo = self.tmpdir / "audit_input.fifo"
         os.mkfifo(fifo)
 
@@ -944,6 +1056,7 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
                     "modules_path": modules,
                     "version_path": version,
                     "pstore_dir": pstore,
+                    **gate2_kwargs,
                 }
                 kwargs.update(override)
                 t0 = time.monotonic()
@@ -960,11 +1073,13 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
                     modules_path=modules,
                     version_path=version,
                     pstore_dir=pstore,
+                    **gate2_kwargs,  # type: ignore[arg-type]
                 )
                 self.assertEqual(followup["status"], "PASS", followup)
 
     def test_oversized_audit_inputs_return_file_too_large_and_release_lock(self) -> None:
         cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
+        gate2_kwargs, _ = self._create_passing_gate2_fixtures(pstore)
         oversized = self.tmpdir / "oversized.txt"
         oversized.write_bytes(b"")
         os.truncate(oversized, audit_probe.MAX_PROC_TEXT_BYTES + 1)
@@ -982,6 +1097,7 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
                     "modules_path": modules,
                     "version_path": version,
                     "pstore_dir": pstore,
+                    **gate2_kwargs,
                 }
                 kwargs.update(override)
                 report = audit_probe.run_audit(**kwargs)  # type: ignore[arg-type]
@@ -994,11 +1110,13 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
                     modules_path=modules,
                     version_path=version,
                     pstore_dir=pstore,
+                    **gate2_kwargs,  # type: ignore[arg-type]
                 )
                 self.assertEqual(followup["status"], "PASS", followup)
 
     def test_procfs_zero_size_files_succeed_in_audit_probe(self) -> None:
         cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
+        gate2_kwargs, _ = self._create_passing_gate2_fixtures(pstore)
         real_fstat = os.fstat
 
         def _fake_procfs_fstat(fd: int) -> object:
@@ -1014,6 +1132,7 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
                 modules_path=modules,
                 version_path=version,
                 pstore_dir=pstore,
+                **gate2_kwargs,  # type: ignore[arg-type]
             )
         self.assertEqual(report["status"], "PASS", report)
         self.assertTrue(report["kconfig"]["ok"])
@@ -1060,6 +1179,7 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
 
     def test_report_write_error_on_readonly_dir_and_file_parent_emits_stdout_json(self) -> None:
         cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
+        _, gate2_cli = self._create_passing_gate2_fixtures(pstore)
 
         # Case 1: PermissionError during tempfile.mkstemp (works even under UID 0)
         ro_dir = self.tmpdir / "ro_audit_dir"
@@ -1083,6 +1203,7 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
                             str(version),
                             "--pstore-dir",
                             str(pstore),
+                            *gate2_cli,
                             "--report-path",
                             str(ro_report),
                             "--compact",
@@ -1116,6 +1237,7 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
                                 str(version),
                                 "--pstore-dir",
                                 str(pstore),
+                                *gate2_cli,
                                 "--report-path",
                                 str(real_ro_report),
                                 "--compact",
@@ -1148,6 +1270,7 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
                         str(version),
                         "--pstore-dir",
                         str(pstore),
+                        *gate2_cli,
                         "--report-path",
                         str(blocked_report),
                         "--compact",
@@ -1164,6 +1287,232 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
             str(payload_blocked.get("report_write_error", "")).endswith(f":{blocked_report}"),
             payload_blocked,
         )
+
+    def test_unmounted_or_missing_pstore_fails_closed(self) -> None:
+        cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
+        gate2_kwargs, gate2_cli = self._create_passing_gate2_fixtures(pstore)
+
+        # Case 1: Empty directory exists, but /proc/mounts does not list pstore at pstore_dir
+        no_pstore_mounts = self.tmpdir / "mounts_no_pstore"
+        no_pstore_mounts.write_text(
+            f"configfs {gate2_kwargs['configfs_dir']} configfs rw 0 0\n",
+            encoding="utf-8",
+        )
+        res_direct = audit_probe.inspect_pstore(pstore, proc_mounts_path=no_pstore_mounts)
+        self.assertFalse(res_direct["mounted"])
+        self.assertFalse(res_direct["clean"])
+        self.assertEqual(res_direct["error"], "PSTORE_NOT_MOUNTED")
+
+        kwargs_unmounted = dict(gate2_kwargs)
+        kwargs_unmounted["proc_mounts_path"] = no_pstore_mounts
+        report = audit_probe.run_audit(
+            env=self.env_on,
+            config_gz_path=cfg_gz,
+            modules_path=modules,
+            version_path=version,
+            pstore_dir=pstore,
+            **kwargs_unmounted,  # type: ignore[arg-type]
+        )
+        self.assertEqual(report["status"], "FAIL", report)
+        self.assertFalse(report["pstore"]["mounted"])
+        self.assertFalse(report["pstore"]["clean"])
+        self.assertIn("PSTORE_NOT_MOUNTED", report["failures"])
+
+        # CLI must exit 1 when pstore is unmounted
+        cli_args = [
+            "--config-gz",
+            str(cfg_gz),
+            "--modules",
+            str(modules),
+            "--version",
+            str(version),
+            "--pstore-dir",
+            str(pstore),
+            *gate2_cli,
+            "--proc-mounts",
+            str(no_pstore_mounts),
+            "--compact",
+        ]
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, self.env_on, clear=False):
+            with contextlib.redirect_stdout(buf):
+                rc = audit_probe.main(cli_args)
+        self.assertEqual(rc, 1, buf.getvalue())
+        self.assertEqual(json.loads(buf.getvalue())["status"], "FAIL")
+
+        # Case 2: Missing pstore directory also fails closed
+        missing_pstore = self.tmpdir / "missing_pstore"
+        res_missing = audit_probe.inspect_pstore(missing_pstore, proc_mounts_path=no_pstore_mounts)
+        self.assertFalse(res_missing["present"])
+        self.assertFalse(res_missing["mounted"])
+        self.assertFalse(res_missing["clean"])
+        self.assertEqual(res_missing["error"], "PSTORE_NOT_MOUNTED")
+
+        # Case 3: Directory mounted as tmpfs (not pstore) fails closed
+        wrong_fs_mounts = self.tmpdir / "mounts_wrong_fs"
+        wrong_fs_mounts.write_text(f"tmpfs {pstore} tmpfs rw 0 0\n", encoding="utf-8")
+        res_wrong = audit_probe.inspect_pstore(pstore, proc_mounts_path=wrong_fs_mounts)
+        self.assertFalse(res_wrong["mounted"])
+        self.assertFalse(res_wrong["clean"])
+
+    def test_stock_kernel_without_proc_modules_fails_closed(self) -> None:
+        _, _, version, pstore = self._create_passing_proc_tree()
+        gate2_kwargs, gate2_cli = self._create_passing_gate2_fixtures(pstore)
+
+        stock_cfg_gz = self.tmpdir / "stock_config.gz"
+        stock_cfg_gz.write_bytes(
+            gzip.compress(
+                b"# CONFIG_MODULES is not set\n"
+                b"# CONFIG_FUNCTION_TRACER is not set\n"
+                b"# CONFIG_NF_TABLES is not set\n"
+            )
+        )
+        missing_modules = self.tmpdir / "no_proc_modules"
+
+        report = audit_probe.run_audit(
+            env=self.env_on,
+            config_gz_path=stock_cfg_gz,
+            modules_path=missing_modules,
+            version_path=version,
+            pstore_dir=pstore,
+            **gate2_kwargs,  # type: ignore[arg-type]
+        )
+        self.assertEqual(report["status"], "FAIL", report)
+        self.assertIn("KCONFIG_TIER1_VALIDATION_FAILED", report["failures"])
+        self.assertIn("PROC_MODULES_MISSING", report["failures"])
+
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, self.env_on, clear=False):
+            with contextlib.redirect_stdout(buf):
+                rc = audit_probe.main(
+                    [
+                        "--config-gz",
+                        str(stock_cfg_gz),
+                        "--modules",
+                        str(missing_modules),
+                        "--version",
+                        str(version),
+                        "--pstore-dir",
+                        str(pstore),
+                        *gate2_cli,
+                        "--compact",
+                    ]
+                )
+        self.assertEqual(rc, 1, buf.getvalue())
+        self.assertEqual(json.loads(buf.getvalue())["status"], "FAIL")
+
+    def test_tier1_interface_failures_fail_closed(self) -> None:
+        cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
+        gate2_kwargs, _ = self._create_passing_gate2_fixtures(pstore)
+
+        empty_lib_modules = self.tmpdir / "empty_lib_modules"
+        empty_lib_modules.mkdir()
+        mounts_no_configfs = self.tmpdir / "mounts_no_configfs"
+        mounts_no_configfs.write_text(f"pstore {pstore} pstore ro 0 0\n", encoding="utf-8")
+
+        cases = [
+            (
+                "missing_ftrace",
+                {"tracing_dirs": (self.tmpdir / "missing_tracing",)},
+                "TIER1_FTRACE_UNAVAILABLE",
+            ),
+            (
+                "unmounted_configfs",
+                {"proc_mounts_path": mounts_no_configfs},
+                "TIER1_CONFIGFS_UNAVAILABLE",
+            ),
+            (
+                "missing_nf_tables",
+                {"nf_tables_proc_path": self.tmpdir / "missing_nf_tables"},
+                "TIER1_NF_TABLES_UNAVAILABLE",
+            ),
+            (
+                "empty_lib_modules",
+                {"lib_modules_dir": empty_lib_modules},
+                "TIER1_LIB_MODULES_UNAVAILABLE",
+            ),
+        ]
+        for label, override, expected_failure in cases:
+            with self.subTest(case=label):
+                kwargs = dict(gate2_kwargs)
+                kwargs.update(override)
+                report = audit_probe.run_audit(
+                    env=self.env_on,
+                    config_gz_path=cfg_gz,
+                    modules_path=modules,
+                    version_path=version,
+                    pstore_dir=pstore,
+                    **kwargs,  # type: ignore[arg-type]
+                )
+                self.assertEqual(report["status"], "FAIL", report)
+                self.assertFalse(report["tier1_interfaces"]["ok"])
+                self.assertIn(expected_failure, report["failures"])
+
+    def test_gate2_production_guard_failures_fail_closed(self) -> None:
+        cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
+        gate2_kwargs, _ = self._create_passing_gate2_fixtures(pstore)
+
+        bad_pil = self.tmpdir / "bad_pil_status"
+        bad_pil.write_text("status=FAIL_RESTORE detail=mismatch\n", encoding="utf-8")
+
+        dirty_bcb = self.tmpdir / "dirty_bcb.bin"
+        dirty_bcb.write_bytes(b"boot-recovery\x00" + b"\x00" * (2048 - 14))
+
+        empty_proc = self.tmpdir / "empty_proc"
+        empty_proc.mkdir()
+
+        sym_diag = self.tmpdir / "sym_diag"
+        os.symlink(gate2_kwargs["diag_path"], sym_diag)  # type: ignore[arg-type]
+
+        # Reserve and close a port so connecting to it fails deterministically
+        closed_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        closed_sock.bind(("127.0.0.1", 0))
+        closed_port = int(closed_sock.getsockname()[1])
+        closed_sock.close()
+
+        cases = [
+            ("unhealthy_pil", {"pil_status_path": bad_pil}, "GUARD_PIL_UNHEALTHY"),
+            ("dirty_bcb", {"bcb_misc_path": dirty_bcb}, "GUARD_BCB_DIRTY:boot-recovery"),
+            ("missing_watchdog", {"proc_root": empty_proc}, "GUARD_WATCHDOG_INACTIVE"),
+            ("symlink_diag", {"diag_path": sym_diag}, "GUARD_DIAG_UNREADABLE"),
+            (
+                "unreachable_8400",
+                {"endpoint_port": closed_port},
+                "GUARD_ENDPOINT_8400_UNREACHABLE",
+            ),
+            (
+                "non_loopback_host",
+                {"endpoint_host": "192.0.2.1"},
+                "GUARD_ENDPOINT_8400_UNREACHABLE",
+            ),
+        ]
+        for label, override, expected_failure in cases:
+            with self.subTest(case=label):
+                kwargs = dict(gate2_kwargs)
+                kwargs.update(override)
+                report = audit_probe.run_audit(
+                    env=self.env_on,
+                    config_gz_path=cfg_gz,
+                    modules_path=modules,
+                    version_path=version,
+                    pstore_dir=pstore,
+                    **kwargs,  # type: ignore[arg-type]
+                )
+                self.assertEqual(report["status"], "FAIL", report)
+                self.assertFalse(report["production_guards"]["ok"])
+                self.assertIn(expected_failure, report["failures"])
+
+    def test_watchdog_guard_accepts_deck_supervisor(self) -> None:
+        sup_proc = self.tmpdir / "sup_proc"
+        pid_dir = sup_proc / "777"
+        pid_dir.mkdir(parents=True)
+        (pid_dir / "cmdline").write_bytes(
+            b"/usr/bin/python3\x00-u\x00/root/deck/deck_supervisor.py\x00"
+        )
+        res = audit_probe.inspect_watchdog_process(sup_proc)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["matched_process"], "deck_supervisor.py")
+        self.assertEqual(res["matched_pids"], [777])
 
     def test_atomic_write_json_closes_fd_and_unlinks_tmp_on_fdopen_failure(self) -> None:
         out_dir = self.tmpdir / "fdopen_fail_audit"

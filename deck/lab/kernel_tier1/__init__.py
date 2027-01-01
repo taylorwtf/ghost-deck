@@ -61,7 +61,24 @@ DEFAULT_HISTORY_PATH = lab_runtime_path(LAB_MODULE_NAME, "audit_history.jsonl")
 DEFAULT_PROC_CONFIG_GZ = "/proc/config.gz"
 DEFAULT_PROC_MODULES = "/proc/modules"
 DEFAULT_PROC_VERSION = "/proc/version"
+DEFAULT_PROC_MOUNTS = "/proc/mounts"
 DEFAULT_PSTORE_DIR = "/sys/fs/pstore"
+DEFAULT_TRACING_DIRS: Tuple[str, ...] = (
+    "/sys/kernel/debug/tracing",
+    "/sys/kernel/tracing",
+)
+DEFAULT_CONFIGFS_DIR = "/sys/kernel/config"
+DEFAULT_NF_TABLES_PROC = "/proc/net/netfilter"
+DEFAULT_LIB_MODULES_DIR = "/lib/modules"
+DEFAULT_PIL_STATUS_PATH = "/data/adb/a506_zap/pil_status"
+DEFAULT_BCB_MISC_PATHS: Tuple[str, ...] = (
+    "/dev/block/bootdevice/by-name/misc",
+    "/dev/block/by-name/misc",
+)
+DEFAULT_PROC_ROOT = "/proc"
+DEFAULT_DIAG_PATH = "/dev/diag"
+DEFAULT_DECK_ENDPOINT_HOST = "127.0.0.1"
+DEFAULT_DECK_ENDPOINT_PORT = 8400
 DEFAULT_CON_MODE_PATH = "/sys/module/wlan/parameters/con_mode"
 DEFAULT_USB_STATE_PATH = "/sys/class/android_usb/android0/state"
 DEFAULT_USB_FUNCTIONS_PATH = "/sys/class/android_usb/android0/functions"

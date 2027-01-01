@@ -48,6 +48,9 @@ USB_INPUT_CURRENT_MAX_UA="${USB_INPUT_CURRENT_MAX_UA:-}"
 WIFISCAN_PKG_DIR="${WIFISCAN_PKG_DIR:-/data/data/com.local.wifiscan}"
 WIFISCAN_SRC="${WIFISCAN_SRC:-}"
 WIFISCAN_DST="${WIFISCAN_DST:-}"
+HOST_MODULES_SRC="${HOST_MODULES_SRC:-}"
+HOST_MODULES_DST="${HOST_MODULES_DST:-}"
+PIL_STATUS_CHROOT_DST="${PIL_STATUS_CHROOT_DST:-}"
 TRUST_ERR=""
 MOUNT_ERR=""
 
@@ -1486,6 +1489,87 @@ mount_usb_pull_auth_ro() {
   return 0
 }
 
+# Mount an optional pseudo-filesystem under $CH with symlink safety and idempotency.
+# Usage: _mount_optional_pseudo_fs <label> <target> <mount-args...>
+_mount_optional_pseudo_fs() {
+  _mopf_label="$1"
+  _mopf_target="$2"
+  shift 2
+
+  if ! _check_mount_target_not_symlink "$CH" "$_mopf_target"; then
+    boot_log "[BOOT] WARN optional mount refused: $_mopf_label target $_mopf_target ($TRUST_ERR)"
+    return 1
+  fi
+  if is_mounted "$_mopf_target"; then
+    return 0
+  fi
+  _prep_mkdir_err=$(mkdir -p "$_mopf_target" 2>&1)
+  _prep_mkdir_rc=$?
+  if [ "$_prep_mkdir_rc" -ne 0 ]; then
+    _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
+    boot_log "[BOOT] WARN optional mount degraded: failed to create $_mopf_target (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+    return 1
+  fi
+  mount_with_retry "$_mopf_target" optional "$@"
+}
+
+# Bind-mount the host a506_zap PIL status directory read-only into the chroot when present.
+mount_pil_status_ro() {
+  _mps_uid="${1:-${BOOT_HEALTH_EXPECTED_UID:-0}}"
+  if [ -z "${PIL_STATUS_FILE:-}" ]; then
+    return 0
+  fi
+  _mps_src=$(dirname "$PIL_STATUS_FILE")
+  _mps_dst="${PIL_STATUS_CHROOT_DST:-$CH/data/adb/a506_zap}"
+  MOUNT_ERR=""
+
+  if [ ! -e "$_mps_src" ] && [ ! -L "$_mps_src" ]; then
+    return 0
+  fi
+  if [ -L "$_mps_src" ]; then
+    TRUST_ERR="pil status source $_mps_src is a symlink"
+    boot_log "[BOOT] WARN optional mount refused: $TRUST_ERR"
+    return 1
+  fi
+  if ! verify_trusted_dir "$_mps_src" "$_mps_uid"; then
+    boot_log "[BOOT] WARN optional mount refused: pil status source $_mps_src ($TRUST_ERR)"
+    return 1
+  fi
+  if ! _check_mount_target_not_symlink "$CH" "$_mps_dst"; then
+    boot_log "[BOOT] WARN optional mount refused: pil status target $_mps_dst ($TRUST_ERR)"
+    return 1
+  fi
+  if is_mounted "$_mps_dst" && _is_mounted_ro "$_mps_dst"; then
+    return 0
+  fi
+
+  if [ ! -d "$_mps_dst" ]; then
+    _prep_mkdir_err=$(mkdir -p "$_mps_dst" 2>&1)
+    _prep_mkdir_rc=$?
+    if [ "$_prep_mkdir_rc" -ne 0 ]; then
+      _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
+      MOUNT_ERR="failed to create $_mps_dst (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+      boot_log "[BOOT] WARN optional mount degraded: $MOUNT_ERR"
+      return 1
+    fi
+  fi
+
+  if ! is_mounted "$_mps_dst"; then
+    mount_with_retry "$_mps_dst" optional -o bind "$_mps_src" "$_mps_dst" || return 1
+  fi
+
+  _mps_ro_err=$(mount -o remount,ro,bind "$_mps_dst" 2>&1)
+  _mps_ro_rc=$?
+  if [ "$_mps_ro_rc" -ne 0 ] || { [ -r "${PROC_MOUNTS:-/proc/mounts}" ] && ! _is_mounted_ro "$_mps_dst"; }; then
+    _mps_ro_err=$(printf '%s' "$_mps_ro_err" | tr '\r\n' '  ')
+    MOUNT_ERR="failed to remount $_mps_dst read-only (rc=$_mps_ro_rc: ${_mps_ro_err:-mount not read-only in ${PROC_MOUNTS:-/proc/mounts}})"
+    boot_log "[BOOT] WARN optional mount refused: $MOUNT_ERR; unmounting fail-closed"
+    umount "$_mps_dst" 2>/dev/null || true
+    return 1
+  fi
+  return 0
+}
+
 # Mount with bounded exponential backoff, stderr capture, boot_log diagnostics,
 # and post-mount /proc/mounts verification.
 # Usage: mount_with_retry <target> <required|optional> <mount-args...>
@@ -1809,8 +1893,58 @@ prep() {
     fi
   fi
 
+  # 8c-8f. Nested kernel pseudo-filesystems under $CH/sys (optional; only when full sysfs is mounted)
+  if [ "$_sysfs_mounted" -eq 1 ]; then
+    _mount_optional_pseudo_fs "debugfs" "$CH/sys/kernel/debug" -t debugfs debugfs "$CH/sys/kernel/debug" || true
+    _mount_optional_pseudo_fs "tracefs" "$CH/sys/kernel/tracing" -t tracefs tracefs "$CH/sys/kernel/tracing" || true
+    _mount_optional_pseudo_fs "configfs" "$CH/sys/kernel/config" -t configfs configfs "$CH/sys/kernel/config" || true
+    _mount_optional_pseudo_fs "pstore" "$CH/sys/fs/pstore" -t pstore -o ro pstore "$CH/sys/fs/pstore" || true
+  fi
+
   # 9. Dedicated USB pull auth token directory bind mount (optional, read-only in chroot)
   mount_usb_pull_auth_ro "${BOOT_HEALTH_EXPECTED_UID:-0}" || true
+
+  # 10. Host kernel modules bind mount into $CH/lib/modules (optional; only when a trusted host dir exists)
+  _mod_uid="${BOOT_HEALTH_EXPECTED_UID:-0}"
+  _mod_dst="${HOST_MODULES_DST:-$CH/lib/modules}"
+  _mod_src=""
+  if [ -n "${HOST_MODULES_SRC:-}" ]; then
+    if [ -L "$HOST_MODULES_SRC" ]; then
+      boot_log "[BOOT] WARN optional mount refused: kernel modules source $HOST_MODULES_SRC is a symlink"
+    elif [ -d "$HOST_MODULES_SRC" ]; then
+      if verify_trusted_dir "$HOST_MODULES_SRC" "$_mod_uid"; then
+        _mod_src="$HOST_MODULES_SRC"
+      else
+        boot_log "[BOOT] WARN optional mount refused: kernel modules source $HOST_MODULES_SRC ($TRUST_ERR)"
+      fi
+    fi
+  else
+    for _mod_cand in /vendor/lib/modules /system/lib/modules /lib/modules; do
+      if [ ! -L "$_mod_cand" ] && [ -d "$_mod_cand" ]; then
+        if verify_trusted_dir "$_mod_cand" "$_mod_uid"; then
+          _mod_src="$_mod_cand"
+          break
+        fi
+      fi
+    done
+  fi
+  if [ -n "$_mod_src" ]; then
+    if ! _check_mount_target_not_symlink "$CH" "$_mod_dst"; then
+      boot_log "[BOOT] WARN optional mount refused: kernel modules target $_mod_dst ($TRUST_ERR)"
+    elif ! is_mounted "$_mod_dst"; then
+      _prep_mkdir_err=$(mkdir -p "$_mod_dst" 2>&1)
+      _prep_mkdir_rc=$?
+      if [ "$_prep_mkdir_rc" -ne 0 ]; then
+        _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
+        boot_log "[BOOT] WARN optional mount degraded: failed to create $_mod_dst (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+      else
+        mount_with_retry "$_mod_dst" optional -o bind "$_mod_src" "$_mod_dst" || true
+      fi
+    fi
+  fi
+
+  # 11. Host a506_zap PIL guard status directory bind mount (optional, read-only in chroot)
+  mount_pil_status_ro "${BOOT_HEALTH_EXPECTED_UID:-0}" || true
 
   MOUNT_ERR=""
   return 0
