@@ -24,7 +24,7 @@ This package (`deck/lab/mainline_probe/`) establishes a strictly isolated, non-d
 - `ram_boot.py`: Non-destructive `fastboot boot` harness with forbidden-command rejection and offline SHA-256 verification.
 - `lte_parity_gate.py`: Mainline QMI vs `/dev/diag` (`0xB0C0` LTE RRC OTA, `0xB112` PHY RSSI) telemetry parity gate.
 - `feasibility_matrix.py`: Structured hardware feasibility matrix, 4-point real-signal verification plan, and graduation criteria.
-- `probe.py` / `__main__.py`: Opt-in CLI orchestrator (`status`, `validate`, `ram-boot`, `parity`, `matrix`).
+- `probe.py` / `__main__.py`: Opt-in CLI orchestrator (`status`, `validate`, `ram-boot`, `verify-mainline`, `parity`, `matrix`).
 
 ## Usage
 
@@ -51,6 +51,23 @@ DECK_LAB_MAINLINE_PROBE=1 python3 -m deck.lab.mainline_probe ram-boot \
 DECK_LAB_MAINLINE_PROBE=1 python3 -m deck.lab.mainline_probe ram-boot \
   --image /path/to/lk2nd-msm8953.img \
   --sha256-manifest /path/to/lk2nd-msm8953.sha256
+
+# Dry-run two-stage verification pipeline (validates both images + commands offline)
+DECK_LAB_MAINLINE_PROBE=1 python3 -m deck.lab.mainline_probe verify-mainline \
+  --lk2nd-image /path/to/lk2nd-msm8953.img \
+  --lk2nd-sha256 <64-hex-sha256> \
+  --kernel-image /path/to/linux-7.3.0-boot.img \
+  --kernel-sha256 <64-hex-sha256> \
+  --serial <device-serial> \
+  --dry-run
+
+# Live two-stage verification pipeline (Steps 1-3 -> single JSON verification bundle)
+DECK_LAB_MAINLINE_PROBE=1 python3 -m deck.lab.mainline_probe verify-mainline \
+  --lk2nd-image /path/to/lk2nd-msm8953.img \
+  --kernel-image /path/to/linux-7.3.0-boot.img \
+  --sha256-manifest /path/to/images.sha256 \
+  --serial <device-serial> \
+  --bundle-out /tmp/tb_x704v_verification_bundle.json
 
 # LTE parity gate evaluation against captured mainline QMI observation
 DECK_LAB_MAINLINE_PROBE=1 python3 -m deck.lab.mainline_probe parity \
