@@ -81,6 +81,23 @@ def _compute_hmac(token, direction, path, nonce):
     return hmac.new(token.encode("utf-8"), msg, hashlib.sha256).hexdigest()
 
 
+def _make_manifest_bytes(entries):
+    files = []
+    for item in entries:
+        if isinstance(item, dict):
+            files.append(item)
+        else:
+            name, data = item
+            files.append(
+                {
+                    "name": name,
+                    "size": len(data),
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                }
+            )
+    return json.dumps({"version": 1, "files": files}).encode("utf-8")
+
+
 class _ObservingResponse:
     """Wraps a urllib response to record read(amt) calls and total bytes read."""
 
@@ -146,7 +163,10 @@ class _MockCaptureServer:
                 payload = server_ref.routes[self.path]
                 mode = (
                     server_ref.file_auth_mode
-                    if (server_ref.file_auth_mode is not None and self.path != "/")
+                    if (
+                        server_ref.file_auth_mode is not None
+                        and self.path != "/manifest.json"
+                    )
                     else server_ref.auth_mode
                 )
 
@@ -222,6 +242,7 @@ class TestUsbPullSecurity(unittest.TestCase):
             "STATE_FILE": usb_pull.STATE_FILE,
             "TOKEN_FILE": usb_pull.TOKEN_FILE,
             "CAP": usb_pull.CAP,
+            "MAX_MANIFEST_BYTES": usb_pull.MAX_MANIFEST_BYTES,
             "MAX_LISTING_BYTES": usb_pull.MAX_LISTING_BYTES,
             "MAX_FILE_BYTES": usb_pull.MAX_FILE_BYTES,
             "CHUNK_SIZE": usb_pull.CHUNK_SIZE,
@@ -254,7 +275,11 @@ class TestUsbPullSecurity(unittest.TestCase):
     # ------------------------------------------------------------------
     def test_missing_token_fails_closed_without_network(self):
         srv = _MockCaptureServer(
-            {"/": b'<a href="inert_test.pcap">inert_test.pcap</a>'},
+            {
+                "/manifest.json": _make_manifest_bytes(
+                    [("inert_test.pcap", _make_valid_pcap(64))]
+                )
+            },
             auth_mode="none",
         )
         try:
@@ -340,7 +365,9 @@ class TestUsbPullSecurity(unittest.TestCase):
         for mode in ("none", "bad_hmac", "reflect"):
             srv = _MockCaptureServer(
                 {
-                    "/": b'<a href="inert_test.pcap">inert_test.pcap</a>',
+                    "/manifest.json": _make_manifest_bytes(
+                        [("inert_test.pcap", pcap_bytes)]
+                    ),
                     "/inert_test.pcap": pcap_bytes,
                 },
                 auth_mode=mode,
@@ -368,10 +395,12 @@ class TestUsbPullSecurity(unittest.TestCase):
 
         srv = _MockCaptureServer(
             {
-                "/": (
-                    b'<a href="a.pcap">a.pcap</a>'
-                    b'<a href="b.pcap">b.pcap</a>'
-                    b'<a href="c.dlf">c.dlf</a>'
+                "/manifest.json": _make_manifest_bytes(
+                    [
+                        ("a.pcap", pcap_bytes),
+                        ("b.pcap", pcapng_bytes),
+                        ("c.dlf", dlf_bytes),
+                    ]
                 ),
                 "/a.pcap": pcap_bytes,
                 "/b.pcap": pcapng_bytes,
@@ -397,7 +426,7 @@ class TestUsbPullSecurity(unittest.TestCase):
         # Also verify direct server token header mode works
         srv_tok = _MockCaptureServer(
             {
-                "/": b'<a href="d.pcap">d.pcap</a>',
+                "/manifest.json": _make_manifest_bytes([("d.pcap", pcap_bytes)]),
                 "/d.pcap": pcap_bytes,
             },
             auth_mode="token",
@@ -412,10 +441,11 @@ class TestUsbPullSecurity(unittest.TestCase):
 
     def test_unauthenticated_file_download_after_auth_listing_rejected(self):
         self._write_token()
+        spoofed_pcap = _make_valid_pcap(64)
         srv = _MockCaptureServer(
             {
-                "/": b'<a href="spoofed.pcap">spoofed.pcap</a>',
-                "/spoofed.pcap": _make_valid_pcap(64),
+                "/manifest.json": _make_manifest_bytes([("spoofed.pcap", spoofed_pcap)]),
+                "/spoofed.pcap": spoofed_pcap,
             },
             auth_mode="hmac",
             file_auth_mode="none",
@@ -438,15 +468,23 @@ class TestUsbPullSecurity(unittest.TestCase):
 
         inert_pcap = _make_valid_pcap(128)
         oversized_dlf = _make_valid_dlf(4096)
-        listing_html = (
-            b'<a href="inert_test.pcap">inert_test.pcap</a>'
-            b'<a href="oversized_inert.dlf">oversized_inert.dlf</a>'
+        # Declare a forged smaller size for oversized_inert.dlf to verify
+        # mid-stream bounding even when a manifest under-reports size.
+        manifest_bytes = _make_manifest_bytes(
+            [
+                ("inert_test.pcap", inert_pcap),
+                {
+                    "name": "oversized_inert.dlf",
+                    "size": 512,
+                    "sha256": hashlib.sha256(oversized_dlf).hexdigest(),
+                },
+            ]
         )
 
         # Phase A: unauthenticated local server must be rejected
         unauth_srv = _MockCaptureServer(
             {
-                "/": listing_html,
+                "/manifest.json": manifest_bytes,
                 "/inert_test.pcap": inert_pcap,
                 "/oversized_inert.dlf": oversized_dlf,
             },
@@ -474,7 +512,7 @@ class TestUsbPullSecurity(unittest.TestCase):
         # Phase B: authenticated server with chunked (missing Content-Length) 4096B DLF
         auth_srv = _MockCaptureServer(
             {
-                "/": listing_html,
+                "/manifest.json": manifest_bytes,
                 "/inert_test.pcap": inert_pcap,
                 "/oversized_inert.dlf": oversized_dlf,
             },
@@ -507,7 +545,7 @@ class TestUsbPullSecurity(unittest.TestCase):
             for amt, _nbytes in auth_reads:
                 self.assertIsNotNone(amt, "Found unbounded read(amt=None)")
                 self.assertGreater(amt, 0)
-            # Total bytes read across listing + 128B pcap + aborted DLF must be well under 4096
+            # Total bytes read across manifest + 128B pcap + aborted DLF must be well under 4096
             total_read = sum(n for _amt, n in auth_reads)
             self.assertLess(total_read, 4096)
         finally:
@@ -520,11 +558,18 @@ class TestUsbPullSecurity(unittest.TestCase):
         self._write_token()
         usb_pull.MAX_LISTING_BYTES = 512
         usb_pull.CHUNK_SIZE = 128
-        big_html = b'<a href="ok.pcap">ok.pcap</a>' + (b"A" * 2048)
+        pcap_hash = hashlib.sha256(_make_valid_pcap(64)).hexdigest()
+        big_manifest = _make_manifest_bytes(
+            [
+                {"name": f"ok_{i:02d}.pcap", "size": 64, "sha256": pcap_hash}
+                for i in range(20)
+            ]
+        )
+        self.assertGreater(len(big_manifest), 512)
 
         for omit_cl in (False, True):
             srv = _MockCaptureServer(
-                {"/": big_html},
+                {"/manifest.json": big_manifest},
                 auth_mode="hmac",
                 token=self.token,
                 omit_content_length=omit_cl,
@@ -532,6 +577,7 @@ class TestUsbPullSecurity(unittest.TestCase):
             try:
                 usb_pull.BASE = srv.base_url
                 self.assertIsNone(usb_pull.listing())
+                self.assertEqual(usb_pull.sync(), "manifest_error")
             finally:
                 srv.close()
 
@@ -545,7 +591,15 @@ class TestUsbPullSecurity(unittest.TestCase):
         for omit_cl in (False, True):
             srv = _MockCaptureServer(
                 {
-                    "/": b'<a href="huge.pcap">huge.pcap</a>',
+                    "/manifest.json": _make_manifest_bytes(
+                        [
+                            {
+                                "name": "huge.pcap",
+                                "size": 256 if omit_cl else len(big_pcap),
+                                "sha256": hashlib.sha256(big_pcap).hexdigest(),
+                            }
+                        ]
+                    ),
                     "/huge.pcap": big_pcap,
                 },
                 auth_mode="hmac",
@@ -563,17 +617,32 @@ class TestUsbPullSecurity(unittest.TestCase):
         self._write_token()
         usb_pull.MAX_FILES_PER_SYNC = 2
         pcap = _make_valid_pcap(64)
-        html = (
-            b'<a href="../escape.pcap">bad1</a>'
-            b'<a href=".hidden.pcap">bad2</a>'
-            b'<a href="evil.sh">bad3</a>'
-            b'<a href="f1.pcap">f1.pcap</a>'
-            b'<a href="f2.pcap">f2.pcap</a>'
-            b'<a href="f3.pcap">f3.pcap</a>'
+        bad_manifest = _make_manifest_bytes(
+            [
+                ("../escape.pcap", pcap),
+                (".hidden.pcap", pcap),
+                ("evil.sh", pcap),
+                ("f1.pcap", pcap),
+            ]
+        )
+        bad_srv = _MockCaptureServer(
+            {"/manifest.json": bad_manifest, "/f1.pcap": pcap},
+            auth_mode="hmac",
+            token=self.token,
+        )
+        try:
+            usb_pull.BASE = bad_srv.base_url
+            self.assertEqual(usb_pull.sync(), "manifest_error")
+            self.assertEqual(os.listdir(self.out_dir), [])
+        finally:
+            bad_srv.close()
+
+        good_manifest = _make_manifest_bytes(
+            [("f1.pcap", pcap), ("f2.pcap", pcap), ("f3.pcap", pcap)]
         )
         srv = _MockCaptureServer(
             {
-                "/": html,
+                "/manifest.json": good_manifest,
                 "/f1.pcap": pcap,
                 "/f2.pcap": pcap,
                 "/f3.pcap": pcap,
@@ -604,7 +673,7 @@ class TestUsbPullSecurity(unittest.TestCase):
         pcap = _make_valid_pcap(64)
         srv = _MockCaptureServer(
             {
-                "/": b'<a href="f1.pcap">f1.pcap</a>',
+                "/manifest.json": _make_manifest_bytes([("f1.pcap", pcap)]),
                 "/f1.pcap": pcap,
             },
             auth_mode="hmac",
@@ -615,24 +684,24 @@ class TestUsbPullSecurity(unittest.TestCase):
             self.assertEqual(usb_pull.sync(), 0)
             self.assertEqual(os.listdir(self.out_dir), [])
             requested_paths = [path for path, _hdrs in srv.requests_seen]
-            self.assertEqual(requested_paths, ["/"])
+            self.assertEqual(requested_paths, ["/manifest.json"])
         finally:
             srv.close()
 
     def test_failed_downloads_count_toward_max_files_per_sync(self):
         self._write_token()
         usb_pull.MAX_FILES_PER_SYNC = 2
-        html = (
-            b'<a href="bad1.pcap">bad1.pcap</a>'
-            b'<a href="bad2.pcap">bad2.pcap</a>'
-            b'<a href="good3.pcap">good3.pcap</a>'
-        )
+        bad1 = b"not-a-valid-pcap"
+        bad2 = b"still-not-valid"
+        good3 = _make_valid_pcap(64)
         srv = _MockCaptureServer(
             {
-                "/": html,
-                "/bad1.pcap": b"not-a-valid-pcap",
-                "/bad2.pcap": b"still-not-valid",
-                "/good3.pcap": _make_valid_pcap(64),
+                "/manifest.json": _make_manifest_bytes(
+                    [("bad1.pcap", bad1), ("bad2.pcap", bad2), ("good3.pcap", good3)]
+                ),
+                "/bad1.pcap": bad1,
+                "/bad2.pcap": bad2,
+                "/good3.pcap": good3,
             },
             auth_mode="hmac",
             token=self.token,
@@ -643,7 +712,9 @@ class TestUsbPullSecurity(unittest.TestCase):
             self.assertEqual(got, 0)
             self.assertEqual(os.listdir(self.out_dir), [])
             requested_paths = [path for path, _hdrs in srv.requests_seen]
-            self.assertEqual(requested_paths, ["/", "/bad1.pcap", "/bad2.pcap"])
+            self.assertEqual(
+                requested_paths, ["/manifest.json", "/bad1.pcap", "/bad2.pcap"]
+            )
         finally:
             srv.close()
 
@@ -652,18 +723,22 @@ class TestUsbPullSecurity(unittest.TestCase):
     # ------------------------------------------------------------------
     def test_invalid_capture_headers_rejected_and_part_unlinked(self):
         self._write_token()
+        forged_pcap = b"<html>not a real pcap capture file!</html>"
+        short_pcap = b"\xd4\xc3\xb2\xa1" + b"\x00" * 10
         bad_dlf_zero_code = struct.pack("<HHQ", 16, 0, 1) + b"\x00\x00\x00\x00"
         bad_dlf_truncated = struct.pack("<HHQ", 100, 0xB0C0, 1) + b"\x00\x00\x00\x00"
         srv = _MockCaptureServer(
             {
-                "/": (
-                    b'<a href="forged.pcap">forged.pcap</a>'
-                    b'<a href="short.pcap">short.pcap</a>'
-                    b'<a href="zero.dlf">zero.dlf</a>'
-                    b'<a href="trunc.dlf">trunc.dlf</a>'
+                "/manifest.json": _make_manifest_bytes(
+                    [
+                        ("forged.pcap", forged_pcap),
+                        ("short.pcap", short_pcap),
+                        ("zero.dlf", bad_dlf_zero_code),
+                        ("trunc.dlf", bad_dlf_truncated),
+                    ]
                 ),
-                "/forged.pcap": b"<html>not a real pcap capture file!</html>",
-                "/short.pcap": b"\xd4\xc3\xb2\xa1" + b"\x00" * 10,
+                "/forged.pcap": forged_pcap,
+                "/short.pcap": short_pcap,
                 "/zero.dlf": bad_dlf_zero_code,
                 "/trunc.dlf": bad_dlf_truncated,
             },
@@ -717,7 +792,7 @@ class TestUsbPullSecurity(unittest.TestCase):
         new_pcap = _make_valid_pcap(300)
         srv = _MockCaptureServer(
             {
-                "/": b'<a href="new.pcap">new.pcap</a>',
+                "/manifest.json": _make_manifest_bytes([("new.pcap", new_pcap)]),
                 "/new.pcap": new_pcap,
             },
             auth_mode="hmac",

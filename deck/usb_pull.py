@@ -1,8 +1,16 @@
-"""Authenticated, bounded USB capture puller for Ghost Deck.
+"""Authenticated, bounded, manifest-verified USB capture puller for Ghost Deck.
 
 Pulls `.pcap` and `.dlf` capture files from the companion host HTTP server
 (`http://127.0.0.1:8099/` over `adb reverse tcp:8099`) into
-`/root/deck/lte/usb_ring`.
+`/root/deck/lte/usb_ring` using a verified JSON manifest served at
+`http://127.0.0.1:8099/manifest.json`:
+
+    {
+      "version": 1,
+      "files": [
+        {"name": "cap_001.pcap", "size": 1048576, "sha256": "<64-hex>"}
+      ]
+    }
 
 Authentication protocol (mutual shared-token auth):
 - Shared secret token is loaded from `USB_PULL_TOKEN` env var or the root-only
@@ -56,7 +64,10 @@ TOKEN_FILE = os.environ.get(
 LOCK = os.environ.get("USB_PULL_LOCK_FILE", "/root/deck/usb_pull.lock")
 
 CAP = 250 * 1024 * 1024
-MAX_LISTING_BYTES = 256 * 1024
+MANIFEST_VERSION = 1
+MANIFEST_PATH = "manifest.json"
+MAX_MANIFEST_BYTES = 256 * 1024
+MAX_LISTING_BYTES = MAX_MANIFEST_BYTES
 MAX_FILE_BYTES = 50 * 1024 * 1024
 CHUNK_SIZE = 64 * 1024
 MAX_FILES_PER_SYNC = 64
@@ -73,9 +84,25 @@ EVICTION_SIG_VERSION = 1
 _EVICTION_KEY_DOMAIN = b"ghost-deck:usb-eviction-key:v1"
 _EVICTION_MSG_DOMAIN = "ghost-deck:usb-eviction-state"
 
-_HREF_RE = re.compile(r'href="([^"/]+?)"')
 _SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.(?:pcap|dlf)$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _PART_PID_RE = re.compile(r"^.+\.([0-9]+)\.part$")
+
+
+class ManifestError(ValueError):
+    """Raised when /manifest.json is malformed, oversized, HTML, or violates schema."""
+
+
+class SizeMismatchError(ValueError):
+    """Raised when a downloaded capture size disagrees with the manifest."""
+
+
+class HashMismatchError(ValueError):
+    """Raised when a downloaded capture SHA-256 digest disagrees with the manifest."""
+
+
+class _ResponseLimitError(ValueError):
+    """Internal error raised when a bounded HTTP response exceeds max_bytes."""
 
 _PCAP_LE_MAGICS = frozenset(
     (
@@ -397,7 +424,9 @@ def _open_authenticated(url, token, timeout):
 def _read_bounded(resp, max_bytes, chunk_size=CHUNK_SIZE):
     cl = _parse_content_length(resp.headers)
     if cl is not None and cl > max_bytes:
-        raise ValueError(f"Response Content-Length {cl} exceeds limit {max_bytes}")
+        raise _ResponseLimitError(
+            f"Response Content-Length {cl} exceeds limit {max_bytes}"
+        )
 
     chunks = []
     total = 0
@@ -409,7 +438,7 @@ def _read_bounded(resp, max_bytes, chunk_size=CHUNK_SIZE):
             break
         total += len(chunk)
         if total > max_bytes:
-            raise ValueError(f"Response body exceeds limit {max_bytes}")
+            raise _ResponseLimitError(f"Response body exceeds limit {max_bytes}")
         if cl is not None and total > cl:
             raise ValueError(
                 f"Response body exceeds Content-Length ({total} > {cl})"
@@ -702,30 +731,135 @@ def enforce_cap(
     return kept, (kept + reserve <= budget)
 
 
-def listing(token=None, base=None):
+def parse_manifest(raw_bytes):
+    """Parse and strictly validate a JSON capture manifest payload.
+
+    Expected schema:
+        {
+          "version": 1,
+          "files": [
+            {"name": "cap.pcap", "size": 1234, "sha256": "<64-hex>"}
+          ]
+        }
+
+    Raises ``ManifestError`` on any decoding, schema, filename, duplicate, size,
+    or SHA-256 format violation.
+    """
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ManifestError(f"Manifest is not valid UTF-8: {exc}") from exc
+
+    try:
+        doc = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ManifestError(f"Manifest is not valid JSON: {exc}") from exc
+
+    if not isinstance(doc, dict):
+        raise ManifestError("Manifest root must be a JSON object")
+
+    version = doc.get("version")
+    if isinstance(version, bool) or not isinstance(version, int) or version != MANIFEST_VERSION:
+        raise ManifestError(
+            f"Unsupported manifest version: {version!r} (expected {MANIFEST_VERSION})"
+        )
+
+    files_raw = doc.get("files")
+    if not isinstance(files_raw, list):
+        raise ManifestError("Manifest 'files' field must be a JSON array")
+
+    seen = set()
+    entries = []
+    for idx, item in enumerate(files_raw):
+        if not isinstance(item, dict):
+            raise ManifestError(f"Manifest entry {idx} must be a JSON object")
+
+        name = item.get("name")
+        if not isinstance(name, str) or not _is_safe_capture_name(name):
+            raise ManifestError(f"Invalid manifest filename at index {idx}: {name!r}")
+        if name in seen:
+            raise ManifestError(f"Duplicate manifest entry: {name}")
+
+        size = item.get("size")
+        if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+            raise ManifestError(f"Invalid manifest size for {name}: {size!r}")
+
+        sha256 = item.get("sha256")
+        if not isinstance(sha256, str) or not _SHA256_HEX_RE.match(sha256):
+            raise ManifestError(f"Invalid manifest sha256 for {name}")
+
+        seen.add(name)
+        entries.append(
+            {
+                "name": name,
+                "size": size,
+                "sha256": sha256.lower(),
+            }
+        )
+
+    return entries
+
+
+def fetch_manifest(token=None, base=None):
+    """Fetch and validate ``/manifest.json`` from the companion host.
+
+    Returns a validated list of ``{"name", "size", "sha256"}`` dicts.
+    Returns ``None`` on missing token, network/auth failure, or truncated HTTP
+    response (indicating ``channel_down``).
+    Raises ``ManifestError`` on HTML responses, oversized manifests, or JSON
+    schema/entry validation failures (indicating ``manifest_error``).
+    """
     tok = token if token is not None else load_token()
     if not tok:
         return None
-    url = _build_url("", base=base)
+    url = _build_url(MANIFEST_PATH, base=base)
+    max_bytes = min(MAX_MANIFEST_BYTES, MAX_LISTING_BYTES)
     try:
         with _open_authenticated(url, tok, timeout=8) as resp:
-            raw = _read_bounded(resp, MAX_LISTING_BYTES, chunk_size=CHUNK_SIZE)
-        html = raw.decode("utf-8", errors="replace")
-        seen = set()
-        files = []
-        for candidate in _HREF_RE.findall(html):
-            if not _is_safe_capture_name(candidate):
-                continue
-            if candidate in seen:
-                continue
-            seen.add(candidate)
-            files.append(candidate)
-        return files
+            ctype = ""
+            if resp.headers is not None:
+                raw_ctype = resp.headers.get("Content-Type")
+                if isinstance(raw_ctype, str):
+                    ctype = raw_ctype.split(";", 1)[0].strip().lower()
+            if ctype in ("text/html", "application/xhtml+xml"):
+                raise ManifestError(
+                    f"Unexpected {ctype} response instead of JSON manifest"
+                )
+            try:
+                raw = _read_bounded(resp, max_bytes, chunk_size=CHUNK_SIZE)
+            except _ResponseLimitError as exc:
+                raise ManifestError(str(exc)) from exc
+    except ManifestError:
+        raise
     except Exception:
         return None
+    return parse_manifest(raw)
 
 
-def _download_file(filename, tmp_path, token, max_bytes, base=None):
+def listing(token=None, base=None):
+    """Return validated capture filenames from ``/manifest.json``, or ``None`` on error."""
+    try:
+        entries = fetch_manifest(token=token, base=base)
+    except ManifestError:
+        return None
+    if entries is None:
+        return None
+    return [entry["name"] for entry in entries]
+
+
+def _download_file(
+    filename,
+    tmp_path,
+    token,
+    max_bytes,
+    base=None,
+    expected_size=None,
+    expected_sha256=None,
+):
+    if expected_size is not None and expected_size > max_bytes:
+        raise ValueError(
+            f"Capture {filename} declared size {expected_size} exceeds limit {max_bytes}"
+        )
     url = _build_url(filename, base=base)
     with _open_authenticated(url, token, timeout=60) as resp:
         cl = _parse_content_length(resp.headers)
@@ -733,7 +867,12 @@ def _download_file(filename, tmp_path, token, max_bytes, base=None):
             raise ValueError(
                 f"Capture {filename} Content-Length {cl} exceeds limit {max_bytes}"
             )
+        if expected_size is not None and cl is not None and cl != expected_size:
+            raise SizeMismatchError(
+                f"Size mismatch for {filename}: Content-Length {cl} != manifest size {expected_size}"
+            )
         written = 0
+        hasher = hashlib.sha256()
         step = max(1, int(CHUNK_SIZE))
         with open(tmp_path, "wb") as fh:
             while True:
@@ -751,11 +890,28 @@ def _download_file(filename, tmp_path, token, max_bytes, base=None):
                         f"Capture {filename} stream exceeds Content-Length "
                         f"({written} > {cl})"
                     )
+                if expected_size is not None and written > expected_size:
+                    raise SizeMismatchError(
+                        f"Size mismatch for {filename}: stream exceeded manifest size "
+                        f"({written} > {expected_size})"
+                    )
+                hasher.update(chunk)
                 fh.write(chunk)
             if cl is not None and written != cl:
                 raise ValueError(
                     f"Truncated capture {filename}: received {written} of {cl} bytes"
                 )
+            if expected_size is not None and written != expected_size:
+                raise SizeMismatchError(
+                    f"Size mismatch for {filename}: received {written} of {expected_size} bytes"
+                )
+            if expected_sha256 is not None:
+                actual_sha256 = hasher.hexdigest()
+                if not hmac.compare_digest(actual_sha256, expected_sha256.lower()):
+                    raise HashMismatchError(
+                        f"SHA-256 mismatch for {filename}: got {actual_sha256}, "
+                        f"expected {expected_sha256.lower()}"
+                    )
             fh.flush()
             os.fsync(fh.fileno())
     return written
@@ -769,6 +925,13 @@ def _record_evicted(names, evicted, evicted_set):
 
 
 _last_sync_status = None
+
+
+def _safe_counter(prev_dict, key):
+    val = prev_dict.get(key, 0)
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        return 0
+    return val
 
 
 def _preserved_prev_evicted(prev_dict):
@@ -795,6 +958,9 @@ def _update_state_auth_unconfigured(state_path=None, out_dir=None, token=None):
             "pulled": 0,
             "files": len(_ring_files(out_dir=out_dir)),
             "evicted": evicted,
+            "sha256_mismatches": _safe_counter(prev_dict, "sha256_mismatches"),
+            "size_mismatches": _safe_counter(prev_dict, "size_mismatches"),
+            "manifest_errors": _safe_counter(prev_dict, "manifest_errors"),
         }
         _preserve_eviction_signature(state, evicted, prev_dict)
         valid, _verified, reason = verify_eviction_signature(prev, tok)
@@ -832,6 +998,9 @@ def _update_state_channel_down(state_path=None, out_dir=None, token=None):
             "pulled": 0,
             "files": len(_ring_files(out_dir=out_dir)),
             "evicted": evicted,
+            "sha256_mismatches": _safe_counter(prev_dict, "sha256_mismatches"),
+            "size_mismatches": _safe_counter(prev_dict, "size_mismatches"),
+            "manifest_errors": _safe_counter(prev_dict, "manifest_errors"),
         }
         _preserve_eviction_signature(state, evicted, prev_dict)
         valid, _verified, reason = verify_eviction_signature(prev, tok)
@@ -852,6 +1021,51 @@ def _update_state_channel_down(state_path=None, out_dir=None, token=None):
         LOGGER.warning("Failed to write channel_down state to %s: %s", target_state, exc)
 
 
+def _update_state_manifest_error(
+    error_msg=None, state_path=None, out_dir=None, token=None
+):
+    target_state = _state_path() if state_path is None else state_path
+    if not target_state:
+        return
+    tok = token if token is not None else load_token()
+
+    def _mark_manifest_error(prev):
+        prev_dict = prev if isinstance(prev, dict) else {}
+        evicted = _preserved_prev_evicted(prev_dict)
+        state = {
+            "ts": time.strftime("%FT%T%z"),
+            "status": "manifest_error",
+            "pulled": 0,
+            "files": len(_ring_files(out_dir=out_dir)),
+            "evicted": evicted,
+            "errors": 1,
+            "sha256_mismatches": _safe_counter(prev_dict, "sha256_mismatches"),
+            "size_mismatches": _safe_counter(prev_dict, "size_mismatches"),
+            "manifest_errors": _safe_counter(prev_dict, "manifest_errors") + 1,
+        }
+        if error_msg:
+            state["last_error"] = error_msg[:MAX_ERROR_LEN]
+        _preserve_eviction_signature(state, evicted, prev_dict)
+        valid, _verified, reason = verify_eviction_signature(prev, tok)
+        if not valid:
+            LOGGER.warning(
+                "Prior eviction state in %s failed verification during manifest_error (%s); "
+                "preserving unauthenticated state without signing",
+                target_state,
+                reason,
+            )
+            state["eviction_sig_tampered"] = True
+            state["eviction_sig_error"] = reason
+        return state
+
+    try:
+        atomic_update_json(target_state, _mark_manifest_error, default=dict)
+    except OSError as exc:
+        LOGGER.warning(
+            "Failed to write manifest_error state to %s: %s", target_state, exc
+        )
+
+
 def _format_last_error(fname, exc):
     detail = " ".join(str(exc).split()) or type(exc).__name__
     msg = f"{fname}: {detail}"
@@ -869,6 +1083,8 @@ def _update_state_ok(
     last_error=None,
     token=None,
     newly_evicted=None,
+    sha256_mismatches=0,
+    size_mismatches=0,
 ):
     target_state = _state_path() if state_path is None else state_path
     if not target_state:
@@ -882,6 +1098,13 @@ def _update_state_ok(
 
     def _mark_ok(prev):
         prev_dict = prev if isinstance(prev, dict) else {}
+        total_sha256 = _safe_counter(prev_dict, "sha256_mismatches") + max(
+            0, int(sha256_mismatches)
+        )
+        total_size = _safe_counter(prev_dict, "size_mismatches") + max(
+            0, int(size_mismatches)
+        )
+        total_manifest_err = _safe_counter(prev_dict, "manifest_errors")
         valid, verified_prior, reason = verify_eviction_signature(prev, tok)
         if not valid:
             LOGGER.warning(
@@ -906,6 +1129,9 @@ def _update_state_ok(
                     if (errors > 0 and last_error)
                     else tamper_error
                 ),
+                "sha256_mismatches": total_sha256,
+                "size_mismatches": total_size,
+                "manifest_errors": total_manifest_err,
                 "eviction_sig_tampered": True,
                 "eviction_sig_error": reason,
             }
@@ -923,6 +1149,9 @@ def _update_state_ok(
             "files": len(_ring_files(out_dir=out_dir)),
             "evicted": bounded_evicted,
             "errors": errors,
+            "sha256_mismatches": total_sha256,
+            "size_mismatches": total_size,
+            "manifest_errors": total_manifest_err,
         }
         if errors > 0 and last_error:
             state["last_error"] = last_error[:MAX_ERROR_LEN]
@@ -958,8 +1187,21 @@ def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
 
     os.makedirs(target_out, exist_ok=True)
     sweep_orphan_parts(target_out)
-    files = listing(token=tok, base=base)
-    if files is None:
+    try:
+        manifest_entries = fetch_manifest(token=tok, base=base)
+    except ManifestError as exc:
+        err_msg = _format_last_error(MANIFEST_PATH, exc)
+        LOGGER.warning("Invalid manifest from capture endpoint: %s", exc)
+        _update_state_manifest_error(
+            error_msg=err_msg,
+            state_path=target_state,
+            out_dir=target_out,
+            token=tok,
+        )
+        _last_sync_status = "manifest_error"
+        return "manifest_error"
+
+    if manifest_entries is None:
         _update_state_channel_down(
             state_path=target_state, out_dir=target_out, token=tok
         )
@@ -973,11 +1215,16 @@ def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
     got = 0
     attempts = 0
     errors = 0
+    sha256_mismatches = 0
+    size_mismatches = 0
     last_error = None
 
-    for fname in files:
+    for entry in manifest_entries:
         if attempts >= MAX_FILES_PER_SYNC:
             break
+        fname = entry["name"]
+        expected_size = entry["size"]
+        expected_sha256 = entry["sha256"]
         if not _is_safe_capture_name(fname):
             continue
         if fname in evicted_set:
@@ -997,7 +1244,15 @@ def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
             continue
         attempts += 1
         try:
-            written = _download_file(fname, tmp, tok, effective_max, base=base)
+            written = _download_file(
+                fname,
+                tmp,
+                tok,
+                effective_max,
+                base=base,
+                expected_size=expected_size,
+                expected_sha256=expected_sha256,
+            )
             if not validate_capture_file(tmp, fname):
                 raise ValueError(f"Invalid capture framing for {fname}")
             newly_evicted = []
@@ -1018,6 +1273,10 @@ def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
             got += 1
         except Exception as exc:
             errors += 1
+            if isinstance(exc, HashMismatchError):
+                sha256_mismatches += 1
+            elif isinstance(exc, SizeMismatchError):
+                size_mismatches += 1
             last_error = _format_last_error(fname, exc)
             LOGGER.warning("Failed to pull capture %s: %s", fname, exc)
             try:
@@ -1037,6 +1296,8 @@ def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
         errors=errors,
         last_error=last_error,
         token=tok,
+        sha256_mismatches=sha256_mismatches,
+        size_mismatches=size_mismatches,
     )
     if isinstance(written_state, dict) and isinstance(written_state.get("status"), str):
         _last_sync_status = written_state["status"]
