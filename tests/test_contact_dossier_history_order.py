@@ -151,6 +151,25 @@ class TestContactApiHistoryOrder(unittest.TestCase):
         single_data = self._get_json(f"/api/contact?key={key}")
         self.assertEqual(single_data["hist"], [[ts, -62.0]])
 
+    def test_contact_api_filters_null_non_numeric_and_non_finite_rssi_rows(self):
+        key = "w:aa:bb:cc:dd:ee:99"
+        now = int(time.time())
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)", (key, float(now - 300), -88.0))
+        conn.execute("INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)", (key, float(now - 240), None))
+        conn.execute("INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)", (key, None, -70.0))
+        conn.execute("INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)", (key, float(now - 180), "bad"))
+        conn.execute("INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)", (key, float(now - 120), float("inf")))
+        conn.execute("INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)", (key, float(now - 90), -float("inf")))
+        conn.execute("INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)", (key, float("inf"), -65.0))
+        conn.execute("INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)", (key, float(now - 60), -74.0))
+        conn.commit()
+        conn.close()
+
+        data = self._get_json(f"/api/contact?key={key}")
+        self.assertEqual(data["hist"], [[now - 300, -88.0], [now - 60, -74.0]])
+        json.dumps(data, allow_nan=False)
+
     def test_contact_api_lte_lookup_facts_sib1_overlay_history_and_query_hists(self):
         now = int(time.time())
         conn = sqlite3.connect(self.db_path)
