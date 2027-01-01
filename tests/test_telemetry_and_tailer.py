@@ -68,7 +68,7 @@ def _fresh_gnss_scan(path):
     return d
 
 
-def _fresh_alerts_export(alerts_path, acks_path):
+def _fresh_alerts_export(alerts_path, acks_path, watchdog_path=None):
     acks = {}
     if os.path.exists(acks_path):
         with open(acks_path, "r", encoding="utf-8") as f:
@@ -81,9 +81,32 @@ def _fresh_alerts_export(alerts_path, acks_path):
                 if not s:
                     continue
                 try:
-                    alerts.append(json.loads(s))
+                    rec = json.loads(s)
+                    if isinstance(rec, dict) and not rec.get("source"):
+                        rec["source"] = "talk_ptt"
+                    alerts.append(rec)
                 except Exception:
                     continue
+    if watchdog_path and os.path.exists(watchdog_path):
+        try:
+            with open(watchdog_path, "r", encoding="utf-8") as f:
+                wd_data = json.loads(f.read())
+            if isinstance(wd_data, dict) and isinstance(wd_data.get("alerts"), list):
+                for item in wd_data["alerts"]:
+                    if not isinstance(item, dict):
+                        continue
+                    rec = {
+                        k: v
+                        for k, v in item.items()
+                        if not (isinstance(k, str) and k.startswith("_"))
+                    }
+                    rec["source"] = "watchdog"
+                    ts_val = "" if rec.get("ts") is None else rec.get("ts")
+                    rule_val = "" if rec.get("rule") is None else rec.get("rule")
+                    rec["ack_id"] = f"{ts_val}|{rule_val}"
+                    alerts.append(rec)
+        except Exception:
+            pass
     out = {"alerts": alerts, "acks": acks}
     out["sha256"] = hashlib.sha256(json.dumps(out, sort_keys=True).encode()).hexdigest()
     return out
@@ -102,6 +125,9 @@ class TestTelemetryAndTailer(unittest.TestCase):
         self.ring_manifest_path = os.path.join(self.tmpdir, "ring_manifest.txt")
         self.talk_dir = os.path.join(self.tmpdir, "talk")
         os.makedirs(self.talk_dir, exist_ok=True)
+        self.sent_dir = os.path.join(self.tmpdir, "edge-core")
+        os.makedirs(self.sent_dir, exist_ok=True)
+        self.watchdog_path = os.path.join(self.sent_dir, "watchdog_state.json")
         self.estate_mac_path = os.path.join(self.tmpdir, "estate_mac.json")
 
         self.token = "test-perf-token-0123456789abcdef0123456789"
@@ -118,6 +144,7 @@ class TestTelemetryAndTailer(unittest.TestCase):
             "ACKS_FILE": deck_server.ACKS_FILE,
             "RING_MANIFEST": deck_server.RING_MANIFEST,
             "TALK_DIR": deck_server.TALK_DIR,
+            "SENT": deck_server.SENT,
             "ESTATE_MAC_FILE": deck_server.ESTATE_MAC_FILE,
             "AUTH_TOKEN": deck_server.AUTH_TOKEN,
             "DECK_TOKEN_FILE": deck_server.DECK_TOKEN_FILE,
@@ -140,6 +167,7 @@ class TestTelemetryAndTailer(unittest.TestCase):
         deck_server.ACKS_FILE = self.acks_path
         deck_server.RING_MANIFEST = self.ring_manifest_path
         deck_server.TALK_DIR = self.talk_dir
+        deck_server.SENT = self.sent_dir
         deck_server.ESTATE_MAC_FILE = self.estate_mac_path
         deck_server.AUTH_TOKEN = self.token
         deck_server.DECK_TOKEN_FILE = self.token_file
@@ -1534,6 +1562,193 @@ class TestTelemetryAndTailer(unittest.TestCase):
             self.assertEqual(len(dumpsys_calls), 3)
             self.assertEqual(failed["ips"], [])
             self.assertEqual(failed["wifi"], {})
+
+    def test_watchdog_only_alerts_count_estate_and_export_normalization(self):
+        """Watchdog alerts alone drive alerts_count(), estate(), field_prov(), and normalized alerts_export()."""
+        wd_alerts = [
+            {
+                "ts": "2027-01-01T01:00:00+0000",
+                "sev": "HIGH",
+                "rule": "EVIL_TWIN",
+                "data": "ssid=Corp bssid=aa:bb:cc:dd:ee:01",
+                "_pushed": True,
+                "_internal": "drop-me",
+            },
+            {
+                "ts": "2027-01-01T01:01:00+0000",
+                "sev": "INFO",
+                "rule": "NEW_BSSID",
+                "data": "aa:bb:cc:dd:ee:02",
+                "_pushed": False,
+            },
+            {
+                "ts": "2027-01-01T01:02:00+0000",
+                "sev": "HIGH",
+                "rule": "IMSI_CATCHER",
+                "data": "cell_id=999",
+            },
+        ]
+        with open(self.watchdog_path, "w", encoding="utf-8") as f:
+            json.dump({"ts": "2027-01-01T01:02:00+0000", "alerts": wd_alerts}, f)
+
+        # alerts.jsonl missing -> count is 3
+        self.assertEqual(deck_server.alerts_count(), 3)
+        self.assertEqual(deck_server.estate()["alerts_n"], 3)
+        self.assertEqual(deck_server.field_prov()["alerts_n"], 3)
+
+        # alerts.jsonl empty -> count is still 3
+        with open(self.alerts_path, "w", encoding="utf-8"):
+            pass
+        self.assertEqual(deck_server.alerts_count(), 3)
+        self.assertEqual(deck_server.estate()["alerts_n"], 3)
+
+        exp = deck_server.alerts_export()
+        self.assertEqual(exp, _fresh_alerts_export(self.alerts_path, self.acks_path, self.watchdog_path))
+        self.assertEqual(len(exp["alerts"]), 3)
+        for rec in exp["alerts"]:
+            self.assertEqual(rec["source"], "watchdog")
+            self.assertEqual(rec["ack_id"], f"{rec['ts']}|{rec['rule']}")
+            self.assertNotIn("_pushed", rec)
+            self.assertNotIn("_internal", rec)
+
+    def test_dual_source_alerts_count_and_export_merge(self):
+        """alerts_count() sums alerts.jsonl and watchdog_state.json; alerts_export() merges both with acks."""
+        with open(self.alerts_path, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": 1700000010.0, "type": "talk", "detail": "ptt release"}) + "\n")
+            f.write(json.dumps({"ts": 1700000020.0, "type": "custom", "source": "custom_src"}) + "\n")
+        with open(self.watchdog_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "ts": "2027-01-01T02:00:00+0000",
+                    "alerts": [
+                        {
+                            "ts": "2027-01-01T02:00:00+0000",
+                            "sev": "HIGH",
+                            "rule": "NEW_CELL",
+                            "data": "pci=42",
+                            "_pushed": True,
+                        },
+                        {
+                            "ts": "2027-01-01T02:00:30+0000",
+                            "sev": "INFO",
+                            "rule": "PAGING_SPIKE",
+                            "data": "rate=12/s",
+                            "_pushed": True,
+                        },
+                    ],
+                },
+                f,
+            )
+        with open(self.acks_path, "w", encoding="utf-8") as f:
+            json.dump({"2027-01-01T02:00:00+0000|NEW_CELL": "ACK"}, f)
+
+        self.assertEqual(deck_server.alerts_count(), 4)
+        self.assertEqual(deck_server.estate()["alerts_n"], 4)
+        self.assertEqual(deck_server.field_prov()["alerts_n"], 4)
+
+        exp = deck_server.alerts_export()
+        self.assertEqual(exp, _fresh_alerts_export(self.alerts_path, self.acks_path, self.watchdog_path))
+        self.assertEqual(len(exp["alerts"]), 4)
+        self.assertEqual(exp["alerts"][0]["source"], "talk_ptt")
+        self.assertEqual(exp["alerts"][1]["source"], "custom_src")
+        self.assertEqual(exp["alerts"][2]["source"], "watchdog")
+        self.assertEqual(exp["alerts"][2]["ack_id"], "2027-01-01T02:00:00+0000|NEW_CELL")
+        self.assertNotIn("_pushed", exp["alerts"][2])
+        self.assertEqual(exp["acks"], {"2027-01-01T02:00:00+0000|NEW_CELL": "ACK"})
+
+    def test_watchdog_state_update_invalidates_export_cache_and_reuses_cache_when_unchanged(self):
+        """Updating watchdog_state.json invalidates _ALERTS_EXPORT_CACHE; unchanged file hits stat-sig cache."""
+        with open(self.alerts_path, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": 100.0, "type": "talk"}) + "\n")
+        with open(self.acks_path, "w", encoding="utf-8") as f:
+            json.dump({"a": "ACK"}, f)
+        with open(self.watchdog_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "alerts": [
+                        {"ts": "2027-01-01T03:00:00+0000", "sev": "INFO", "rule": "NEW_BSSID", "data": "1"}
+                    ]
+                },
+                f,
+            )
+
+        exp1 = deck_server.alerts_export()
+        self.assertEqual(exp1, _fresh_alerts_export(self.alerts_path, self.acks_path, self.watchdog_path))
+
+        # Repeated calls without modifying watchdog_state.json must not re-open the file
+        real_open = open
+        wd_opens = []
+
+        def tracked_open(path, *args, **kwargs):
+            if path == self.watchdog_path:
+                wd_opens.append(path)
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch("builtins.open", side_effect=tracked_open):
+            self.assertEqual(deck_server.alerts_count(), 2)
+            exp1_cached = deck_server.alerts_export()
+            self.assertEqual(exp1_cached["sha256"], exp1["sha256"])
+        self.assertEqual(wd_opens, [], "Unchanged watchdog_state.json should be served from stat-sig cache")
+
+        # Atomically replace watchdog_state.json without touching alerts.jsonl or acks.json
+        tmp_wd = self.watchdog_path + ".tmp"
+        with open(tmp_wd, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "alerts": [
+                        {"ts": "2027-01-01T03:00:00+0000", "sev": "INFO", "rule": "NEW_BSSID", "data": "1"},
+                        {"ts": "2027-01-01T03:01:00+0000", "sev": "HIGH", "rule": "EVIL_TWIN", "data": "2"},
+                    ]
+                },
+                f,
+            )
+        os.replace(tmp_wd, self.watchdog_path)
+
+        exp2 = deck_server.alerts_export()
+        self.assertNotEqual(exp2["sha256"], exp1["sha256"])
+        self.assertEqual(exp2, _fresh_alerts_export(self.alerts_path, self.acks_path, self.watchdog_path))
+        self.assertEqual(deck_server.alerts_count(), 3)
+
+        # Removing watchdog_state.json also invalidates cache and reverts to alerts.jsonl only
+        os.unlink(self.watchdog_path)
+        exp3 = deck_server.alerts_export()
+        self.assertNotEqual(exp3["sha256"], exp2["sha256"])
+        self.assertEqual(exp3, _fresh_alerts_export(self.alerts_path, self.acks_path, self.watchdog_path))
+        self.assertEqual(deck_server.alerts_count(), 1)
+
+    def test_missing_or_corrupted_watchdog_state_degrades_gracefully(self):
+        """Missing or malformed watchdog_state.json yields 0 watchdog alerts without raising."""
+        with open(self.alerts_path, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": 10.0, "type": "talk"}) + "\n")
+
+        # 1. Missing watchdog_state.json
+        self.assertEqual(deck_server.alerts_count(), 1)
+        self.assertEqual(deck_server.estate()["alerts_n"], 1)
+        self.assertEqual(deck_server.field_prov()["alerts_n"], 1)
+        self.assertEqual(len(deck_server.alerts_export()["alerts"]), 1)
+
+        # 2. Malformed JSON, non-dict JSON, and non-list alerts field
+        for payload in ("{not-valid-json", "[1, 2, 3]", '{"alerts": "not-a-list"}', '{"alerts": 42}'):
+            tmp_wd = self.watchdog_path + ".tmp"
+            with open(tmp_wd, "w", encoding="utf-8") as f:
+                f.write(payload)
+            os.replace(tmp_wd, self.watchdog_path)
+            self.assertEqual(deck_server.alerts_count(), 1)
+            self.assertEqual(deck_server.estate()["alerts_n"], 1)
+            self.assertEqual(deck_server.field_prov()["alerts_n"], 1)
+            exp = deck_server.alerts_export()
+            self.assertEqual(len(exp["alerts"]), 1)
+            self.assertEqual(exp, _fresh_alerts_export(self.alerts_path, self.acks_path, self.watchdog_path))
+
+        # 3. Mixed valid dict and non-dict entries inside alerts list
+        tmp_wd = self.watchdog_path + ".tmp"
+        with open(tmp_wd, "w", encoding="utf-8") as f:
+            json.dump({"alerts": ["bad", None, 123, {"ts": "2027-01-01T04:00:00+0000", "rule": "OK"}]}, f)
+        os.replace(tmp_wd, self.watchdog_path)
+        self.assertEqual(deck_server.alerts_count(), 2)
+        exp_mixed = deck_server.alerts_export()
+        self.assertEqual(len(exp_mixed["alerts"]), 2)
+        self.assertEqual(exp_mixed["alerts"][1]["ack_id"], "2027-01-01T04:00:00+0000|OK")
 
 
 if __name__ == "__main__":

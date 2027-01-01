@@ -1315,8 +1315,49 @@ _GNSS_TAILER = _JsonlTailer(_gnss_reset, _gnss_line)
 
 
 _ALERTS_STATE = {"line_count": 0, "alerts": []}
-_ALERTS_EXPORT_CACHE = {"version": None, "acks_json": None, "sha256": None}
+_ALERTS_EXPORT_CACHE = {"version": None, "wd_sig": None, "acks_json": None, "sha256": None}
 _ALERTS_EXPORT_LOCK = threading.Lock()
+_WATCHDOG_ALERTS_CACHE = {"key": None, "alerts": []}
+_WATCHDOG_ALERTS_LOCK = threading.Lock()
+
+def _normalize_watchdog_alert(alert):
+    rec = {
+        k: v
+        for k, v in alert.items()
+        if not (isinstance(k, str) and k.startswith("_"))
+    }
+    rec["source"] = "watchdog"
+    ts_val = "" if rec.get("ts") is None else rec.get("ts")
+    rule_val = "" if rec.get("rule") is None else rec.get("rule")
+    rec["ack_id"] = f"{ts_val}|{rule_val}"
+    return rec
+
+def _watchdog_alerts_read():
+    path = f"{SENT}/watchdog_state.json"
+    with _WATCHDOG_ALERTS_LOCK:
+        sig = _stat_sig(path)
+        key = (path, sig)
+        if _WATCHDOG_ALERTS_CACHE["key"] == key:
+            return list(_WATCHDOG_ALERTS_CACHE["alerts"]), key
+        if sig is None:
+            _WATCHDOG_ALERTS_CACHE["key"] = key
+            _WATCHDOG_ALERTS_CACHE["alerts"] = []
+            return [], key
+        normalized = []
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.loads(f.read())
+            if isinstance(data, dict):
+                raw_alerts = data.get("alerts")
+                if isinstance(raw_alerts, list):
+                    for item in raw_alerts:
+                        if isinstance(item, dict):
+                            normalized.append(_normalize_watchdog_alert(item))
+        except Exception:
+            normalized = []
+        _WATCHDOG_ALERTS_CACHE["key"] = key
+        _WATCHDOG_ALERTS_CACHE["alerts"] = normalized
+        return list(normalized), key
 
 def _alerts_reset():
     _ALERTS_STATE["line_count"] = 0
@@ -1353,10 +1394,12 @@ _ACTLOG_TAILER = _JsonlTailer(_actlog_reset, _actlog_line)
 
 
 def alerts_count():
-    return _ALERTS_TAILER.sync(
+    jsonl_n = _ALERTS_TAILER.sync(
         ALERTS_JSONL,
         lambda exists, _ver: _ALERTS_STATE["line_count"] if exists else 0,
     )
+    wd_alerts, _wd_sig = _watchdog_alerts_read()
+    return jsonl_n + len(wd_alerts)
 
 
 def actlog_recent():
@@ -1654,19 +1697,35 @@ def vault_verify(name, expect):
     return {"ok": ok, "sha": h, "name": name}
 
 def alerts_export():
-    alerts, ver = _ALERTS_TAILER.sync(
+    jsonl_alerts, ver = _ALERTS_TAILER.sync(
         ALERTS_JSONL,
         lambda _exists, version: (list(_ALERTS_STATE["alerts"]), version),
     )
+    wd_alerts, wd_sig = _watchdog_alerts_read()
+    alerts = []
+    for a in jsonl_alerts:
+        if isinstance(a, dict):
+            rec = dict(a)
+            if not rec.get("source"):
+                rec["source"] = "talk_ptt"
+            alerts.append(rec)
+        else:
+            alerts.append(a)
+    alerts.extend(dict(a) for a in wd_alerts)
     acks = acks_get()
     acks_json = json.dumps(acks, sort_keys=True)
     out = {"alerts": alerts, "acks": acks}
     with _ALERTS_EXPORT_LOCK:
-        if _ALERTS_EXPORT_CACHE["version"] == ver and _ALERTS_EXPORT_CACHE["acks_json"] == acks_json:
+        if (
+            _ALERTS_EXPORT_CACHE["version"] == ver
+            and _ALERTS_EXPORT_CACHE["wd_sig"] == wd_sig
+            and _ALERTS_EXPORT_CACHE["acks_json"] == acks_json
+        ):
             sha = _ALERTS_EXPORT_CACHE["sha256"]
         else:
             sha = hashlib.sha256(json.dumps(out, sort_keys=True).encode()).hexdigest()
             _ALERTS_EXPORT_CACHE["version"] = ver
+            _ALERTS_EXPORT_CACHE["wd_sig"] = wd_sig
             _ALERTS_EXPORT_CACHE["acks_json"] = acks_json
             _ALERTS_EXPORT_CACHE["sha256"] = sha
     out["sha256"] = sha
