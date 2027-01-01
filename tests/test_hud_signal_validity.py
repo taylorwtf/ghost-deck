@@ -219,9 +219,9 @@ class TestHudSignalValidityBrowser(unittest.TestCase):
                 }""",
                 payload,
             )
-            # Wait for drawOpRig's 15-frame bio update to run
+            # Wait for drawOpRig's bio update to reflect the 2 valid-signal contacts
             page.wait_for_function(
-                "() => { var s = document.getElementById('opState'); return s && s.textContent === 'TRACKING 6'; }",
+                "() => { var s = document.getElementById('opState'); return s && s.textContent === 'TRACKING 2'; }",
                 timeout=5000,
             )
 
@@ -313,7 +313,7 @@ class TestHudSignalValidityBrowser(unittest.TestCase):
                 payload,
             )
             page.wait_for_function(
-                "() => { var s = document.getElementById('opState'); return s && s.textContent === 'TRACKING 2'; }",
+                "() => { var s = document.getElementById('opState'); var p = document.getElementById('opPeak'); return s && s.textContent === 'STANDBY' && p && p.textContent === '-- dBm'; }",
                 timeout=5000,
             )
 
