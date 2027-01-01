@@ -35,10 +35,16 @@ from deck.lab.chronometer import (
     STATE_STANDBY_OPT_IN_DISABLED,
 )
 from deck.lab.chronometer.capabilities import (
+    ADJ_MICRO,
+    ADJ_OFFSET,
     ADJ_OFFSET_SINGLESHOT,
     ADJ_OFFSET_SS_READ,
+    ADJ_STATUS,
+    ADJ_TIMECONST,
     MAX_PROC_STATUS_BYTES,
     RTC_TIME_STRUCT_FMT,
+    STA_PLL,
+    STA_UNSYNC,
     decode_rtc_time_bytes,
     parse_proc_status_capabilities,
     probe_adjtimex,
@@ -48,7 +54,12 @@ from deck.lab.chronometer.capabilities import (
     read_rtc_time,
     run_capability_probe,
 )
-from deck.lab.chronometer.discipline import ClockDiscipliner
+from deck.lab.chronometer.discipline import (
+    ClockDiscipliner,
+    DEFAULT_PLL_TIME_CONST_GNSS,
+    DEFAULT_PLL_TIME_CONST_SECONDARY,
+    PLL_MODES,
+)
 from deck.lab.chronometer.io_utils import (
     DEFAULT_MAX_JSON_READ_BYTES,
     acquire_exclusive_lock,
@@ -166,13 +177,18 @@ class _FakeLibc:
         err: int = 0,
         ss_read_rc: int | None = None,
         ss_read_err: int = 0,
+        freq: int = 0,
+        status: int = 0,
     ) -> None:
         self.rc = rc
         self.err = err
         self.ss_read_rc = ss_read_rc
         self.ss_read_err = ss_read_err
+        self.freq = int(freq)
+        self.status = int(status)
         self.remaining_offset_us: int = 0
         self.calls: list[tuple[str, int, int]] = []
+        self.call_details: list[dict[str, Any]] = []
 
     def advance_slew(self, elapsed_s: float, rate_ppm: float = 500.0) -> int:
         """Advance simulated kernel singleshot slew by ``elapsed_s`` at ``rate_ppm``.
@@ -193,6 +209,15 @@ class _FakeLibc:
     def _handle_call(self, fn_name: str, tx: Any) -> int:
         modes = int(tx.modes)
         self.calls.append((fn_name, modes, int(tx.offset)))
+        self.call_details.append(
+            {
+                "fn": fn_name,
+                "modes": modes,
+                "offset": int(tx.offset),
+                "status": int(tx.status),
+                "constant": int(tx.constant),
+            }
+        )
         if modes == ADJ_OFFSET_SS_READ:
             rc = self.rc if self.ss_read_rc is None else self.ss_read_rc
             err = self.err if self.ss_read_rc is None else self.ss_read_err
@@ -201,7 +226,8 @@ class _FakeLibc:
             else:
                 tx.offset = int(self.remaining_offset_us)
                 tx.tick = 10000
-                tx.freq = 0
+                tx.freq = int(self.freq)
+                tx.status = int(self.status)
             return rc
 
         if self.rc < 0:
@@ -209,8 +235,14 @@ class _FakeLibc:
         else:
             if modes == ADJ_OFFSET_SINGLESHOT:
                 self.remaining_offset_us = int(tx.offset)
+            elif (modes & ADJ_OFFSET) and (modes & ADJ_STATUS) and (int(tx.status) & STA_PLL):
+                self.remaining_offset_us = int(tx.offset)
+                self.status = int(tx.status)
+            elif modes == ADJ_STATUS:
+                self.status = int(tx.status)
             tx.tick = 10000
-            tx.freq = 0
+            tx.freq = int(self.freq)
+            tx.status = int(self.status)
         return self.rc
 
     def adjtimex(self, tx_ptr: Any) -> int:
@@ -1048,20 +1080,34 @@ class TestChronometerLab(unittest.TestCase):
             "clock_adjtime": {"supported": True},
             "adjtimex": {"supported": True},
         }
-        libc_ok = _FakeLibc(rc=0)
-        d = ClockDiscipliner(apply_enabled=True, capabilities=caps_ok, libc=libc_ok)
+        mono_now = [1000.0]
+        libc_ok = _FakeLibc(rc=0, freq=65536)
+        d = ClockDiscipliner(
+            apply_enabled=True,
+            capabilities=caps_ok,
+            libc=libc_ok,
+            monotonic_fn=lambda: mono_now[0],
+        )
 
-        # First poll applies ADJ_OFFSET_SINGLESHOT (0x8001) with clamped offset
+        # First poll applies persistent kernel PLL mode with STA_PLL and clamped offset
         st1 = d.apply(gnss_sample)
         self.assertEqual(st1["mode"], "slew")
         self.assertEqual(st1["applied_count"], 1)
         self.assertEqual(st1["last_action"], "slew_clock_adjtime")
         self.assertEqual(st1["last_slew_us"], 500_000)
+        self.assertTrue(st1["pll_armed"])
+        self.assertEqual(st1["freq"], 65536)
+        self.assertEqual(st1["status"], STA_PLL)
         self.assertEqual(
             libc_ok.calls,
-            [("clock_adjtime", ADJ_OFFSET_SINGLESHOT, 500_000)],
+            [("clock_adjtime", PLL_MODES, 500_000)],
         )
-        self.assertEqual(ADJ_OFFSET_SINGLESHOT, 0x8001)
+        self.assertEqual(
+            PLL_MODES,
+            ADJ_OFFSET | ADJ_MICRO | ADJ_STATUS | ADJ_TIMECONST,
+        )
+        self.assertEqual(libc_ok.call_details[0]["status"], STA_PLL)
+        self.assertEqual(libc_ok.call_details[0]["constant"], DEFAULT_PLL_TIME_CONST_GNSS)
 
         # Repeated polls with identical GNSS sample do not re-invoke slew syscall
         # (only read-only ADJ_OFFSET_SS_READ progress queries are issued)
@@ -1073,13 +1119,14 @@ class TestChronometerLab(unittest.TestCase):
         self.assertEqual(st2["remaining_slew_us"], 500_000)
         self.assertEqual(st3["last_action"], "duplicate_sample_noop")
         self.assertEqual(st3["applied_count"], 1)
-        slew_calls = [c for c in libc_ok.calls if c[1] == ADJ_OFFSET_SINGLESHOT]
+        slew_calls = [c for c in libc_ok.calls if c[1] == PLL_MODES]
         read_calls = [c for c in libc_ok.calls if c[1] == ADJ_OFFSET_SS_READ]
         self.assertEqual(len(slew_calls), 1)
         self.assertEqual(len(read_calls), 2)
         self.assertEqual(ADJ_OFFSET_SS_READ, 0xA001)
 
-        # New GNSS sample invokes syscall once with negative clamped slew
+        # New GNSS sample after min_update_interval_s invokes syscall once with negative clamped slew
+        mono_now[0] += 20.0
         gnss_sample_2 = TimeSample(
             source="gnss_status",
             state=STATE_LIVE_GNSS,
@@ -1095,14 +1142,14 @@ class TestChronometerLab(unittest.TestCase):
         self.assertEqual(st4["last_slew_us"], -200_000)
         self.assertEqual(st4["absorbed_slew_us"], 0)
         self.assertEqual(st4["remaining_slew_us"], -200_000)
-        slew_calls = [c for c in libc_ok.calls if c[1] == ADJ_OFFSET_SINGLESHOT]
+        slew_calls = [c for c in libc_ok.calls if c[1] == PLL_MODES]
         self.assertEqual(len(slew_calls), 2)
         self.assertEqual(
             slew_calls[1],
-            ("clock_adjtime", ADJ_OFFSET_SINGLESHOT, -200_000),
+            ("clock_adjtime", PLL_MODES, -200_000),
         )
 
-        # Modem qc_offset NEVER triggers kernel slews even with apply_enabled=True & can_discipline=True
+        # Modem qc_offset NEVER triggers kernel slews by default even with apply_enabled=True & can_discipline=True
         modem_1 = TimeSample(
             source="modem_qc",
             state=STATE_LIVE_MODEM_QC,
@@ -1134,7 +1181,7 @@ class TestChronometerLab(unittest.TestCase):
             },
         )
         slew_calls_before_modem = len(
-            [c for c in libc_ok.calls if c[1] == ADJ_OFFSET_SINGLESHOT]
+            [c for c in libc_ok.calls if c[1] == PLL_MODES]
         )
         st5 = d.apply(modem_1)
         self.assertEqual(st5["last_action"], "readonly_untrusted_source")
@@ -1144,7 +1191,7 @@ class TestChronometerLab(unittest.TestCase):
         self.assertEqual(st5["absorbed_slew_us"], 0)
         self.assertEqual(st5["remaining_slew_us"], -200_000)
         self.assertEqual(
-            len([c for c in libc_ok.calls if c[1] == ADJ_OFFSET_SINGLESHOT]),
+            len([c for c in libc_ok.calls if c[1] == PLL_MODES]),
             slew_calls_before_modem,
         )
 
@@ -1156,7 +1203,7 @@ class TestChronometerLab(unittest.TestCase):
         self.assertEqual(st6["absorbed_slew_us"], 0)
         self.assertEqual(st6["remaining_slew_us"], -200_000)
         self.assertEqual(
-            len([c for c in libc_ok.calls if c[1] == ADJ_OFFSET_SINGLESHOT]),
+            len([c for c in libc_ok.calls if c[1] == PLL_MODES]),
             slew_calls_before_modem,
         )
 
@@ -3979,6 +4026,172 @@ class TestChronometerLab(unittest.TestCase):
             self.assertFalse(res_missing["ok"])
             self.assertEqual(res_missing["errno"], errno.ENOENT)
             self.assertEqual(res_missing["errno_name"], "ENOENT")
+
+    def test_clock_discipline_pll_constants_rate_limit_and_source_timeconst(self) -> None:
+        self.assertEqual(STA_PLL, 0x0001)
+        self.assertEqual(STA_UNSYNC, 0x0040)
+        self.assertEqual(ADJ_TIMECONST, 0x0020)
+        self.assertEqual(PLL_MODES, ADJ_OFFSET | ADJ_MICRO | ADJ_STATUS | ADJ_TIMECONST)
+        self.assertLess(DEFAULT_PLL_TIME_CONST_GNSS, DEFAULT_PLL_TIME_CONST_SECONDARY)
+
+        caps_ok = {
+            "can_discipline": True,
+            "clock_adjtime": {"supported": True},
+            "adjtimex": {"supported": True},
+        }
+        mono_now = [1000.0]
+        libc_ok = _FakeLibc(rc=0, freq=131072)
+        d = ClockDiscipliner(
+            apply_enabled=True,
+            capabilities=caps_ok,
+            libc=libc_ok,
+            monotonic_fn=lambda: mono_now[0],
+            min_update_interval_s=16.0,
+            secondary_min_update_interval_s=32.0,
+            allow_secondary_discipline=True,
+        )
+
+        # 1. Fresh Stratum 1 GNSS sample arms STA_PLL with GNSS time constant
+        gnss_1 = TimeSample(
+            source="gnss_status",
+            state=STATE_LIVE_GNSS,
+            stratum=1,
+            ref_id="GNSS",
+            ref_epoch=1766061300.12,
+            local_ts=1766061300.0,
+            offset_s=0.12,
+            utc_time="2026-12-18T12:35:00.120000Z",
+        )
+        st1 = d.apply(gnss_1)
+        self.assertEqual(st1["mode"], "slew")
+        self.assertEqual(st1["applied_count"], 1)
+        self.assertTrue(st1["pll_armed"])
+        self.assertEqual(st1["time_constant"], DEFAULT_PLL_TIME_CONST_GNSS)
+        self.assertEqual(st1["freq"], 131072)
+        self.assertEqual(st1["status"], STA_PLL)
+        self.assertEqual(len(libc_ok.call_details), 1)
+        self.assertEqual(libc_ok.call_details[0]["modes"], PLL_MODES)
+        self.assertEqual(libc_ok.call_details[0]["status"], STA_PLL)
+        self.assertEqual(libc_ok.call_details[0]["offset"], 120_000)
+        self.assertEqual(libc_ok.call_details[0]["constant"], DEFAULT_PLL_TIME_CONST_GNSS)
+
+        # 2. Distinct GNSS sample arriving before min_update_interval_s is rate-limited
+        mono_now[0] += 5.0
+        gnss_2 = TimeSample(
+            source="gnss_status",
+            state=STATE_LIVE_GNSS,
+            stratum=1,
+            ref_id="GNSS",
+            ref_epoch=1766061305.08,
+            local_ts=1766061305.0,
+            offset_s=0.08,
+            utc_time="2026-12-18T12:35:05.080000Z",
+        )
+        st2 = d.apply(gnss_2)
+        self.assertEqual(st2["last_action"], "rate_limited_noop")
+        self.assertEqual(st2["applied_count"], 1)
+        self.assertEqual(st2["last_slew_us"], 0)
+        pll_calls = [c for c in libc_ok.call_details if c["modes"] == PLL_MODES]
+        self.assertEqual(len(pll_calls), 1)
+
+        # 3. Secondary modem_qc sample (when enabled) requires longer spacing and uses higher tx.constant
+        mono_now[0] += 15.0  # 20s since gnss_1 -> < secondary_min_update_interval_s=32s
+        modem_1 = TimeSample(
+            source="modem_qc",
+            state=STATE_LIVE_MODEM_QC,
+            stratum=MODEM_QC_STRATUM,
+            ref_id="LTE",
+            ref_epoch=1766061320.2,
+            local_ts=1766061320.0,
+            offset_s=0.2,
+            utc_time="2026-12-18T12:35:20.200000Z",
+            metadata={"qc_offset_ts": 1766061319.0, "qc_timescale": "utc"},
+        )
+        st3 = d.apply(modem_1)
+        self.assertEqual(st3["last_action"], "rate_limited_noop")
+        self.assertEqual(st3["applied_count"], 1)
+
+        mono_now[0] += 15.0  # 35s since gnss_1 -> >= 32s
+        libc_ok.freq = 98304
+        st4 = d.apply(modem_1)
+        self.assertEqual(st4["applied_count"], 2)
+        self.assertEqual(st4["time_constant"], DEFAULT_PLL_TIME_CONST_SECONDARY)
+        self.assertEqual(st4["freq"], 98304)
+        self.assertEqual(st4["status"], STA_PLL)
+        pll_calls = [c for c in libc_ok.call_details if c["modes"] == PLL_MODES]
+        self.assertEqual(len(pll_calls), 2)
+        self.assertEqual(pll_calls[1]["status"], STA_PLL)
+        self.assertEqual(pll_calls[1]["constant"], DEFAULT_PLL_TIME_CONST_SECONDARY)
+        self.assertEqual(pll_calls[1]["offset"], 200_000)
+
+    def test_clock_discipline_disarm_on_standby_shutdown_and_readonly_skip(self) -> None:
+        caps_ok = {
+            "can_discipline": True,
+            "clock_adjtime": {"supported": True},
+            "adjtimex": {"supported": True},
+        }
+        gnss_sample = TimeSample(
+            source="gnss_status",
+            state=STATE_LIVE_GNSS,
+            stratum=1,
+            ref_id="GNSS",
+            ref_epoch=1766061300.1,
+            local_ts=1766061300.0,
+            offset_s=0.1,
+            utc_time="2026-12-18T12:35:00.100000Z",
+        )
+
+        # 1. STANDBY transition disarms STA_PLL and sets STA_UNSYNC once (no spam on repeat)
+        libc_ok = _FakeLibc(rc=0, freq=32768)
+        d = ClockDiscipliner(apply_enabled=True, capabilities=caps_ok, libc=libc_ok)
+        st_live = d.apply(gnss_sample)
+        self.assertTrue(st_live["pll_armed"])
+        self.assertEqual(st_live["disarm_count"], 0)
+
+        st_standby_1 = d.apply(None)
+        self.assertFalse(st_standby_1["pll_armed"])
+        self.assertEqual(st_standby_1["disarm_count"], 1)
+        self.assertEqual(st_standby_1["status"], STA_UNSYNC)
+        self.assertEqual(st_standby_1["status"] & STA_PLL, 0)
+        disarm_calls = [c for c in libc_ok.call_details if c["modes"] == ADJ_STATUS]
+        self.assertEqual(len(disarm_calls), 1)
+        self.assertEqual(disarm_calls[0]["status"], STA_UNSYNC)
+
+        st_standby_2 = d.apply(None)
+        self.assertEqual(st_standby_2["disarm_count"], 1)
+        disarm_calls = [c for c in libc_ok.call_details if c["modes"] == ADJ_STATUS]
+        self.assertEqual(len(disarm_calls), 1)
+
+        # 2. disarm() skips syscalls when read-only or eperm_latched
+        libc_ro = _FakeLibc(rc=0)
+        d_ro = ClockDiscipliner(apply_enabled=False, capabilities=caps_ok, libc=libc_ro)
+        d_ro.disarm(force=True)
+        self.assertEqual(len(libc_ro.call_details), 0)
+
+        libc_eperm = _FakeLibc(rc=-1, err=errno.EPERM)
+        d_eperm = ClockDiscipliner(apply_enabled=True, capabilities=caps_ok, libc=libc_eperm)
+        d_eperm.apply(gnss_sample)
+        self.assertTrue(d_eperm.eperm_latched)
+        calls_after_eperm = len(libc_eperm.call_details)
+        d_eperm.disarm(force=True)
+        self.assertEqual(len(libc_eperm.call_details), calls_after_eperm)
+
+        # 3. run_chronometer calls discipliner.disarm() inside its finally block on shutdown
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "out"
+            disarm_spy = mock.Mock(wraps=ClockDiscipliner.disarm)
+            with mock.patch.object(ClockDiscipliner, "disarm", autospec=True, side_effect=disarm_spy) as patched_disarm:
+                run_chronometer(
+                    out_dir=out_dir,
+                    gnss_status_path=root / "missing_gnss.json",
+                    gnss_jsonl_path=root / "missing_gnss.jsonl",
+                    decode_state_path=root / "missing_decode.json",
+                    rtc_path=root / "missing_rtc0",
+                    env={ENV_OPT_IN: "1"},
+                    max_iterations=1,
+                )
+                self.assertGreaterEqual(patched_disarm.call_count, 1)
 
 
 if __name__ == "__main__":
