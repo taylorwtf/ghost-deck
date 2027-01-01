@@ -168,7 +168,10 @@ def decode_luma_grid_payload(
                 for val in row:
                     if isinstance(val, bool) or not isinstance(val, (int, float)):
                         return None
-                    fval = float(val)
+                    try:
+                        fval = float(val)
+                    except (OverflowError, ValueError, TypeError):
+                        return None
                     if not math.isfinite(fval) or not (0.0 <= fval <= 255.0):
                         return None
                     flat.append(fval)
@@ -178,7 +181,10 @@ def decode_luma_grid_payload(
             for val in payload:
                 if isinstance(val, bool) or not isinstance(val, (int, float)):
                     return None
-                fval = float(val)
+                try:
+                    fval = float(val)
+                except (OverflowError, ValueError, TypeError):
+                    return None
                 if not math.isfinite(fval) or not (0.0 <= fval <= 255.0):
                     return None
                 flat.append(fval)
