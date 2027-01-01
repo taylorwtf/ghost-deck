@@ -125,8 +125,18 @@ def read_zram_stats(sys_root: str = "/sys") -> Optional[Dict[str, Any]]:
     }
 
 
+def _parse_binary_flag(raw: Optional[str]) -> Optional[int]:
+    """Parse a sysfs 0/1 flag without fabricating values."""
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    if stripped in ("0", "1"):
+        return int(stripped)
+    return None
+
+
 def read_battery_telemetry(sys_root: str = "/sys") -> Dict[str, Any]:
-    """Read real battery telemetry and compute ``mW`` using ``deck/deck_server.py:L336-L341``."""
+    """Read real battery telemetry and compute ``mW`` and ``temp_c``."""
     bat_dir = os.path.join(sys_root, "class", "power_supply", "battery")
     data: Dict[str, Any] = {
         k: safe_read_text(os.path.join(bat_dir, k))
@@ -145,6 +155,26 @@ def read_battery_telemetry(sys_root: str = "/sys") -> Dict[str, Any]:
         if parsed_capacity is not None and 0 <= parsed_capacity <= 100
         else None
     )
+    try:
+        raw_temp = data["temp"]
+        data["temp_c"] = round(int(raw_temp) / 10.0, 1) if raw_temp is not None else None
+    except (TypeError, ValueError):
+        data["temp_c"] = None
+    return data
+
+
+def read_usb_telemetry(sys_root: str = "/sys") -> Dict[str, Any]:
+    """Read real USB power_supply telemetry without fabricating missing values."""
+    usb_dir = os.path.join(sys_root, "class", "power_supply", "usb")
+    data: Dict[str, Any] = {
+        attr: safe_read_text(os.path.join(usb_dir, attr))
+        for attr in USB_TELEMETRY_ATTRS
+    }
+    usb_online = _parse_binary_flag(data.get("online"))
+    usb_present = _parse_binary_flag(data.get("present"))
+    data["usb_online"] = usb_online
+    data["usb_present"] = usb_present
+    data["disconnected"] = usb_online == 0 and usb_present == 0
     return data
 
 
@@ -315,6 +345,7 @@ def sample_telemetry(sys_root: str = "/sys") -> Dict[str, Any]:
     """
     ts = time.time()
     bat = read_battery_telemetry(sys_root=sys_root)
+    usb = read_usb_telemetry(sys_root=sys_root)
     thermals = read_thermal_zones(sys_root=sys_root)
     zram = read_zram_stats(sys_root=sys_root)
     max_temp_c = max((z["c"] for z in thermals), default=None)
@@ -343,6 +374,7 @@ def sample_telemetry(sys_root: str = "/sys") -> Dict[str, Any]:
         "ts": round(ts, 3),
         "utc": utc_iso(ts),
         "battery": bat,
+        "usb": usb,
         "mW": bat["mW"],
         "thermal_zones": thermals,
         "max_temp_c": max_temp_c,

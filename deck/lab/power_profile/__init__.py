@@ -56,6 +56,7 @@ DEFAULT_BENCHMARK_LOG_PATH = os.path.join(DEFAULT_OUT_DIR, "baseline_benchmark.j
 DEFAULT_SNAPSHOT_PATH = os.path.join(DEFAULT_OUT_DIR, "baseline_snapshot.json")
 DEFAULT_PROFILE_LOG_PATH = os.path.join(DEFAULT_OUT_DIR, "profile_session.jsonl")
 DEFAULT_GUARD_LOG_PATH = os.path.join(DEFAULT_OUT_DIR, "battery_guard.jsonl")
+DEFAULT_SOAK_REPORT_PATH = os.path.join(DEFAULT_OUT_DIR, "latest_soak.json")
 DEFAULT_GUARD_STATE_PATH = "/var/log/sentinel/guard.state"
 
 # Target sysfs attribute groups
@@ -118,7 +119,10 @@ PROFILES = ("recon_low_heat", "balanced", "burst")
 
 DEFAULT_LOW_PCT = 40
 DEFAULT_HIGH_PCT = 80
+DEFAULT_MAX_TEMP_C = 45.0
+DEFAULT_RESUME_TEMP_C = 40.0
 DEFAULT_DEADMAN_SECONDS = 300.0
+RSS_BUDGET_MB = 350.0
 
 UNVERIFIED_HARDWARE_ASSUMPTIONS = (
     "Writable PMIC charging attributes (charging_enabled, input_suspend, "
