@@ -2122,6 +2122,304 @@ class TestStandaloneDiagProbe(unittest.TestCase):
         self.assertEqual(report["reason"], "STALE_ADB_BRIDGE")
         self.assertIn("manifest missing", report["bridge_freshness"]["error"])
 
+    def _write_proc_net_table(self, name: str, entries):
+        net_dir = os.path.join(self.proc_root, "net")
+        os.makedirs(net_dir, exist_ok=True)
+        header = (
+            "  sl  local_address rem_address   st tx_queue rx_queue "
+            "tr tm->when retrnsmt   uid  timeout inode\n"
+        )
+        rows = [header]
+        for idx, (local_addr, state) in enumerate(entries):
+            remote_addr = (
+                "00000000000000000000000000000000:0000"
+                if name == "tcp6"
+                else "00000000:0000"
+            )
+            rows.append(
+                f"   {idx}: {local_addr} {remote_addr} {state} "
+                "00000000:00000000 00:00000000 00000000     0        0 12345\n"
+            )
+        with open(os.path.join(net_dir, name), "w", encoding="utf-8") as fh:
+            fh.writelines(rows)
+
+    def test_inspect_tcp_listeners_parses_ipv4_and_ipv6_proc_net_tables(self):
+        # Empty proc_root (no net/tcp or net/tcp6) degrades gracefully.
+        empty = probe_mod.inspect_tcp_listeners(43555, proc_root=self.proc_root)
+        self.assertFalse(empty["proc_net_available"])
+        self.assertEqual(empty["listening_addresses"], [])
+        self.assertEqual(empty["non_loopback_listeners"], [])
+        self.assertFalse(empty["loopback_bind_verified"])
+
+        # Loopback-only IPv4 listener on port 43555 (0xAA23); non-LISTEN (01) and other ports ignored.
+        self._write_proc_net_table(
+            "tcp",
+            [
+                ("0100007F:AA23", "0A"),  # 127.0.0.1:43555 LISTEN
+                ("00000000:AA23", "01"),  # 0.0.0.0:43555 ESTABLISHED (ignored)
+                ("00000000:0050", "0A"),  # 0.0.0.0:80 LISTEN (different port)
+            ],
+        )
+        ok_v4 = probe_mod.inspect_tcp_listeners(43555, proc_root=self.proc_root)
+        self.assertTrue(ok_v4["proc_net_available"])
+        self.assertEqual(ok_v4["listening_addresses"], ["127.0.0.1:43555"])
+        self.assertEqual(ok_v4["non_loopback_listeners"], [])
+        self.assertTrue(ok_v4["loopback_bind_verified"])
+
+        # Wildcard 0.0.0.0:43555 and LAN 192.168.1.1:43555 are flagged as non-loopback.
+        self._write_proc_net_table(
+            "tcp",
+            [
+                ("00000000:AA23", "0A"),  # 0.0.0.0:43555
+                ("0101A8C0:AA23", "0A"),  # 192.168.1.1:43555
+            ],
+        )
+        bad_v4 = probe_mod.inspect_tcp_listeners(43555, proc_root=self.proc_root)
+        self.assertEqual(
+            bad_v4["non_loopback_listeners"],
+            ["0.0.0.0:43555", "192.168.1.1:43555"],
+        )
+        self.assertFalse(bad_v4["loopback_bind_verified"])
+
+        # IPv6 loopback (::1) and IPv4-mapped loopback (::ffff:127.0.0.1) are permitted.
+        self._write_proc_net_table("tcp", [])
+        self._write_proc_net_table(
+            "tcp6",
+            [
+                ("00000000000000000000000001000000:AA23", "0A"),  # [::1]:43555
+                ("0000000000000000FFFF00000100007F:AA23", "0A"),  # [::ffff:127.0.0.1]:43555
+            ],
+        )
+        ok_v6 = probe_mod.inspect_tcp_listeners(43555, proc_root=self.proc_root)
+        self.assertEqual(ok_v6["non_loopback_listeners"], [])
+        self.assertTrue(ok_v6["loopback_bind_verified"])
+
+        # IPv6 wildcard (::) and IPv4-mapped wildcard (::ffff:0.0.0.0) are flagged.
+        self._write_proc_net_table(
+            "tcp6",
+            [
+                ("00000000000000000000000000000000:AA23", "0A"),  # [::]:43555
+                ("0000000000000000FFFF000000000000:AA23", "0A"),  # [::ffff:0.0.0.0]:43555
+            ],
+        )
+        bad_v6 = probe_mod.inspect_tcp_listeners(43555, proc_root=self.proc_root)
+        self.assertEqual(
+            bad_v6["non_loopback_listeners"],
+            ["[::]:43555", "[::ffff:0.0.0.0]:43555"],
+        )
+        self.assertFalse(bad_v6["loopback_bind_verified"])
+
+    def test_runtime_bind_check_terminates_bridge_on_non_loopback_proc_net_tcp(self):
+        bridge_pid_file = os.path.join(self.tmpdir, "non_loopback_bridge.pid")
+        qcsuper_canary = os.path.join(self.tmpdir, "qcsuper_should_not_run")
+
+        mock_bridge = os.path.join(self.tmpdir, "mock_non_loopback_bridge.py")
+        with open(mock_bridge, "w", encoding="utf-8") as fh:
+            fh.write(
+                f"#!{sys.executable}\n"
+                "import os, time\n"
+                f"open({bridge_pid_file!r}, 'w').write(str(os.getpid()))\n"
+                "print('Connection to Diag established', flush=True)\n"
+                "time.sleep(60)\n"
+            )
+        os.chmod(mock_bridge, 0o700)
+
+        mock_qcsuper = os.path.join(self.tmpdir, "mock_qcsuper_never.py")
+        with open(mock_qcsuper, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import sys\n"
+                f"open({qcsuper_canary!r}, 'w').write('ran')\n"
+                "sys.exit(0)\n"
+            )
+
+        # Mock /proc/net/tcp showing 0.0.0.0:43555 (00000000:AA23) in LISTEN state.
+        self._write_proc_net_table("tcp", [("00000000:AA23", "0A")])
+
+        cfg = self._base_config(
+            bridge_src=mock_bridge,
+            qcsuper_script=mock_qcsuper,
+            enable_iptables_guard=False,
+            verify_bridge_freshness=False,
+        )
+        runner = probe_mod.StandaloneDiagProbe(cfg, env={probe_mod.ENV_OPT_IN: "1"})
+        code, report = runner.run()
+
+        self.assertEqual(code, 1)
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["reason"], "BRIDGE_NON_LOOPBACK_BIND")
+        self.assertIs(report["exposure_guard"]["loopback_bind_verified"], False)
+        self.assertEqual(
+            report["exposure_guard"]["non_loopback_listeners"],
+            ["0.0.0.0:43555"],
+        )
+        self.assertFalse(
+            os.path.exists(qcsuper_canary),
+            "QCSuper must not run when adb_bridge binds a non-loopback address",
+        )
+        if os.path.exists(bridge_pid_file):
+            with open(bridge_pid_file, "r", encoding="utf-8") as fh:
+                bridge_pid = int(fh.read().strip())
+            self.assertFalse(
+                _pid_alive(bridge_pid),
+                f"adb_bridge PID {bridge_pid} was not terminated after non-loopback bind",
+            )
+
+        with open(self.report_path, "r", encoding="utf-8") as fh:
+            persisted = json.load(fh)
+        self.assertEqual(persisted["reason"], "BRIDGE_NON_LOOPBACK_BIND")
+        lock_fd = probe_mod.acquire_exclusive_lock(self.lockfile)
+        self.assertIsNotNone(lock_fd, "Lockfile was not released after non-loopback bind failure")
+        probe_mod.release_exclusive_lock(lock_fd)
+
+        # Also verify IPv6 wildcard [::]:43555 in /proc/net/tcp6 fails closed.
+        self._write_proc_net_table("tcp", [])
+        self._write_proc_net_table(
+            "tcp6", [("00000000000000000000000000000000:AA23", "0A")]
+        )
+        runner6 = probe_mod.StandaloneDiagProbe(cfg, env={probe_mod.ENV_OPT_IN: "1"})
+        code6, report6 = runner6.run()
+        self.assertEqual(code6, 1)
+        self.assertEqual(report6["status"], "FAIL")
+        self.assertEqual(report6["reason"], "BRIDGE_NON_LOOPBACK_BIND")
+        self.assertEqual(
+            report6["exposure_guard"]["non_loopback_listeners"],
+            ["[::]:43555"],
+        )
+
+    def test_runtime_bind_check_allows_loopback_proc_net_tcp_to_proceed(self):
+        mock_bridge = os.path.join(self.tmpdir, "mock_loopback_bridge.sh")
+        with open(mock_bridge, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\necho 'Connection to Diag established'\nsleep 30\n")
+        os.chmod(mock_bridge, 0o700)
+
+        mock_qcsuper = os.path.join(self.tmpdir, "mock_qcsuper_loopback.py")
+        with open(mock_qcsuper, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import struct, sys\n"
+                "args = sys.argv[1:]\n"
+                "if '--info' in args:\n"
+                "    print('Chipset: MSM8953 Firmware: MPSS.TA.2.3.c1')\n"
+                "    sys.exit(0)\n"
+                "if '--dlf-dump' in args:\n"
+                "    dlf = args[args.index('--dlf-dump') + 1]\n"
+                "    pcap = args[args.index('--pcap-dump') + 1]\n"
+                "    open(pcap, 'wb').write(b'PCAP')\n"
+                "    phy = bytearray(32)\n"
+                "    phy[17] = (-85) & 0xFF\n"
+                "    with open(dlf, 'wb') as df:\n"
+                "        df.write(struct.pack('<HHQ', 16, 0xB0C0, 1) + b'ABCD')\n"
+                "        df.write(struct.pack('<HHQ', 12 + len(phy), 0xB112, 2) + bytes(phy))\n"
+                "    sys.exit(0)\n"
+            )
+
+        # Mock /proc/net/tcp showing 127.0.0.1:43555 (0100007F:AA23) in LISTEN state.
+        self._write_proc_net_table("tcp", [("0100007F:AA23", "0A")])
+
+        cfg = self._base_config(
+            bridge_src=mock_bridge,
+            qcsuper_script=mock_qcsuper,
+            capture_seconds=1.0,
+            enable_iptables_guard=False,
+            verify_bridge_freshness=False,
+        )
+        runner = probe_mod.StandaloneDiagProbe(cfg, env={probe_mod.ENV_OPT_IN: "1"})
+        code, report = runner.run()
+
+        self.assertEqual(code, 0)
+        self.assertEqual(report["status"], "PASS")
+        self.assertEqual(report["reason"], "REAL_SIGNAL_VERIFIED")
+        self.assertIs(report["exposure_guard"]["loopback_bind_verified"], True)
+        self.assertEqual(
+            report["exposure_guard"]["listening_addresses"],
+            ["127.0.0.1:43555"],
+        )
+
+    def test_adb_bridge_makefile_honors_cc_and_android_ndk_home(self):
+        adb_bridge_dir = os.path.join(
+            REPO_ROOT,
+            "deck",
+            "lte",
+            "qcsuper",
+            "src",
+            "qcsuper",
+            "inputs",
+            "adb_bridge",
+        )
+        build_dir = os.path.join(self.tmpdir, "makefile_build")
+        os.makedirs(build_dir, exist_ok=True)
+        shutil.copy2(os.path.join(adb_bridge_dir, "Makefile"), build_dir)
+        shutil.copy2(os.path.join(adb_bridge_dir, "adb_bridge.c"), build_dir)
+
+        args_log = os.path.join(self.tmpdir, "cc_args.txt")
+        stub_cc = os.path.join(self.tmpdir, "stub-clang")
+        with open(stub_cc, "w", encoding="utf-8") as fh:
+            fh.write(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                f"open({args_log!r}, 'w').write(' '.join(sys.argv[1:]))\n"
+                "out_idx = sys.argv.index('-o') + 1\n"
+                "open(sys.argv[out_idx], 'wb').write(b'\\x7fELFstub')\n"
+            )
+        os.chmod(stub_cc, 0o700)
+
+        # 1. Explicit CC override.
+        env_clean = {k: v for k, v in os.environ.items() if k not in ("CC", "ANDROID_NDK_HOME", "ANDROID_NDK_ROOT")}
+        res_cc = subprocess.run(
+            ["make", f"CC={stub_cc}"],
+            cwd=build_dir,
+            env=env_clean,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_cc.returncode, 0, res_cc.stderr)
+        self.assertTrue(os.path.isfile(os.path.join(build_dir, "adb_bridge")))
+        with open(os.path.join(build_dir, "adb_bridge.manifest.json"), "r", encoding="utf-8") as fh:
+            manifest = json.load(fh)
+        self.assertEqual(manifest["bind_address"], "127.0.0.1:43555")
+        self.assertEqual(
+            manifest["source_sha256"],
+            probe_mod._sha256_file(os.path.join(build_dir, "adb_bridge.c")),
+        )
+        self.assertEqual(
+            manifest["binary_sha256"],
+            probe_mod._sha256_file(os.path.join(build_dir, "adb_bridge")),
+        )
+
+        # 2. ANDROID_NDK_HOME lookup.
+        subprocess.run(
+            ["make", "clean"],
+            cwd=build_dir,
+            env=env_clean,
+            capture_output=True,
+            check=True,
+        )
+        fake_ndk = os.path.join(self.tmpdir, "fake_ndk")
+        ndk_bin_dir = os.path.join(
+            fake_ndk, "toolchains", "llvm", "prebuilt", "linux-x86_64", "bin"
+        )
+        os.makedirs(ndk_bin_dir, exist_ok=True)
+        ndk_clang = os.path.join(ndk_bin_dir, "aarch64-linux-android21-clang")
+        shutil.copy2(stub_cc, ndk_clang)
+
+        env_ndk = dict(env_clean)
+        env_ndk["ANDROID_NDK_HOME"] = fake_ndk
+        res_ndk = subprocess.run(
+            ["make"],
+            cwd=build_dir,
+            env=env_ndk,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_ndk.returncode, 0, res_ndk.stderr)
+        self.assertTrue(os.path.isfile(os.path.join(build_dir, "adb_bridge")))
+        with open(args_log, "r", encoding="utf-8") as fh:
+            cc_args = fh.read()
+        self.assertIn("-fPIE", cc_args)
+        self.assertIn("-pie", cc_args)
+        self.assertIn("ADB_BRIDGE_SOURCE_SHA256", cc_args)
+
 
 if __name__ == "__main__":
     unittest.main()

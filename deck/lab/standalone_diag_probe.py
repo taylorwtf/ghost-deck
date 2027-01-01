@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -223,6 +224,7 @@ def _base_report(
             ),
             "ndk_rebuild_cmd": ADB_BRIDGE_NDK_REBUILD_CMD,
             "iptables_guard_active": False,
+            "loopback_bind_verified": False,
         },
         "bridge_freshness": {
             "verified": False,
@@ -298,6 +300,100 @@ def find_diag_conflicts(
             pass
 
     return sorted(set(lte_watch_pids)), sorted(set(diag_holder_pids))
+
+
+_TCP_LISTEN_STATE = "0A"
+
+
+def _parse_proc_net_tcp_address(
+    hex_addr: str,
+    ipv6: bool = False,
+) -> Optional[Tuple[str, bool]]:
+    """Decode a Linux procfs ``net/tcp`` or ``net/tcp6`` local IP address.
+
+    Returns ``(formatted_ip, is_loopback)`` or ``None`` if malformed.
+    """
+    try:
+        if not ipv6:
+            if len(hex_addr) != 8:
+                return None
+            raw = struct.pack("=I", int(hex_addr, 16))
+            addr = ipaddress.IPv4Address(raw)
+            return str(addr), addr.is_loopback
+        if len(hex_addr) != 32:
+            return None
+        words = [int(hex_addr[i : i + 8], 16) for i in range(0, 32, 8)]
+        raw = struct.pack("=4I", *words)
+        addr6 = ipaddress.IPv6Address(raw)
+        is_loopback = addr6.is_loopback or (
+            addr6.ipv4_mapped is not None and addr6.ipv4_mapped.is_loopback
+        )
+        return f"[{addr6}]", is_loopback
+    except ValueError:
+        return None
+
+
+def inspect_tcp_listeners(
+    port: int,
+    proc_root: str = "/proc",
+) -> Dict[str, object]:
+    """Inspect ``proc_root/net/tcp`` and ``proc_root/net/tcp6`` for listeners on ``port``.
+
+    Only ``TCP_LISTEN`` (state ``0A``) entries matching ``port`` are inspected.
+    """
+    listening_addresses: List[str] = []
+    non_loopback_listeners: List[str] = []
+    seen_all: Set[str] = set()
+    seen_non_loopback: Set[str] = set()
+    proc_net_available = False
+
+    for rel_path, is_ipv6 in (("net/tcp", False), ("net/tcp6", True)):
+        table_path = os.path.join(proc_root, rel_path)
+        try:
+            with open(table_path, "r", encoding="utf-8", errors="replace") as fh:
+                lines = fh.readlines()
+            proc_net_available = True
+        except OSError:
+            continue
+
+        for line in lines[1:]:
+            parts = line.split()
+            if len(parts) < 4:
+                continue
+            if parts[3].upper() != _TCP_LISTEN_STATE:
+                continue
+            local_field = parts[1]
+            if ":" not in local_field:
+                continue
+            hex_ip, hex_port = local_field.rsplit(":", 1)
+            try:
+                listen_port = int(hex_port, 16)
+            except ValueError:
+                continue
+            if listen_port != port:
+                continue
+            parsed = _parse_proc_net_tcp_address(hex_ip, ipv6=is_ipv6)
+            if parsed is None:
+                continue
+            addr_str, is_loopback = parsed
+            endpoint = f"{addr_str}:{port}"
+            if endpoint not in seen_all:
+                seen_all.add(endpoint)
+                listening_addresses.append(endpoint)
+            if not is_loopback and endpoint not in seen_non_loopback:
+                seen_non_loopback.add(endpoint)
+                non_loopback_listeners.append(endpoint)
+
+    return {
+        "proc_net_available": proc_net_available,
+        "listening_addresses": listening_addresses,
+        "non_loopback_listeners": non_loopback_listeners,
+        "loopback_bind_verified": (
+            proc_net_available
+            and bool(listening_addresses)
+            and not non_loopback_listeners
+        ),
+    }
 
 
 def _ensure_trusted_staging_dir(dst_dir: str) -> None:
@@ -1251,12 +1347,24 @@ class StandaloneDiagProbe:
                 return False
             if proc.poll() is not None:
                 return False
+            bind_info = inspect_tcp_listeners(
+                self.config.tcp_port,
+                proc_root=self.config.proc_root,
+            )
+            if bind_info["non_loopback_listeners"]:
+                return False
             if ready_event.is_set():
                 return True
             if self._tcp_port_open(self.config.tcp_host, self.config.tcp_port):
                 return True
             time.sleep(0.1)
         if self._stop_event.is_set():
+            return False
+        bind_info = inspect_tcp_listeners(
+            self.config.tcp_port,
+            proc_root=self.config.proc_root,
+        )
+        if bind_info["non_loopback_listeners"]:
             return False
         return ready_event.is_set() or self._tcp_port_open(
             self.config.tcp_host, self.config.tcp_port
@@ -1579,11 +1687,34 @@ class StandaloneDiagProbe:
             )
             self._register_child(bridge_proc)
 
-            if not self._wait_for_bridge_ready(bridge_proc):
+            bridge_ready = self._wait_for_bridge_ready(bridge_proc)
+            bind_check = inspect_tcp_listeners(
+                self.config.tcp_port,
+                proc_root=self.config.proc_root,
+            )
+            if bind_check["non_loopback_listeners"]:
+                terminate_process_group(bridge_proc)
+                report = _base_report("FAIL", "BRIDGE_NON_LOOPBACK_BIND", self.config)
+                report["exposure_guard"]["iptables_guard_active"] = guard_active
+                report["exposure_guard"]["loopback_bind_verified"] = False
+                report["exposure_guard"]["listening_addresses"] = list(
+                    bind_check["listening_addresses"]
+                )
+                report["exposure_guard"]["non_loopback_listeners"] = list(
+                    bind_check["non_loopback_listeners"]
+                )
+                report["bridge_freshness"] = bridge_freshness
+                write_report(report, self.config.report_path)
+                return 1, report
+
+            if not bridge_ready:
                 status = "STOPPED" if self._stop_event.is_set() else "FAIL"
                 reason = "TERMINATED" if self._stop_event.is_set() else "BRIDGE_NOT_READY"
                 report = _base_report(status, reason, self.config)
                 report["exposure_guard"]["iptables_guard_active"] = guard_active
+                report["exposure_guard"]["loopback_bind_verified"] = bool(
+                    bind_check["loopback_bind_verified"]
+                )
                 report["bridge_freshness"] = bridge_freshness
                 write_report(report, self.config.report_path)
                 return (0 if status == "STOPPED" else 1), report
@@ -1594,6 +1725,13 @@ class StandaloneDiagProbe:
                 report = _base_report("STOPPED", "TERMINATED", self.config)
                 report["dms_info"] = dms_info
                 report["exposure_guard"]["iptables_guard_active"] = guard_active
+                report["exposure_guard"]["loopback_bind_verified"] = bool(
+                    bind_check["loopback_bind_verified"]
+                )
+                if bind_check["listening_addresses"]:
+                    report["exposure_guard"]["listening_addresses"] = list(
+                        bind_check["listening_addresses"]
+                    )
                 report["bridge_freshness"] = bridge_freshness
                 write_report(report, self.config.report_path)
                 return 0, report
@@ -1631,6 +1769,13 @@ class StandaloneDiagProbe:
             report["frames"] = frames
             report["efs_probe"] = efs_result
             report["exposure_guard"]["iptables_guard_active"] = guard_active
+            report["exposure_guard"]["loopback_bind_verified"] = bool(
+                bind_check["loopback_bind_verified"]
+            )
+            if bind_check["listening_addresses"]:
+                report["exposure_guard"]["listening_addresses"] = list(
+                    bind_check["listening_addresses"]
+                )
             report["bridge_freshness"] = bridge_freshness
             ring_files = (
                 [
