@@ -3,9 +3,10 @@
 from threading import current_thread, main_thread, Thread
 from struct import pack, unpack, unpack_from, calcsize
 from logging import debug, info, warning, error
-from threading import Condition, Lock
+from threading import Condition, Event, Lock
 from traceback import format_exc
-from time import monotonic, sleep, time
+from time import localtime, monotonic, sleep, time
+from os.path import exists
 from subprocess import run
 from shutil import which
 from struct import pack
@@ -99,6 +100,15 @@ class BaseInput:
 
         self.log_mask_lock = Lock()
 
+        self._dispatch_lock = Lock()
+
+        # Built-in rotation state (configured via --rotate-interval or SIGHUP)
+        self.rotate_interval = None
+        self._rotation_wake = Event()
+        self._rotation_stop = Event()
+        self._rotation_requested = False
+        self._rotation_thread = None
+
         # Session-level Diag log mask state owned centrally by BaseInput
         self._log_type_to_mask_bitsize = None
         self._active_log_masks = {}
@@ -148,6 +158,13 @@ class BaseInput:
 
         prev_sigterm = None
         installed_sigterm = False
+        prev_sighup = None
+        installed_sighup = False
+
+        self._rotation_stop.clear()
+        self._rotation_wake.clear()
+        self._rotation_requested = False
+        self._rotation_thread = None
 
         with self.shutdown_event:
             try:
@@ -164,6 +181,20 @@ class BaseInput:
                     )
                     installed_sigterm = True
 
+                if (
+                    hasattr(signal, 'SIGHUP')
+                    and current_thread() is main_thread()
+                ):
+                    def _handle_sighup(signum, frame):
+                        if not self.program_is_terminating:
+                            self._rotation_requested = True
+                            self._rotation_wake.set()
+
+                    prev_sighup = signal.signal(
+                        signal.SIGHUP, _handle_sighup
+                    )
+                    installed_sighup = True
+
                 if self.modules:
                     # Initalize modules sequentially in the initialization
                     # thread, triggering the "on_init" callback from modules
@@ -174,6 +205,12 @@ class BaseInput:
                     # and "on_message" callbacks from modules
 
                     Thread(target=self._read_thread, daemon=True).start()
+
+                    if self._has_rotation_support():
+                        self._rotation_thread = Thread(
+                            target=self._rotation_loop, daemon=True
+                        )
+                        self._rotation_thread.start()
 
                     self.shutdown_event.wait()
 
@@ -189,6 +226,19 @@ class BaseInput:
 
             finally:
                 self.program_is_terminating = True
+
+                if installed_sighup:
+                    signal.signal(signal.SIGHUP, prev_sighup)
+                    installed_sighup = False
+
+                self._rotation_stop.set()
+                self._rotation_wake.set()
+                if (
+                    self._rotation_thread is not None
+                    and self._rotation_thread.is_alive()
+                ):
+                    self._rotation_thread.join(timeout=1.0)
+                self._rotation_thread = None
 
                 try:
                     # Flush and close file-backed output modules before any
@@ -220,6 +270,92 @@ class BaseInput:
                 finally:
                     if installed_sigterm:
                         signal.signal(signal.SIGTERM, prev_sigterm)
+
+    def _has_rotation_support(self):
+        if self.rotate_interval is not None and self.rotate_interval > 0:
+            return True
+        with self.modules_lock:
+            return any(
+                hasattr(m, 'can_rotate') and m.can_rotate()
+                for m in self.modules
+            )
+
+    def _rotation_loop(self):
+        interval = (
+            float(self.rotate_interval)
+            if self.rotate_interval is not None and self.rotate_interval > 0
+            else None
+        )
+        next_rotate = (monotonic() + interval) if interval is not None else None
+
+        while not self._rotation_stop.is_set() and not self.program_is_terminating:
+            timeout = None
+            if next_rotate is not None:
+                timeout = max(0.0, next_rotate - monotonic())
+            woken = self._rotation_wake.wait(timeout=timeout)
+            if self._rotation_stop.is_set() or self.program_is_terminating:
+                break
+            if woken:
+                self._rotation_wake.clear()
+            now = monotonic()
+            should_rotate = False
+            if self._rotation_requested:
+                self._rotation_requested = False
+                should_rotate = True
+            elif next_rotate is not None and now >= next_rotate:
+                should_rotate = True
+            if should_rotate:
+                try:
+                    self.rotate_modules()
+                except Exception:
+                    error(format_exc())
+                if interval is not None:
+                    next_rotate = monotonic() + interval
+
+    def rotate_modules(self):
+        if self.program_is_terminating:
+            return []
+        with self._dispatch_lock:
+            if self.program_is_terminating:
+                return []
+            with self.modules_lock:
+                rotatable = [
+                    m
+                    for m in self.modules
+                    if hasattr(m, 'can_rotate') and m.can_rotate()
+                ]
+            if not rotatable:
+                return []
+
+            tm = localtime()
+            suffix = 0
+            while True:
+                candidates = [
+                    m.next_rotation_path(tm=tm, suffix=suffix)
+                    for m in rotatable
+                ]
+                collision = any(
+                    cand is None
+                    or cand == getattr(m, 'current_path', None)
+                    or exists(cand)
+                    for m, cand in zip(rotatable, candidates)
+                )
+                if not collision:
+                    break
+                suffix += 1
+
+            rotated_paths = []
+            for module, new_path in zip(rotatable, candidates):
+                try:
+                    res = module.rotate(new_path)
+                    if res:
+                        rotated_paths.append(res)
+                except Exception:
+                    error(format_exc())
+
+            if rotated_paths:
+                info('Rotated capture files: ' + ', '.join(rotated_paths))
+            return rotated_paths
 
     def _read_thread(self):
 
@@ -809,24 +945,27 @@ class BaseInput:
             % (log_type, len(log_payload), repr(log_payload))
         )
 
-        with self.modules_lock:
-            modules_snapshot = list(self.modules)
+        with self._dispatch_lock:
+            with self.modules_lock:
+                modules_snapshot = list(self.modules)
 
-        for module in modules_snapshot:
-            if hasattr(module, 'on_log'):
-                try:
-                    module.on_log(log_type, log_payload, log_header, timestamp)
-                except Exception as exc:
-                    error(
-                        'Exception in %s.on_log (log 0x%04x): %s: %s'
-                        % (
-                            type(module).__name__,
-                            log_type,
-                            type(exc).__name__,
-                            exc,
+            for module in modules_snapshot:
+                if hasattr(module, 'on_log'):
+                    try:
+                        module.on_log(
+                            log_type, log_payload, log_header, timestamp
                         )
-                    )
-                    debug(format_exc())
+                    except Exception as exc:
+                        error(
+                            'Exception in %s.on_log (log 0x%04x): %s: %s'
+                            % (
+                                type(module).__name__,
+                                log_type,
+                                type(exc).__name__,
+                                exc,
+                            )
+                        )
+                        debug(format_exc())
 
     def dispatch_diag_message(self, opcode, payload):
 
