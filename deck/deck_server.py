@@ -663,6 +663,30 @@ def get_bind_host():
     return (os.environ.get("DECK_BIND_HOST") or DEFAULT_BIND_HOST).strip() or DEFAULT_BIND_HOST
 
 
+def is_insecure_lan_allowed():
+    return os.environ.get("DECK_ALLOW_INSECURE_LAN", "").strip() == "1"
+
+
+def validate_bind_host(bind_host=None, allow_insecure_lan=None):
+    """Fail closed on non-loopback binds unless DECK_ALLOW_INSECURE_LAN=1 is explicitly set."""
+    host = bind_host if bind_host is not None else get_bind_host()
+    if is_loopback_host(host):
+        return host
+    allow = is_insecure_lan_allowed() if allow_insecure_lan is None else bool(allow_insecure_lan)
+    if not allow:
+        raise RuntimeError(
+            f"Refusing plaintext non-loopback bind to {host!r}. "
+            "Keep DECK_BIND_HOST on loopback (127.0.0.1) and access remotely via SSH local port forwarding "
+            "(ssh -p 2222 -L 8400:127.0.0.1:8400 root@<tablet-ip>), "
+            "or set DECK_ALLOW_INSECURE_LAN=1 to explicitly allow cleartext LAN binding."
+        )
+    LOGGER.warning(
+        "DECK_ALLOW_INSECURE_LAN=1 is set; binding plaintext HTTP server to non-loopback host %r",
+        host,
+    )
+    return host
+
+
 def get_bind_port():
     try:
         return int(os.environ.get("DECK_PORT", str(DEFAULT_PORT)))
@@ -859,6 +883,39 @@ def _inject_deck_token_meta(raw_html, token):
     if idx != -1:
         return raw_html[:idx] + meta + b"\n" + raw_html[idx:]
     return meta + b"\n" + raw_html
+
+
+_INLINE_SCRIPT_OPEN_RE = re.compile(rb"<script(?=(?:\s|>))(?![^>]*\bnonce\s*=)", re.IGNORECASE)
+
+
+def _generate_csp_nonce():
+    return secrets.token_urlsafe(24)
+
+
+def _inject_script_nonce(raw_html, nonce):
+    if not nonce:
+        return raw_html
+    attr = (' nonce="' + html.escape(nonce, quote=True) + '"').encode("ascii")
+    return _INLINE_SCRIPT_OPEN_RE.sub(lambda m: m.group(0) + attr, raw_html)
+
+
+def _build_html_csp(nonce, allow_blob_script=False):
+    script_src = f"'self' 'nonce-{nonce}'"
+    if allow_blob_script:
+        script_src += " blob:"
+    return (
+        "default-src 'self'; "
+        f"script-src {script_src}; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: blob:; "
+        "font-src 'self' data:; "
+        "media-src 'self' blob:; "
+        "connect-src 'self' ws: wss:; "
+        "object-src 'none'; "
+        "base-uri 'self'; "
+        "frame-ancestors 'self'; "
+        "form-action 'self'"
+    )
 
 STATE = {"gov": "interactive", "guard": "unknown", "hb_ms": None, "hb_ok": False,
          "last_evt": deque(maxlen=12)}
@@ -7194,7 +7251,7 @@ class H(BaseHTTPRequestHandler):
         finally:
             if ws_acquired:
                 ws_sem.release()
-    def _send(self, code, body, ctype="application/json", extra_headers=None):
+    def _send(self, code, body, ctype="application/json", extra_headers=None, csp_nonce=None):
         b = body.encode() if isinstance(body, str) else body
         self.send_response(code)
         if code != 304:
@@ -7204,6 +7261,9 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "SAMEORIGIN")
+        has_csp = bool(extra_headers) and any(k.lower() == "content-security-policy" for k in extra_headers)
+        if not has_csp and csp_nonce:
+            self.send_header("Content-Security-Policy", _build_html_csp(csp_nonce))
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)
@@ -7616,7 +7676,8 @@ class H(BaseHTTPRequestHandler):
         self._touch_kiosk_liveness()
         if path_only in ("/", "/index.html"):
             try:
-                body = open(f"{DECK_DIR}/index.html", "rb").read()
+                with open(f"{DECK_DIR}/index.html", "rb") as fh:
+                    body = fh.read()
                 extra = {}
                 tok = self._extract_auth_token(allow_query_token=False)
                 if not tok and self._client_is_loopback():
@@ -7624,6 +7685,9 @@ class H(BaseHTTPRequestHandler):
                 if tok:
                     body = _inject_deck_token_meta(body, tok)
                     extra["Set-Cookie"] = f"deck_token={tok}; Path=/; SameSite=Strict"
+                csp_nonce = _generate_csp_nonce()
+                body = _inject_script_nonce(body, csp_nonce)
+                extra["Content-Security-Policy"] = _build_html_csp(csp_nonce, allow_blob_script=False)
                 self._send(200, body, "text/html", extra_headers=extra)
             except Exception: self._send(500, b"index.html missing")
         elif path_only == "/api/telemetry":
@@ -7908,9 +7972,14 @@ class H(BaseHTTPRequestHandler):
                     self._send(200, body, "text/javascript; charset=utf-8")
             else:
                 try:
-                    body = open(f"{DECK_DIR}/map_es56.html", "rb").read()
+                    with open(f"{DECK_DIR}/map_es56.html", "rb") as fh:
+                        body = fh.read()
                     body = _inject_deck_token_meta(body, authed_tok)
-                    extra = {"Set-Cookie": f"deck_token={authed_tok}; Path=/; SameSite=Strict"} if authed_tok else None
+                    csp_nonce = _generate_csp_nonce()
+                    body = _inject_script_nonce(body, csp_nonce)
+                    extra = {"Content-Security-Policy": _build_html_csp(csp_nonce, allow_blob_script=True)}
+                    if authed_tok:
+                        extra["Set-Cookie"] = f"deck_token={authed_tok}; Path=/; SameSite=Strict"
                     self._send(200, body, "text/html", extra_headers=extra)
                 except Exception: self._send(500, b"map_es56.html missing")
         elif path_only.startswith("/ham/"):
@@ -8559,6 +8628,11 @@ if __name__ == "__main__":
         init_auth_token(bind_host=bind_host)
     except Exception as e:
         print(f"DECK SERVER AUTH INIT FAILED: {e}", file=sys.stderr, flush=True)
+        sys.exit(1)
+    try:
+        validate_bind_host(bind_host=bind_host)
+    except Exception as e:
+        print(f"DECK SERVER BIND REFUSED: {e}", file=sys.stderr, flush=True)
         sys.exit(1)
     threading.Thread(target=telemetry_loop, daemon=True).start()
     if HEARTBEAT_TARGET is not None:

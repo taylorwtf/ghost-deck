@@ -24,8 +24,8 @@
 
 A Lenovo Tab 4 10 Plus that boots straight into a self-healing sensing stack. The tablet's Qualcomm
 modem exposes its **DIAG** port over USB; this project captures and decodes live LTE signalling,
-fuses it with wifi / BLE / GNSS telemetry, and serves a brutalist **situational-deck UI** to anything
-on the LAN. Kill any daemon and it returns within twenty seconds. Pull the power and the whole node
+fuses it with wifi / BLE / GNSS telemetry, and serves a brutalist **situational-deck UI** on
+loopback (`127.0.0.1:8400`, reachable from the LAN over key-authenticated SSH port forwarding). Kill any daemon and it returns within twenty seconds. Pull the power and the whole node
 rebuilds itself on the next boot with zero manual steps.
 
 Everything here is what actually runs on the device. If you are repurposing old Android hardware into
@@ -115,7 +115,8 @@ things — never bare `kill` / `pgrep`.
 
 ## The deck UI
 
-A single-file offline web app (`deck/index.html`) served at `http://<tablet>:8400/`, built to a
+A single-file offline web app (`deck/index.html`) served on loopback at `http://127.0.0.1:8400/`
+(access from a LAN laptop via `ssh -p 2222 -L 8400:127.0.0.1:8400 root@<tablet-ip>`), built to a
 strict **Chrome 56 ES5/CSS baseline** (strict ES5 JavaScript, flexbox layout without CSS `gap` or
 grid, zero gradients, and local JetBrains Mono `woff2` assets) so it renders identically on the
 kiosk WebView with the WAN down.
@@ -223,8 +224,12 @@ steps.
 ### Verify
 
 ```sh
-# from any machine on the LAN
-curl http://<tablet-ip>:8400/api/stage2
+# forward the loopback-only deck UI and API over key-authenticated SSH
+ssh -p 2222 -L 8400:127.0.0.1:8400 root@<tablet-ip>
+
+# from a second local terminal (or open http://127.0.0.1:8400/ in a browser)
+TOKEN=$(ssh -p 2222 root@<tablet-ip> cat /root/deck/deck_token)
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8400/api/stage2
 
 # shell access into the deck
 ssh -p 2222 root@<tablet-ip>

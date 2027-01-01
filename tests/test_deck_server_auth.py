@@ -1681,6 +1681,157 @@ class TestDeckServerAuth(unittest.TestCase):
                 status, _, _ = self._request(method, path, body=payload, headers=headers)
                 self.assertEqual(status, 401, f"expected 401 for shared fleet token on {method} {path}")
 
+    def test_validate_bind_host_enforces_loopback_unless_explicit_override(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DECK_ALLOW_INSECURE_LAN", None)
+            for host in ("127.0.0.1", "::1", "localhost"):
+                self.assertEqual(deck_server.validate_bind_host(host), host)
+            for host in ("0.0.0.0", "192.168.0.55", "::"):
+                with self.assertRaises(RuntimeError) as ctx:
+                    deck_server.validate_bind_host(host)
+                msg = str(ctx.exception)
+                self.assertIn("ssh -p 2222 -L 8400:127.0.0.1:8400", msg)
+                self.assertIn("DECK_ALLOW_INSECURE_LAN=1", msg)
+
+            for non_one in ("", "0", "false", "true", "yes"):
+                os.environ["DECK_ALLOW_INSECURE_LAN"] = non_one
+                self.assertFalse(deck_server.is_insecure_lan_allowed())
+                with self.assertRaises(RuntimeError):
+                    deck_server.validate_bind_host("0.0.0.0")
+
+            os.environ["DECK_ALLOW_INSECURE_LAN"] = "1"
+            self.assertTrue(deck_server.is_insecure_lan_allowed())
+            self.assertEqual(deck_server.validate_bind_host("0.0.0.0"), "0.0.0.0")
+            self.assertEqual(deck_server.validate_bind_host("192.168.0.55"), "192.168.0.55")
+
+    def test_subprocess_refuses_non_loopback_even_with_token_unless_override(self):
+        env = dict(os.environ)
+        env["DECK_AUTH_TOKEN"] = self.token
+        env["DECK_BIND_HOST"] = "0.0.0.0"
+        env["DECK_PORT"] = "0"
+        env.pop("DECK_ALLOW_INSECURE_LAN", None)
+        proc = subprocess.run(
+            [sys.executable, os.path.join(DECK_DIR, "deck_server.py")],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("DECK SERVER BIND REFUSED", proc.stderr)
+        self.assertIn("ssh -p 2222 -L 8400:127.0.0.1:8400", proc.stderr)
+        self.assertIn("DECK_ALLOW_INSECURE_LAN=1", proc.stderr)
+
+    def test_subprocess_allows_non_loopback_when_insecure_lan_override_set(self):
+        env = dict(os.environ)
+        env["DECK_AUTH_TOKEN"] = self.token
+        env["DECK_BIND_HOST"] = "0.0.0.0"
+        env["DECK_PORT"] = "0"
+        env["DECK_ALLOW_INSECURE_LAN"] = "1"
+        proc = subprocess.Popen(
+            [sys.executable, os.path.join(DECK_DIR, "deck_server.py")],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.time() + 10.0
+            listening_line = ""
+            while time.time() < deadline:
+                line = proc.stdout.readline()
+                if "DECK SERVER LISTENING ON 0.0.0.0:" in line:
+                    listening_line = line
+                    break
+                if proc.poll() is not None:
+                    break
+            self.assertIn("DECK SERVER LISTENING ON 0.0.0.0:", listening_line)
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+
+    def test_html_routes_send_per_request_nonce_csp_matching_inline_script(self):
+        import re
+
+        routes = (
+            ("/", False),
+            ("/index.html", False),
+            ("/map/", True),
+            ("/map/?kiosk=1", True),
+        )
+        seen_nonces = set()
+        for path, expect_blob in routes:
+            for _ in range(2):
+                code, body, hdrs = self._request("GET", path)
+                self.assertEqual(code, 200, f"Unexpected status {code} on {path}")
+                csp = hdrs.get("Content-Security-Policy", "")
+                self.assertTrue(csp, f"Missing Content-Security-Policy header on {path}")
+                m_csp = re.search(r"script-src\s+([^;]+)", csp)
+                self.assertIsNotNone(m_csp, f"Missing script-src directive in CSP on {path}: {csp}")
+                script_src = m_csp.group(1)
+                self.assertNotIn("'unsafe-inline'", script_src)
+                self.assertNotIn("'unsafe-eval'", script_src)
+                if expect_blob:
+                    self.assertIn("blob:", script_src)
+                else:
+                    self.assertNotIn("blob:", script_src)
+                m_nonce = re.search(r"'nonce-([A-Za-z0-9_-]+)'", script_src)
+                self.assertIsNotNone(m_nonce, f"Missing nonce in script-src on {path}: {csp}")
+                nonce = m_nonce.group(1)
+                self.assertGreaterEqual(len(nonce), 24)
+                self.assertNotIn(nonce, seen_nonces, f"CSP nonce reused on {path}")
+                seen_nonces.add(nonce)
+
+                self.assertIn("object-src 'none'", csp)
+                self.assertIn("frame-ancestors 'self'", csp)
+                self.assertIn("base-uri 'self'", csp)
+                self.assertIn("connect-src 'self' ws: wss:", csp)
+
+                html_text = body.decode("utf-8")
+                self.assertIn(f'<script nonce="{nonce}">', html_text)
+                self.assertNotIn("<script>", html_text)
+
+                # Loopback cookies remain without Secure so Chrome 56 WebView accepts them
+                cookie = hdrs.get("Set-Cookie", "")
+                self.assertIn(f"deck_token={self.token}", cookie)
+                self.assertNotIn("Secure", cookie)
+
+    def test_non_loopback_index_still_sends_nonce_csp_without_leaking_token(self):
+        import re
+
+        orig_loopback = deck_server.H._client_is_loopback
+        try:
+            deck_server.H._client_is_loopback = lambda self: False
+            code, body, hdrs = self._request("GET", "/")
+            self.assertEqual(code, 200)
+            self.assertNotIn(self.token.encode("utf-8"), body)
+            csp = hdrs.get("Content-Security-Policy", "")
+            m_nonce = re.search(r"'nonce-([A-Za-z0-9_-]+)'", csp)
+            self.assertIsNotNone(m_nonce, csp)
+            self.assertIn(f'<script nonce="{m_nonce.group(1)}">', body.decode("utf-8"))
+        finally:
+            deck_server.H._client_is_loopback = orig_loopback
+
+    def test_boot_script_and_readme_enforce_loopback_and_ssh_tunnel(self):
+        with open(os.path.join(REPO_ROOT, "boot", "99-deck.sh"), "r", encoding="utf-8") as fh:
+            boot_sh = fh.read()
+        self.assertNotIn("DECK_BIND_HOST=0.0.0.0", boot_sh)
+        self.assertIn("DECK_BIND_HOST=127.0.0.1", boot_sh)
+
+        with open(os.path.join(REPO_ROOT, "README.md"), "r", encoding="utf-8") as fh:
+            readme = fh.read()
+        self.assertNotIn("http://<tablet>:8400", readme)
+        self.assertNotIn("http://<tablet-ip>:8400", readme)
+        self.assertIn("ssh -p 2222 -L 8400:127.0.0.1:8400", readme)
+
 
 if __name__ == "__main__":
     unittest.main()
