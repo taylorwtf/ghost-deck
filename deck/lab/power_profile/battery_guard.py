@@ -24,6 +24,7 @@ import argparse
 import json
 import os
 import signal
+import stat
 import sys
 import threading
 import time
@@ -37,6 +38,7 @@ if __package__ in (None, ""):
     )
 
 from deck.lab.power_profile import (
+    DEFAULT_BATTERY_GUARD_BASELINE_NAME,
     DEFAULT_BATTERY_GUARD_LOCK_NAME,
     DEFAULT_GUARD_STATE_PATH,
     DEFAULT_HIGH_PCT,
@@ -80,8 +82,155 @@ PMIC_SELECTION_PRIORITY: Tuple[str, ...] = (
 )
 
 
+_BASELINE_SNAPSHOT_VERSION = 1
+_BASELINE_SNAPSHOT_MAX_BYTES = 65536
+_CONSTANT_CHARGE_CURRENT_KEY = "battery/constant_charge_current_max"
+
+
+def _normalize_sysfs_path(path: str) -> str:
+    return os.path.normpath(os.path.abspath(path))
+
+
+def _parse_positive_int_str(value: Any) -> Optional[str]:
+    """Return canonical base-10 string for a positive integer or ASCII digit string."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return str(value) if value > 0 else None
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped and stripped.isascii() and stripped.isdigit():
+            parsed = int(stripped)
+            if parsed > 0:
+                return str(parsed)
+    return None
+
+
+def resolve_battery_guard_baseline_path(
+    *,
+    baseline_path: Optional[str] = None,
+    out_dir: Optional[str] = None,
+    lock_path: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> str:
+    """Resolve the charge-current baseline snapshot path.
+
+    Precedence:
+      1. Explicit ``baseline_path``
+      2. ``out_dir`` / ``DEFAULT_BATTERY_GUARD_BASELINE_NAME``
+      3. Parent directory of ``lock_path`` / ``DEFAULT_BATTERY_GUARD_BASELINE_NAME``
+      4. ``lab_runtime_dir(MODULE_NAME, env=env)`` / ``DEFAULT_BATTERY_GUARD_BASELINE_NAME``
+    """
+    if baseline_path is not None:
+        return baseline_path
+    if out_dir is not None:
+        return os.path.join(out_dir, DEFAULT_BATTERY_GUARD_BASELINE_NAME)
+    if lock_path is not None:
+        return os.path.join(
+            os.path.dirname(os.path.abspath(lock_path)),
+            DEFAULT_BATTERY_GUARD_BASELINE_NAME,
+        )
+    return os.path.join(
+        str(lab_runtime_dir(MODULE_NAME, env=env)),
+        DEFAULT_BATTERY_GUARD_BASELINE_NAME,
+    )
+
+
+def save_charge_current_baseline(
+    baseline_path: str,
+    *,
+    key: str,
+    path: str,
+    baseline_value: Any,
+) -> Dict[str, Any]:
+    """Atomically persist a positive charge-current baseline snapshot before pausing PMIC."""
+    parsed = _parse_positive_int_str(baseline_value)
+    if parsed is None:
+        raise ValueError(
+            f"Refusing to persist non-positive charge current baseline: {baseline_value!r}"
+        )
+    payload: Dict[str, Any] = {
+        "version": _BASELINE_SNAPSHOT_VERSION,
+        "key": key,
+        "path": _normalize_sysfs_path(path),
+        "baseline_value": int(parsed),
+        "utc": utc_iso(),
+    }
+    atomic_write_json(baseline_path, payload)
+    return payload
+
+
+def load_charge_current_baseline(
+    baseline_path: str,
+    *,
+    expected_path: str,
+    expected_key: str = _CONSTANT_CHARGE_CURRENT_KEY,
+) -> Optional[str]:
+    """Load and validate a persisted positive charge-current baseline snapshot.
+
+    Returns the positive integer baseline as a string, or ``None`` if missing,
+    symlinked, non-regular, corrupt, mismatched, or non-positive.
+    """
+    if os.path.islink(baseline_path):
+        return None
+
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+
+    fd: Optional[int] = None
+    try:
+        fd = os.open(baseline_path, flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _BASELINE_SNAPSHOT_MAX_BYTES:
+            return None
+        handle = os.fdopen(fd, "r", encoding="utf-8")
+        fd = None
+        with handle:
+            data = json.load(handle)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    if not isinstance(data, dict):
+        return None
+    version = data.get("version")
+    if isinstance(version, bool) or version != _BASELINE_SNAPSHOT_VERSION:
+        return None
+    if data.get("key") != expected_key:
+        return None
+    stored_path = data.get("path")
+    if not isinstance(stored_path, str) or not stored_path.strip():
+        return None
+    if _normalize_sysfs_path(stored_path) != _normalize_sysfs_path(expected_path):
+        return None
+    return _parse_positive_int_str(data.get("baseline_value"))
+
+
+def clear_charge_current_baseline(baseline_path: str) -> bool:
+    """Best-effort remove a persisted charge-current baseline snapshot."""
+    if os.path.islink(baseline_path):
+        return False
+    try:
+        os.unlink(baseline_path)
+        return True
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
 def select_writable_pmic_control(
     manifest: Mapping[str, Any],
+    *,
+    saved_charge_current_baseline: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """Select the highest-priority PMIC control verified writable by Stage 1 probe."""
     pmic_controls = manifest.get("power_supply", {}).get("pmic_controls", {})
@@ -112,8 +261,28 @@ def select_writable_pmic_control(
                 "baseline_value": baseline_val if baseline_val is not None else "0",
             }
         if attr == "constant_charge_current_max":
-            # Require a positive baseline current so charging can be safely resumed
-            if baseline_val is None or not baseline_val.isdigit() or int(baseline_val) <= 0:
+            # Require a positive baseline current so charging can be safely resumed.
+            # When sysfs currently reads "0" (e.g. after a crash or --once pause),
+            # fall back to a validated positive saved baseline if available.
+            if (
+                baseline_val is None
+                or not isinstance(baseline_val, str)
+                or not baseline_val.isascii()
+                or not baseline_val.isdigit()
+            ):
+                continue
+            if int(baseline_val) > 0:
+                effective_baseline = baseline_val
+            elif int(baseline_val) == 0:
+                parsed_saved = (
+                    _parse_positive_int_str(saved_charge_current_baseline)
+                    if isinstance(saved_charge_current_baseline, str)
+                    else None
+                )
+                if parsed_saved is None:
+                    continue
+                effective_baseline = parsed_saved
+            else:
                 continue
             return {
                 "key": key,
@@ -121,8 +290,8 @@ def select_writable_pmic_control(
                 "attribute": attr,
                 "path": node["path"],
                 "pause_value": "0",
-                "charge_value": baseline_val,
-                "baseline_value": baseline_val,
+                "charge_value": effective_baseline,
+                "baseline_value": effective_baseline,
             }
     return None
 
@@ -140,8 +309,11 @@ def _pmic_restore_spec(key: str) -> Optional[Tuple[str, str]]:
 def _inspect_paused_pmic_nodes(
     sys_root: str,
     access_fn: Callable[[str, int], bool] = os.access,
+    *,
+    baseline_path: Optional[str] = None,
+    saved_charge_current_baseline: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Classify existing PMIC controls into paused binary nodes, zero-current nodes, and skipped nodes."""
+    """Classify existing PMIC controls into restorable paused nodes, zero-current nodes, and skipped nodes."""
     ps_info = probe_power_supplies(sys_root=sys_root, access_fn=access_fn)
     pmic_controls = ps_info.get("pmic_controls", {})
     paused_binary: List[Dict[str, Any]] = []
@@ -182,18 +354,42 @@ def _inspect_paused_pmic_nodes(
 
         _, attr = key.split("/", 1)
         if attr == "constant_charge_current_max":
-            if val is not None and val.isdigit() and int(val) == 0:
-                zero_current.append(
-                    {
-                        "key": key,
-                        "path": node["path"],
-                        "value": val,
-                        "error": (
-                            f"{key} reads 0 with no saved positive baseline; "
-                            "refusing to invent a charge current limit"
-                        ),
-                    }
-                )
+            if val is not None and val.isascii() and val.isdigit() and int(val) == 0:
+                effective_baseline: Optional[str] = None
+                if isinstance(saved_charge_current_baseline, str):
+                    effective_baseline = _parse_positive_int_str(
+                        saved_charge_current_baseline
+                    )
+                elif baseline_path is not None:
+                    effective_baseline = load_charge_current_baseline(
+                        baseline_path,
+                        expected_path=node["path"],
+                        expected_key=key,
+                    )
+                if effective_baseline is not None:
+                    paused_binary.append(
+                        {
+                            "key": key,
+                            "path": node["path"],
+                            "current_value": val,
+                            "pause_value": "0",
+                            "charge_value": effective_baseline,
+                            "write_eligible": bool(node.get("write_eligible")),
+                            "verification_status": node.get("verification_status"),
+                        }
+                    )
+                else:
+                    zero_current.append(
+                        {
+                            "key": key,
+                            "path": node["path"],
+                            "value": val,
+                            "error": (
+                                f"{key} reads 0 with no saved positive baseline; "
+                                "refusing to invent a charge current limit"
+                            ),
+                        }
+                    )
             else:
                 skipped.append(
                     {
@@ -212,6 +408,7 @@ def restore_paused_pmic_charging(
     sys_root: str = "/sys",
     out_dir: Optional[str] = None,
     lock_path: Optional[str] = None,
+    baseline_path: Optional[str] = None,
     env: Optional[Mapping[str, str]] = None,
     access_fn: Callable[[str, int], bool] = os.access,
     write_fn: Callable[[str, str], Tuple[bool, Optional[str]]] = safe_write_text,
@@ -221,6 +418,8 @@ def restore_paused_pmic_charging(
     Inspects ``PMIC_SELECTION_PRIORITY`` nodes via ``probe_power_supplies``:
       - Restores binary controls (``battery/charging_enabled``, ``battery/input_suspend``,
         ``usb/input_suspend``) holding ``pause_value`` back to ``charge_value``.
+      - Restores ``battery/constant_charge_current_max`` reading ``0`` when a valid
+        saved positive baseline snapshot exists, and clears the snapshot afterward.
       - Refuses to invent a limit when ``battery/constant_charge_current_max`` reads ``0``
         without a saved positive baseline.
       - Treats missing PMIC nodes or already-enabled controls as a safe no-op.
@@ -232,6 +431,12 @@ def restore_paused_pmic_charging(
         lock_path
         if lock_path is not None
         else os.path.join(resolved_out_dir, DEFAULT_BATTERY_GUARD_LOCK_NAME)
+    )
+    resolved_baseline_path = resolve_battery_guard_baseline_path(
+        baseline_path=baseline_path,
+        out_dir=out_dir,
+        lock_path=lock_path,
+        env=env,
     )
 
     lock = SingleInstanceLock(resolved_lock_path)
@@ -255,6 +460,7 @@ def restore_paused_pmic_charging(
         paused_binary, zero_current, skipped = _inspect_paused_pmic_nodes(
             sys_root=sys_root,
             access_fn=access_fn,
+            baseline_path=resolved_baseline_path,
         )
         if not paused_binary and not zero_current:
             return {
@@ -291,6 +497,7 @@ def restore_paused_pmic_charging(
         paused_binary, zero_current, skipped = _inspect_paused_pmic_nodes(
             sys_root=sys_root,
             access_fn=access_fn,
+            baseline_path=resolved_baseline_path,
         )
         restored: List[Dict[str, Any]] = []
         failed: List[Dict[str, Any]] = []
@@ -319,6 +526,8 @@ def restore_paused_pmic_charging(
                         "value": item["charge_value"],
                     }
                 )
+                if item["key"] == _CONSTANT_CHARGE_CURRENT_KEY:
+                    clear_charge_current_baseline(resolved_baseline_path)
             else:
                 failed.append(
                     {
@@ -443,6 +652,7 @@ class BatteryGuard:
         proc_root: str = "/proc",
         out_dir: Optional[str] = None,
         lock_path: Optional[str] = None,
+        baseline_path: Optional[str] = None,
         guard_state_path: str = DEFAULT_GUARD_STATE_PATH,
         log_path: Optional[str] = None,
         ready_file: Optional[str] = None,
@@ -471,6 +681,12 @@ class BatteryGuard:
             lock_path
             if lock_path is not None
             else os.path.join(resolved_out_dir, DEFAULT_BATTERY_GUARD_LOCK_NAME)
+        )
+        self.baseline_path = resolve_battery_guard_baseline_path(
+            baseline_path=baseline_path,
+            out_dir=out_dir,
+            lock_path=lock_path,
+            env=env,
         )
         self.guard_state_path = guard_state_path
         self.log_path = (
@@ -633,6 +849,8 @@ class BatteryGuard:
                 return None
             pmic_restored = True
             ok, err = self.write_fn(control["path"], control["charge_value"])
+            if ok and control["attribute"] == "constant_charge_current_max":
+                clear_charge_current_baseline(self.baseline_path)
             return {
                 "ok": ok,
                 "error": err,
@@ -680,7 +898,20 @@ class BatteryGuard:
                 access_fn=self.access_fn,
                 sysfs_available=True,
             )
-            control = select_writable_pmic_control({"power_supply": power_supply})
+            saved_baseline: Optional[str] = None
+            cc_node = power_supply.get("pmic_controls", {}).get(
+                _CONSTANT_CHARGE_CURRENT_KEY
+            )
+            if cc_node and isinstance(cc_node.get("path"), str):
+                saved_baseline = load_charge_current_baseline(
+                    self.baseline_path,
+                    expected_path=cc_node["path"],
+                    expected_key=_CONSTANT_CHARGE_CURRENT_KEY,
+                )
+            control = select_writable_pmic_control(
+                {"power_supply": power_supply},
+                saved_charge_current_baseline=saved_baseline,
+            )
             if control is None:
                 pmic_diag = power_supply.get("pmic_controls", {})
                 write_guard_state(self.guard_state_path, "standby", None)
@@ -775,6 +1006,42 @@ class BatteryGuard:
 
                 # Write PMIC node on first cycle or mode transition
                 if cycles == 0 or target_mode != current_mode:
+                    if (
+                        control["attribute"] == "constant_charge_current_max"
+                        and target_val == control["pause_value"]
+                    ):
+                        try:
+                            save_charge_current_baseline(
+                                self.baseline_path,
+                                key=control["key"],
+                                path=control["path"],
+                                baseline_value=control["baseline_value"],
+                            )
+                        except (OSError, PermissionError, ValueError) as exc:
+                            restored_pmic = _restore_pmic_once()
+                            if restored_pmic is not None and not restored_pmic["ok"]:
+                                _log_restore_failure(
+                                    STANDBY_WRITE_ERROR, restored_pmic
+                                )
+                            write_guard_state(self.guard_state_path, "standby", cap)
+                            if not ready_written:
+                                ready_written = True
+                                self._write_ready_file(
+                                    "standby", STANDBY_WRITE_ERROR, mode="standby"
+                                )
+                            return {
+                                "stage": "battery_guard",
+                                "status": STATUS_STANDBY,
+                                "reason": STANDBY_WRITE_ERROR,
+                                "utc": utc_iso(),
+                                "pmic_control": control["key"],
+                                "error": (
+                                    f"Failed to persist charge current baseline: "
+                                    f"{type(exc).__name__}: {exc}"
+                                ),
+                                "cycles": cycles,
+                                "restored_pmic": restored_pmic,
+                            }
                     ok, err = self.write_fn(control["path"], target_val)
                     if not ok:
                         restored_pmic = _restore_pmic_once()
@@ -797,6 +1064,11 @@ class BatteryGuard:
                             "restored_pmic": restored_pmic,
                         }
                     pmic_mutated = True
+                    if (
+                        control["attribute"] == "constant_charge_current_max"
+                        and target_val == control["charge_value"]
+                    ):
+                        clear_charge_current_baseline(self.baseline_path)
                     if cycles > 0 or target_mode != current_mode:
                         transitions.append(
                             {
@@ -1001,6 +1273,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--proc-root", default="/proc", help="Procfs root path.")
     default_out_dir = str(lab_runtime_dir(MODULE_NAME))
     default_lock_path = os.path.join(default_out_dir, DEFAULT_BATTERY_GUARD_LOCK_NAME)
+    default_baseline_path = os.path.join(
+        default_out_dir, DEFAULT_BATTERY_GUARD_BASELINE_NAME
+    )
     default_log_path = os.path.join(default_out_dir, "battery_guard.jsonl")
     parser.add_argument(
         "--out-dir",
@@ -1011,6 +1286,14 @@ def _build_parser() -> argparse.ArgumentParser:
         "--lock-path",
         default=None,
         help=f"Single-writer flock path (default: {default_lock_path}).",
+    )
+    parser.add_argument(
+        "--baseline-path",
+        default=None,
+        help=(
+            f"Path to charge-current baseline snapshot "
+            f"(default: {default_baseline_path})."
+        ),
     )
     parser.add_argument(
         "--guard-state-path",
@@ -1044,6 +1327,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             proc_root=args.proc_root,
             out_dir=args.out_dir,
             lock_path=args.lock_path,
+            baseline_path=args.baseline_path,
             guard_state_path=args.guard_state_path,
             log_path=args.log_path,
             ready_file=args.ready_file,
