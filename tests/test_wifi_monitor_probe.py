@@ -1731,7 +1731,7 @@ class TestConModeLifecycleAndStandby(unittest.TestCase):
         self._write_sysfs("0\n")
         for bad_bin_ms in (0, -10):
             source = _FakePacketSource([])
-            with self.assertRaisesRegex(ValueError, "bin_ms must be > 0"):
+            with self.assertRaisesRegex(ValueError, "Invalid bin_ms"):
                 wmp.run_capture(
                     allow_monitor_mode=True,
                     duration_s=0.1,
@@ -5926,6 +5926,255 @@ class TestInterfaceValidation(unittest.TestCase):
             with self.subTest(valid_iface=valid_iface):
                 parsed = parser.parse_args(["--iface", valid_iface])
                 self.assertEqual(parsed.iface, valid_iface)
+
+
+class TestWifiMonitorProbeNumericValidation(unittest.TestCase):
+    """Strict numeric validation via shared deck.lab.validation helpers."""
+
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="wmp_numval_")
+        self.con_mode = os.path.join(self.tmpdir, "con_mode")
+        with open(self.con_mode, "w", encoding="utf-8") as fh:
+            fh.write("0\n")
+        self.lockfile = os.path.join(self.tmpdir, "probe.lock")
+        self.state_file = os.path.join(self.tmpdir, "con_mode_state.json")
+        self.jsonl_file = os.path.join(self.tmpdir, "capture.jsonl")
+        self.sys_net_dir = os.path.join(self.tmpdir, "sys_class_net")
+        os.makedirs(os.path.join(self.sys_net_dir, "wlan0"), exist_ok=True)
+        with open(os.path.join(self.sys_net_dir, "wlan0", "type"), "w", encoding="utf-8") as fh:
+            fh.write("1\n")
+        self.usb_state = os.path.join(self.tmpdir, "usb_state")
+        with open(self.usb_state, "w", encoding="utf-8") as fh:
+            fh.write("CONFIGURED\n")
+        self.usb_functions = os.path.join(self.tmpdir, "usb_functions")
+        with open(self.usb_functions, "w", encoding="utf-8") as fh:
+            fh.write("adb\n")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _ok_runner(self, cmd, timeout_s: float = 5.0) -> wmp.CommandResult:
+        if list(cmd)[:3] == ["ip", "link", "set"]:
+            return wmp.CommandResult(returncode=0)
+        return wmp.CommandResult(returncode=1, stderr="unavailable")
+
+    def _base_capture_kwargs(self, source: _FakePacketSource) -> dict:
+        return {
+            "allow_monitor_mode": True,
+            "duration_s": 0.05,
+            "mode": "binned",
+            "bin_ms": 100,
+            "con_mode_path": self.con_mode,
+            "lockfile": self.lockfile,
+            "state_file": self.state_file,
+            "jsonl_path": self.jsonl_file,
+            "packet_source": source,
+            "poll_timeout_s": 0.01,
+            "env": {},
+            "usb_state_path": self.usb_state,
+            "usb_functions_path": self.usb_functions,
+            "command_runner": self._ok_runner,
+            "sys_net_dir": self.sys_net_dir,
+            "sta_settle_timeout_s": 0.1,
+            "sta_settle_poll_s": 0.005,
+        }
+
+    def _assert_untouched(self, source: _FakePacketSource) -> None:
+        with open(self.con_mode, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read().strip(), "0")
+        self.assertFalse(os.path.exists(self.lockfile))
+        self.assertFalse(source.opened)
+        self.assertFalse(source.closed)
+
+    def test_rssi_bin_aggregator_rejects_fractional_bool_and_non_positive(self) -> None:
+        for bad_bin_ms in (0.5, 1.5, 100.0, True, False, 0, -1, -100, "abc", None):
+            with self.subTest(bin_ms=bad_bin_ms):
+                with self.assertRaisesRegex(ValueError, "bin_ms"):
+                    wmp.RssiBinAggregator(bin_ms=bad_bin_ms)  # type: ignore[arg-type]
+
+        agg = wmp.RssiBinAggregator(bin_ms=1)
+        self.assertEqual(agg.bin_ms, 1)
+        self.assertEqual(agg._bin_us, 1000)
+
+    def test_run_capture_rejects_fractional_and_bool_bin_ms_upfront(self) -> None:
+        for bad_bin_ms in (0.5, 0.01, 1.5, True, False):
+            with self.subTest(bin_ms=bad_bin_ms):
+                source = _FakePacketSource([])
+                kwargs = self._base_capture_kwargs(source)
+                kwargs["bin_ms"] = bad_bin_ms
+                with self.assertRaisesRegex(ValueError, "bin_ms"):
+                    wmp.run_capture(**kwargs)
+                self._assert_untouched(source)
+
+    def test_run_capture_rejects_bool_duration_s_upfront(self) -> None:
+        for bad_duration in (True, False):
+            with self.subTest(duration_s=bad_duration):
+                source = _FakePacketSource([])
+                kwargs = self._base_capture_kwargs(source)
+                kwargs["duration_s"] = bad_duration
+                with self.assertRaisesRegex(ValueError, "duration_s"):
+                    wmp.run_capture(**kwargs)
+                self._assert_untouched(source)
+
+    def test_run_capture_rejects_invalid_poll_timeout_s_upfront(self) -> None:
+        for bad_poll in (0.0, -0.01, -1.0, float("nan"), float("inf"), float("-inf"), True, False):
+            with self.subTest(poll_timeout_s=bad_poll):
+                source = _FakePacketSource([])
+                kwargs = self._base_capture_kwargs(source)
+                kwargs["poll_timeout_s"] = bad_poll
+                with self.assertRaisesRegex(ValueError, "poll_timeout_s"):
+                    wmp.run_capture(**kwargs)
+                self._assert_untouched(source)
+
+    def test_run_capture_validates_settle_timings_and_jsonl_limits_upfront(self) -> None:
+        for bad_timeout in (-0.1, float("nan"), float("inf"), float("-inf"), True, False):
+            with self.subTest(sta_settle_timeout_s=bad_timeout):
+                source = _FakePacketSource([])
+                kwargs = self._base_capture_kwargs(source)
+                kwargs["sta_settle_timeout_s"] = bad_timeout
+                with self.assertRaisesRegex(ValueError, "sta_settle_timeout_s"):
+                    wmp.run_capture(**kwargs)
+                self._assert_untouched(source)
+
+        for bad_poll in (0.0, -0.01, float("nan"), float("inf"), float("-inf"), True, False):
+            with self.subTest(sta_settle_poll_s=bad_poll):
+                source = _FakePacketSource([])
+                kwargs = self._base_capture_kwargs(source)
+                kwargs["sta_settle_poll_s"] = bad_poll
+                with self.assertRaisesRegex(ValueError, "sta_settle_poll_s"):
+                    wmp.run_capture(**kwargs)
+                self._assert_untouched(source)
+
+        for bad_max_bytes in (0, -1, 1.5, True, False):
+            with self.subTest(jsonl_max_bytes=bad_max_bytes):
+                source = _FakePacketSource([])
+                kwargs = self._base_capture_kwargs(source)
+                kwargs["jsonl_max_bytes"] = bad_max_bytes
+                with self.assertRaisesRegex(ValueError, "jsonl_max_bytes"):
+                    wmp.run_capture(**kwargs)
+                self._assert_untouched(source)
+
+        for bad_backups in (-1, 1.5, True, False):
+            with self.subTest(jsonl_backups=bad_backups):
+                source = _FakePacketSource([])
+                kwargs = self._base_capture_kwargs(source)
+                kwargs["jsonl_backups"] = bad_backups
+                with self.assertRaisesRegex(ValueError, "jsonl_backups"):
+                    wmp.run_capture(**kwargs)
+                self._assert_untouched(source)
+
+        # Boundary: sta_settle_timeout_s=0.0 and jsonl_backups=0 are allowed.
+        source = _FakePacketSource([])
+        kwargs = self._base_capture_kwargs(source)
+        kwargs["watchdog_only"] = True
+        kwargs["sta_settle_timeout_s"] = 0.0
+        kwargs["jsonl_backups"] = 0
+        res = wmp.run_capture(**kwargs)
+        self.assertEqual(res["kind"], "watchdog")
+        self.assertEqual(res["status"], wmp.STATUS_LIVE)
+
+    def test_con_mode_controller_validates_settle_timings(self) -> None:
+        for bad_timeout in (-0.1, float("nan"), float("inf"), float("-inf"), True, False):
+            with self.subTest(sta_settle_timeout_s=bad_timeout):
+                with self.assertRaisesRegex(ValueError, "sta_settle_timeout_s"):
+                    wmp.ConModeController(
+                        con_mode_path=self.con_mode,
+                        state_path=self.state_file,
+                        sys_net_dir=self.sys_net_dir,
+                        sta_settle_timeout_s=bad_timeout,  # type: ignore[arg-type]
+                    )
+
+        for bad_poll in (0.0, -0.01, float("nan"), float("inf"), float("-inf"), True, False):
+            with self.subTest(sta_settle_poll_s=bad_poll):
+                with self.assertRaisesRegex(ValueError, "sta_settle_poll_s"):
+                    wmp.ConModeController(
+                        con_mode_path=self.con_mode,
+                        state_path=self.state_file,
+                        sys_net_dir=self.sys_net_dir,
+                        sta_settle_poll_s=bad_poll,  # type: ignore[arg-type]
+                    )
+
+        ctrl = wmp.ConModeController(
+            con_mode_path=self.con_mode,
+            state_path=self.state_file,
+            sys_net_dir=self.sys_net_dir,
+            sta_settle_timeout_s=0.0,
+            sta_settle_poll_s=0.01,
+        )
+        self.assertEqual(ctrl.sta_settle_timeout_s, 0.0)
+        self.assertEqual(ctrl.sta_settle_poll_s, 0.01)
+
+    def test_raw_packet_source_validates_init_params_and_recv_timeout(self) -> None:
+        for bad_bufsize in (0, -1, 1.5, True, False):
+            with self.subTest(bufsize=bad_bufsize):
+                with self.assertRaisesRegex(ValueError, "bufsize"):
+                    wmp.RawPacketSource(
+                        iface="wlan0",
+                        bufsize=bad_bufsize,  # type: ignore[arg-type]
+                        sys_net_dir=self.sys_net_dir,
+                    )
+
+        for bad_timeout in (-0.1, float("nan"), float("inf"), float("-inf"), True, False):
+            with self.subTest(settle_timeout_s=bad_timeout):
+                with self.assertRaisesRegex(ValueError, "settle_timeout_s"):
+                    wmp.RawPacketSource(
+                        iface="wlan0",
+                        settle_timeout_s=bad_timeout,  # type: ignore[arg-type]
+                        sys_net_dir=self.sys_net_dir,
+                    )
+
+        for bad_poll in (0.0, -0.01, float("nan"), float("inf"), float("-inf"), True, False):
+            with self.subTest(settle_poll_s=bad_poll):
+                with self.assertRaisesRegex(ValueError, "settle_poll_s"):
+                    wmp.RawPacketSource(
+                        iface="wlan0",
+                        settle_poll_s=bad_poll,  # type: ignore[arg-type]
+                        sys_net_dir=self.sys_net_dir,
+                    )
+
+        src = wmp.RawPacketSource(
+            iface="wlan0",
+            bufsize=4096,
+            settle_timeout_s=0.0,
+            settle_poll_s=0.01,
+            sys_net_dir=self.sys_net_dir,
+        )
+        self.assertEqual(src.bufsize, 4096)
+        self.assertEqual(src.settle_timeout_s, 0.0)
+        self.assertEqual(src.settle_poll_s, 0.01)
+
+        # recv() rejects negative, non-finite, and boolean timeouts before select.select.
+        src._sock = mock.MagicMock()
+        with mock.patch.object(wmp.select, "select", return_value=([], [], [])) as mock_select:
+            for bad_recv_timeout in (-0.1, float("nan"), float("inf"), float("-inf"), True, False):
+                with self.subTest(recv_timeout_s=bad_recv_timeout):
+                    with self.assertRaisesRegex(ValueError, "timeout_s"):
+                        src.recv(timeout_s=bad_recv_timeout)  # type: ignore[arg-type]
+            mock_select.assert_not_called()
+
+            # Zero timeout is valid for non-blocking poll.
+            self.assertIsNone(src.recv(timeout_s=0.0))
+            mock_select.assert_called_once_with([src._sock], [], [], 0.0)
+
+    def test_build_arg_parser_validates_jsonl_limits(self) -> None:
+        parser = wmp.build_arg_parser()
+        for bad_argv in (
+            ["--jsonl-max-bytes", "0"],
+            ["--jsonl-max-bytes", "-10"],
+            ["--jsonl-max-bytes", "1.5"],
+            ["--jsonl-backups", "-1"],
+            ["--jsonl-backups", "1.5"],
+        ):
+            with self.subTest(argv=bad_argv):
+                stderr_buf = io.StringIO()
+                with mock.patch("sys.stderr", stderr_buf):
+                    with self.assertRaises(SystemExit) as ctx:
+                        parser.parse_args(bad_argv)
+                self.assertEqual(ctx.exception.code, 2)
+
+        parsed = parser.parse_args(["--jsonl-max-bytes", "1024", "--jsonl-backups", "0"])
+        self.assertEqual(parsed.jsonl_max_bytes, 1024)
+        self.assertEqual(parsed.jsonl_backups, 0)
 
 
 if __name__ == "__main__":
