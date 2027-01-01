@@ -948,8 +948,8 @@ class TestAmapRoomAllOnAndHeaderAllOff(unittest.TestCase):
             self._drag_bar(page, "#barB", 0.7)
             self._drag_bar(page, "#barH", 0.6)
             self._drag_bar(page, "#barS", 0.5)
-            page.locator("#sheet .swatch").first.click()
-            page.locator('#sheet .achip:not(.stop)').first.click()
+            page.locator("#sheet .swatch").first.click(force=True)
+            page.locator('#sheet .achip:not(.stop)').first.click(force=True)
             # Even forced invocation of disabled button onclick must not dispatch HA calls
             page.evaluate(
                 """() => {
@@ -2341,7 +2341,7 @@ class TestAmapRoomAllOnAndHeaderAllOff(unittest.TestCase):
             with self.mock_ha_store.lock:
                 self.mock_ha_store.service_calls.clear()
             self._drag_bar(page, "#barB", 0.75)
-            page.locator("#sheet .swatch").first.click()
+            page.locator("#sheet .swatch").first.click(force=True)
             page.wait_for_timeout(100)
             with self.mock_ha_store.lock:
                 self.assertEqual(len(self.mock_ha_store.service_calls), 0)
