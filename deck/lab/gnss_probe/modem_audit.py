@@ -17,6 +17,7 @@ Safety guarantee:
 from __future__ import annotations
 
 import argparse
+import errno
 import glob
 import json
 import os
@@ -50,6 +51,118 @@ DEFAULT_QMUX_PATHS: Tuple[str, ...] = (
     "/data/misc/location/qmux_gps",
     "/var/qmux_connect_socket",
 )
+KNOWN_DIAG_CONSUMERS: Tuple[str, ...] = (
+    "lte_watch.py",
+    "qcsuper.py",
+    "adb_bridge",
+    "adb_bridge_lab",
+    "standalone_diag_probe.py",
+)
+_TRANSIENT_PROC_ERRNOS = frozenset({errno.ENOENT, errno.ESRCH})
+
+
+def _matches_cmdline_name(arg: str, name: str) -> bool:
+    return arg == name or arg.endswith(f"/{name}")
+
+
+def _normalize_proc_fd_target(link: str) -> str:
+    if link.endswith(" (deleted)"):
+        return link[: -len(" (deleted)")]
+    return link
+
+
+def scan_diag_conflicts(
+    diag_path: str = DEFAULT_DIAG_PATH,
+    proc_root: str = DEFAULT_PROC_ROOT,
+    self_pid: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Scan ``proc_root`` for known DIAG consumers, ``/dev/diag`` holders, and fd visibility gaps.
+
+    Never opens ``diag_path``. Treats missing/unreadable ``proc_root`` or non-transient
+    ``/proc/<pid>/fd`` read failures as incomplete visibility (``fd_visibility_complete=False``)
+    so callers can fail closed.
+    """
+    my_pid = os.getpid() if self_pid is None else self_pid
+    lte_watch_pids: List[int] = []
+    diag_consumer_pids: List[int] = []
+    diag_holder_pids: List[int] = []
+    unreadable_fd_pids: List[int] = []
+    target_diag = os.path.realpath(diag_path) if os.path.exists(diag_path) else diag_path
+
+    if not os.path.isdir(proc_root):
+        return {
+            "lte_watch_pids": [],
+            "diag_consumer_pids": [],
+            "diag_holder_pids": [],
+            "unreadable_fd_pids": [],
+            "proc_root_unreadable": True,
+            "fd_visibility_complete": False,
+        }
+
+    try:
+        entries = os.listdir(proc_root)
+    except OSError:
+        return {
+            "lte_watch_pids": [],
+            "diag_consumer_pids": [],
+            "diag_holder_pids": [],
+            "unreadable_fd_pids": [],
+            "proc_root_unreadable": True,
+            "fd_visibility_complete": False,
+        }
+
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid == my_pid:
+            continue
+
+        cmdline_path = os.path.join(proc_root, entry, "cmdline")
+        try:
+            with open(cmdline_path, "rb") as fh:
+                raw = fh.read()
+            argv = [arg.decode("utf-8", "replace") for arg in raw.split(b"\0") if arg]
+            if any(_matches_cmdline_name(arg, "lte_watch.py") for arg in argv):
+                lte_watch_pids.append(pid)
+            if any(
+                _matches_cmdline_name(arg, consumer)
+                for arg in argv
+                for consumer in KNOWN_DIAG_CONSUMERS
+            ):
+                diag_consumer_pids.append(pid)
+        except OSError:
+            pass
+
+        fd_dir = os.path.join(proc_root, entry, "fd")
+        try:
+            fd_names = os.listdir(fd_dir)
+        except OSError as exc:
+            if isinstance(exc, PermissionError) or exc.errno not in _TRANSIENT_PROC_ERRNOS:
+                unreadable_fd_pids.append(pid)
+            continue
+
+        for fd_name in fd_names:
+            try:
+                link = os.readlink(os.path.join(fd_dir, fd_name))
+            except OSError as exc:
+                if isinstance(exc, PermissionError) or exc.errno not in _TRANSIENT_PROC_ERRNOS:
+                    unreadable_fd_pids.append(pid)
+                continue
+            normalized_link = _normalize_proc_fd_target(link)
+            if normalized_link == diag_path or normalized_link == target_diag:
+                diag_holder_pids.append(pid)
+                break
+
+    unreadable_sorted = sorted(set(unreadable_fd_pids))
+    return {
+        "lte_watch_pids": sorted(set(lte_watch_pids)),
+        "diag_consumer_pids": sorted(set(diag_consumer_pids)),
+        "diag_holder_pids": sorted(set(diag_holder_pids)),
+        "unreadable_fd_pids": unreadable_sorted,
+        "proc_root_unreadable": False,
+        "fd_visibility_complete": len(unreadable_sorted) == 0,
+    }
 
 
 def find_diag_conflicts(
@@ -62,48 +175,12 @@ def find_diag_conflicts(
     Mirrors ``deck/lab/standalone_diag_probe.py:find_diag_conflicts`` without ever
     opening ``diag_path``. Returns ``(lte_watch_pids, diag_holder_pids)``.
     """
-    my_pid = os.getpid() if self_pid is None else self_pid
-    lte_watch_pids: List[int] = []
-    diag_holder_pids: List[int] = []
-    target_diag = os.path.realpath(diag_path) if os.path.exists(diag_path) else diag_path
-
-    if not os.path.isdir(proc_root):
-        return lte_watch_pids, diag_holder_pids
-
-    for entry in os.listdir(proc_root):
-        if not entry.isdigit():
-            continue
-        pid = int(entry)
-        if pid == my_pid:
-            continue
-
-        cmdline_path = os.path.join(proc_root, entry, "cmdline")
-        try:
-            with open(cmdline_path, "rb") as fh:
-                raw = fh.read()
-            argv = [arg.decode("utf-8", "replace") for arg in raw.split(b"\0") if arg]
-            if any(
-                arg == "lte_watch.py" or arg.endswith("/lte_watch.py")
-                for arg in argv
-            ):
-                lte_watch_pids.append(pid)
-        except OSError:
-            pass
-
-        fd_dir = os.path.join(proc_root, entry, "fd")
-        try:
-            for fd_name in os.listdir(fd_dir):
-                try:
-                    link = os.readlink(os.path.join(fd_dir, fd_name))
-                except OSError:
-                    continue
-                if link == diag_path or link == target_diag:
-                    diag_holder_pids.append(pid)
-                    break
-        except OSError:
-            pass
-
-    return sorted(set(lte_watch_pids)), sorted(set(diag_holder_pids))
+    scan = scan_diag_conflicts(
+        diag_path=diag_path,
+        proc_root=proc_root,
+        self_pid=self_pid,
+    )
+    return scan["lte_watch_pids"], scan["diag_holder_pids"]
 
 
 def _inspect_node_readonly(path: str) -> Dict[str, Any]:
@@ -177,19 +254,40 @@ def run_modem_audit(
     smdcntl_nodes = scan_smdcntl_nodes(dev_root=dev_root)
     qmux_sockets = scan_qmux_sockets(qmux_paths=qmux_paths)
     diag_node = _inspect_node_readonly(diag_path)
-    lte_watch_pids, diag_holder_pids = find_diag_conflicts(
+    conflict_scan = scan_diag_conflicts(
         diag_path=diag_path,
         proc_root=proc_root,
         self_pid=self_pid,
     )
+    lte_watch_pids = conflict_scan["lte_watch_pids"]
+    diag_consumer_pids = conflict_scan["diag_consumer_pids"]
+    diag_holder_pids = conflict_scan["diag_holder_pids"]
+    unreadable_fd_pids = conflict_scan["unreadable_fd_pids"]
+    proc_root_unreadable = conflict_scan["proc_root_unreadable"]
+    fd_visibility_complete = conflict_scan["fd_visibility_complete"]
 
-    diag_busy = bool(lte_watch_pids or diag_holder_pids)
+    diag_busy = bool(lte_watch_pids or diag_consumer_pids or diag_holder_pids)
     if diag_busy:
         diag_state = STATE_STANDBY_DIAG_BUSY
         diag_reason = (
             f"/dev/diag is busy (lte_watch_pids={lte_watch_pids}, "
+            f"diag_consumer_pids={diag_consumer_pids}, "
             f"diag_holder_pids={diag_holder_pids}); DIAG access skipped safely"
         )
+        probe_allowed_now = False
+    elif not fd_visibility_complete:
+        diag_state = "STANDBY_DIAG_VISIBILITY_UNVERIFIED"
+        if proc_root_unreadable:
+            diag_reason = (
+                f"{proc_root} is missing or unreadable; /dev/diag holder visibility "
+                "is unverified, DIAG access skipped safely"
+            )
+        else:
+            diag_reason = (
+                f"/proc/<pid>/fd visibility incomplete "
+                f"(unreadable_fd_count={len(unreadable_fd_pids)}, "
+                f"unreadable_fd_pids={unreadable_fd_pids}); DIAG access skipped safely"
+            )
         probe_allowed_now = False
     elif not diag_node["exists"]:
         diag_state = "STANDBY_NO_DIAG_NODE"
@@ -257,7 +355,11 @@ def run_modem_audit(
             "reason": diag_reason,
             "diag_node": diag_node,
             "lte_watch_pids": lte_watch_pids,
+            "diag_consumer_pids": diag_consumer_pids,
             "diag_holder_pids": diag_holder_pids,
+            "unreadable_fd_count": len(unreadable_fd_pids),
+            "unreadable_fd_pids": unreadable_fd_pids,
+            "fd_visibility_complete": fd_visibility_complete,
             "diag_busy": diag_busy,
             "probe_allowed_now": probe_allowed_now,
             "maintenance_window_required": True,

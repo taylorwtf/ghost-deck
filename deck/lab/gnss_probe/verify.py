@@ -178,11 +178,27 @@ def verify_modem_audit_artifact(audit: Optional[Dict[str, Any]]) -> Dict[str, An
             "passed": False,
             "reason": f"missing DIAG GNSS log codes: {sorted(expected - codes)}",
         }
-    if diag.get("diag_busy") and diag.get("probe_allowed_now"):
-        return {
-            "passed": False,
-            "reason": "diag_busy=True but probe_allowed_now=True (unsafe contention)",
-        }
+    if diag.get("probe_allowed_now"):
+        if diag.get("diag_busy"):
+            return {
+                "passed": False,
+                "reason": "diag_busy=True but probe_allowed_now=True (unsafe contention)",
+            }
+        if diag.get("fd_visibility_complete") is False:
+            return {
+                "passed": False,
+                "reason": "fd_visibility_complete=False but probe_allowed_now=True (unsafe visibility gap)",
+            }
+        if diag.get("diag_consumer_pids"):
+            return {
+                "passed": False,
+                "reason": "diag_consumer_pids non-empty but probe_allowed_now=True (unsafe contention)",
+            }
+        if int(diag.get("unreadable_fd_count") or 0) > 0:
+            return {
+                "passed": False,
+                "reason": "unreadable_fd_count > 0 but probe_allowed_now=True (unsafe visibility gap)",
+            }
 
     return {
         "passed": True,
