@@ -677,6 +677,170 @@ function chipCount(html) { return (html.match(/class="chip hot"/g) || []).length
         self.assertIn("TRACKED <b>2</b> · LABELED <b>1</b> · HERE NOW <b>2</b>", after["presLedgerHtml"])
         self.assertEqual(after["presLedgerMeta"], "2 tracked · 1 labeled")
 
+    def test_here_threshold_fmtdur_and_cached_ins_age_advancement(self):
+        bundle_code = _extract_view_switch_functions()
+        with open(INDEX_HTML, "r", encoding="utf-8") as fh:
+            html = fh.read()
+        narr_m = re.search(
+            r"var TREND_SLOPE_MIN=[\s\S]*?function trMark\(k\)\{[^\n]*\n[^\n]*\n[^\n]*\}",
+            html,
+        )
+        self.assertIsNotNone(narr_m)
+        full_bundle = bundle_code + "\n" + narr_m.group(0)
+        harness = """
+const vm = require('vm');
+const code = %s;
+let nowMs = 1770000000000;
+function FakeDate(...args) {
+  if (args.length === 0) return new Date(nowMs);
+  return new Date(...args);
+}
+FakeDate.now = () => nowMs;
+FakeDate.UTC = Date.UTC;
+FakeDate.parse = Date.parse;
+FakeDate.prototype = Date.prototype;
+
+const els = {
+  tabs: null,
+  narr: { innerHTML: '' },
+  presNow: { innerHTML: '', onclick: null },
+  presGrid: { innerHTML: '', onclick: null },
+  presCount: { textContent: '' },
+  presLedger: { innerHTML: '', onclick: null, onkeydown: null },
+  presLedgerMeta: { textContent: '' },
+};
+const ctx = {
+  Date: FakeDate,
+  Promise,
+  setTimeout,
+  clearTimeout,
+  console,
+  Object,
+  Array,
+  Number,
+  String,
+  Boolean,
+  Math,
+  isFinite,
+  JSON,
+  Error,
+  _LAST_FETCH: {},
+  VIEW: 'pres',
+  M: null,
+  HISTS: {},
+  HISTS_MINS: 0,
+  PRES_HEAT: null,
+  F: null,
+  FNEXT: 0,
+  HUD_WF_TS: 0,
+  HUD_WF_DIRTY: false,
+  HUD_LAST_TS: 0,
+  HUD_RIDGE_ACC: 0,
+  HUD_HOVER: null,
+  HUD_RAF: 0,
+  document: {
+    hidden: false,
+    querySelectorAll: () => [],
+  },
+  localStorage: { setItem: () => {} },
+  A11Y: { renderPresLegend: () => {}, densityStep: () => 1 },
+  $: (id) => els[id] || null,
+  renderActiveView: () => {},
+  requestAnimationFrame: () => 1,
+  hudScopeLoop: () => {},
+  fetchEST: () => {},
+  fm: () => {},
+  fetchHist: () => {},
+  render: () => {},
+  openDrawer: () => {},
+  fetch: () => Promise.resolve({
+    ok: true,
+    status: 200,
+    headers: { get: () => '' },
+    json: () => Promise.resolve({ contacts: {} }),
+  }),
+};
+ctx.window = ctx;
+vm.createContext(ctx);
+vm.runInContext(code, ctx);
+
+// 1. Fresh INS: contact at 105s is HERE in presGrid and presLedger; contact at 135s is 2m via fmtDur
+const baseNowS = nowMs / 1000;
+ctx.INS = {
+  now: baseNowS,
+  contacts: {
+    'w:aa:01': { n: 10, dwell_h: 1, last_ago: 105, close: -50, slope: 0, label: 'Near105', labeled: false },
+    'w:aa:02': { n: 8, dwell_h: 1, last_ago: 135, close: -60, slope: 0, label: 'Stale135', labeled: false },
+  },
+  arrivals: [],
+  approaching: [],
+  receding: [],
+};
+ctx.loadPres();
+ctx.drawPresLedger();
+const t0 = {
+  threshold: ctx.HERE_THRESHOLD_S,
+  age105: ctx.contactAgeSec(ctx.INS.contacts['w:aa:01']),
+  age135: ctx.contactAgeSec(ctx.INS.contacts['w:aa:02']),
+  presCount: els.presCount.textContent,
+  presGrid: els.presGrid.innerHTML,
+  presLedger: els.presLedger.innerHTML,
+};
+
+// 2. Negative clock drift (server clock ahead by 10s) must clamp to 0
+ctx.INS.now = baseNowS + 10;
+const negDriftAge = ctx.contactAgeSec(ctx.INS.contacts['w:aa:01']);
+
+// 3. Cached INS ages as wall clock advances by 30s (105s -> 135s)
+ctx.INS.now = baseNowS;
+nowMs += 30000;
+ctx.loadPres();
+ctx.drawPresLedger();
+const t30 = {
+  age105: ctx.contactAgeSec(ctx.INS.contacts['w:aa:01']),
+  presCount: els.presCount.textContent,
+  presGrid: els.presGrid.innerHTML,
+  presLedger: els.presLedger.innerHTML,
+};
+
+// 4. Advance another 1000s so both enter silent 15-90m window (900 < age < 5400)
+nowMs += 1000000;
+ctx.drawPresLedger();
+ctx.narr();
+const tSilent = {
+  presLedger: els.presLedger.innerHTML,
+  narr: els.narr.innerHTML,
+};
+
+console.log(JSON.stringify({ t0, negDriftAge, t30, tSilent }));
+""" % json.dumps(full_bundle)
+        res = self._run_node(harness)
+
+        t0 = res["t0"]
+        self.assertEqual(t0["threshold"], 120)
+        self.assertEqual(t0["age105"], 105)
+        self.assertEqual(t0["age135"], 135)
+        self.assertTrue(t0["presCount"].startswith("1 here now"))
+        self.assertIn("HERE ", t0["presGrid"])
+        self.assertIn(">2m <", t0["presGrid"])
+        self.assertNotIn("135s", t0["presGrid"])
+        self.assertNotIn("105s", t0["presGrid"])
+        self.assertIn("HERE NOW <b>1</b>", t0["presLedger"])
+        self.assertIn("last 2m", t0["presLedger"])
+
+        self.assertEqual(res["negDriftAge"], 105)
+
+        t30 = res["t30"]
+        self.assertEqual(t30["age105"], 135)
+        self.assertTrue(t30["presCount"].startswith("0 here now"))
+        self.assertNotIn("HERE ", t30["presGrid"])
+        self.assertIn(">2m <", t30["presGrid"])
+        self.assertIn("HERE NOW <b>0</b>", t30["presLedger"])
+
+        t_silent = res["tSilent"]
+        self.assertIn("SILENT 15-90m <b>2</b>", t_silent["presLedger"])
+        self.assertIn("<b>2</b> contact(s) went silent in the last hour", t_silent["narr"])
+
 
 if __name__ == "__main__":
     unittest.main()

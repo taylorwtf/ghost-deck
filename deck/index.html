@@ -1418,6 +1418,18 @@ function midMac(s){s=String(s||"");if(s.length===17&&s.charAt(2)===":"&&s.charAt
 function fmtDur(sec){if(sec==null||sec===""||typeof sec==="boolean")return "-";var d=Number(sec);if(!isFinite(d))return "-";if(d<0)d=0;
  if(d<90)return Math.round(d)+"s";if(d<5400)return Math.round(d/60)+"m";
  if(d<172800)return (d/3600).toFixed(1)+"h";return Math.round(d/86400)+"d";}
+var HERE_THRESHOLD_S=120;
+function contactAgeSec(c){
+ if(!c||c.last_ago==null||c.last_ago===""||typeof c.last_ago==="boolean")return Infinity;
+ var base=Number(c.last_ago);
+ if(!isFinite(base))return Infinity;
+ var ins=(typeof INS!=="undefined"&&INS)?INS:((typeof window!=="undefined"&&window.INS)?window.INS:null);
+ var drift=0;
+ if(ins&&typeof ins.now==="number"&&isFinite(ins.now)){
+  drift=Math.max(0,Math.floor(Date.now()/1000-ins.now));
+ }
+ return Math.max(0,base+drift);
+}
 function refTimeS(){return (typeof TM==="object"&&TM&&TM.on&&typeof TM.t==="number"&&isFinite(TM.t))?TM.t:(NOW/1000);}
 function agoAt(ts,refT){if(!ts)return "-";var r=(typeof refT==="number"&&isFinite(refT))?refT:(NOW/1000);return fmtDur(r-ts);}
 function ago(ts){return agoAt(ts,NOW/1000);}
@@ -3517,7 +3529,7 @@ function narr(){if(!INS)return;var cs=INS.contacts||{},sent=[];
   if(!tb||tb.dir>=0)continue;
   sent.push('<span class="dn">&#9660; RECEDING</span> <b>'+esc(c.label)+'</b> '+c.slope+' dB/h');
   rcN++;}
- var q=0;for(k in cs){if(cs[k].last_ago>900&&cs[k].last_ago<5400)q++;}
+ var q=0;for(k in cs){var age=(typeof contactAgeSec==="function")?contactAgeSec(cs[k]):cs[k].last_ago;if(age>900&&age<5400)q++;}
  if(q)sent.push('<b>'+q+'</b> contact(s) went silent in the last hour');
  $("narr").innerHTML='<span class="ni-tag">INTEL</span>'+(sent.length?sent.join(' &nbsp;&middot;&nbsp; '):"AIRSPACE FLAT &middot; NO ARRIVALS, NO TRENDS");
  fetchINS.t=Date.now();}
@@ -3914,8 +3926,8 @@ function drawPresLedger(){
  var el=$("presLedger");if(!el)return;
  var cs=(window.INS&&window.INS.contacts)||{};
  var tracked=0,labeled=0,here=0,silent=0,rows=[];
- for(var k in cs){var c=cs[k];tracked++;if(Boolean(c.labeled))labeled++;
-  if(c.last_ago<=120)here++;if(c.last_ago>900&&c.last_ago<5400)silent++;
+ for(var k in cs){var c=cs[k],age=contactAgeSec(c);tracked++;if(Boolean(c.labeled))labeled++;
+  if(age<=HERE_THRESHOLD_S)here++;if(age>900&&age<5400)silent++;
   rows.push([k,c]);}
  rows.sort(function(a,b){return (b[1].n||0)-(a[1].n||0);});
  var h='<div class="ledger-summary">TRACKED <b>'+tracked+'</b> · LABELED <b>'+labeled+'</b> · HERE NOW <b>'+here+'</b> · SILENT 15-90m <b>'+silent+'</b></div>';
@@ -3925,7 +3937,7 @@ function drawPresLedger(){
    '<div class="ledger-meta">'+
     '<span class="ledger-cell ledger-n">n '+c2.n+'</span>'+
     '<span class="ledger-cell ledger-dwell">dwell '+c2.dwell_h+'h</span>'+
-    '<span class="ledger-cell ledger-last">last '+fmtDur(c2.last_ago)+'</span>'+
+    '<span class="ledger-cell ledger-last">last '+fmtDur(contactAgeSec(c2))+'</span>'+
     '<span class="ledger-cell ledger-tag'+(Boolean(c2.labeled)?' ledger-ok':'')+'">'+(Boolean(c2.labeled)?"LABELED":"--")+'</span>'+
    '</div></div>';}
  el.innerHTML=h;
@@ -4013,7 +4025,7 @@ function drawSigLab(refill){
  var m3=$("sigMeta");if(m3)m3.textContent=lb3+" · "+pts.length+" samples · "+rmin+".."+rmax+"dBm";
  if(typeof setCanvasFallback==="function")setCanvasFallback(cv,"Signal Lab: "+lb3+", "+pts.length+" samples, "+rmin+" to "+rmax+" dBm.");
 }
-setInterval(function(){if(!document.hidden&&VIEW==="pres")drawPresLedger();},60000);
+setInterval(function(){if(!document.hidden&&VIEW==="pres"){if(INS)loadPres();drawPresLedger();}},60000);
 function _actLogErr(status){
  var el=$("actLog");
  if(el&&!(el.textContent||"").replace(/\s+/g,"")){el.innerHTML='<div class="quiet">RECEIPTS TEMPORARILY UNAVAILABLE</div>';}
@@ -5482,7 +5494,7 @@ $("dwS").onclick=function(){if(!DW)return;
   if(DW&&DW.key===targetKey)setFieldError(inp,errEl,"Network error updating watch.",{focus:false});
  });};
 $("dwNB").onclick=function(){if(!DW)return;
- var targetKey=DW.key,inp=$("dwN"),errEl=$("dwNErr"),savedVal=inp?inp.value:"";
+ var targetKey=DW.key,inp=$("dwN"),errEl=$("dwNErr"),rawVal=inp?inp.value:"",savedVal=rawVal.trim();
  clearFieldError(inp,errEl);
  fetch("/api/action",{method:"POST",headers:{"Content-Type":"application/json"},
   body:JSON.stringify({action:"note_set",key:targetKey,txt:savedVal})})
@@ -5492,17 +5504,24 @@ $("dwNB").onclick=function(){if(!DW)return;
  .then(function(res){
   if(res.ok&&res.data&&res.data.ok){
    if(DW&&DW.key===targetKey){
-    if(!inp||inp.value===savedVal)DW_NOTE_DIRTY=false;
+    if(!inp||inp.value===rawVal||inp.value.trim()===savedVal){
+     if(inp&&inp.value!==savedVal)inp.value=savedVal;
+     DW_NOTE_DIRTY=false;
+    }
     clearFieldError(inp,errEl);
    }
    toast("note saved");
+   if(typeof fetchINS==="function")fetchINS();
   }else{
    var msg=(res.data&&res.data.err)?("Failed to save note: "+res.data.err):("Failed to save note (HTTP "+(res.status||"error")+").");
    if(DW&&DW.key===targetKey)setFieldError(inp,errEl,msg);
+   toast(msg);
   }
  })
  .catch(function(){
-  if(DW&&DW.key===targetKey)setFieldError(inp,errEl,"Network error saving note.");
+  var netMsg="Network error saving note.";
+  if(DW&&DW.key===targetKey)setFieldError(inp,errEl,netMsg);
+  toast(netMsg);
  });};
 var PCMD=[["GO HUB","hud"],["GO WI-FI","wifi"],["GO LTE","lte"],["GO ALERTS","alr"],["GO FORENSICS","fx"],["GO FIELD","field"],["GO PRESENCE","pres"],["GO GRAPH","graph"],["GO ACTIONS","act"],["SCENE PATROL","sp"],["SCENE HUNT","sh"],["SCENE SLEEP","ss"],["SHIFT REPORT","rep"],["TIME -60m","tm60"],["TIME -6h","tm360"],["GO LIVE","live"],["SOUND ON/OFF","snd"],["NIGHT MODE","night"]];
 function palList(q){var cons=normContacts(),out=[],i;
@@ -7435,7 +7454,7 @@ function loadPres(){if(!INS){fetchINS();}
  var now=Date.now()/1000,cs=INS?INS.contacts:{},keys=Object.keys(cs),i,j;
  var here=[],rows=[];
  for(i=0;i<keys.length;i++){var k=keys[i],d=cs[k];
-  if(d.last_ago<=120)here.push([k,d]);}
+  if(contactAgeSec(d)<=HERE_THRESHOLD_S)here.push([k,d]);}
  here.sort(function(a,b){
   var ar=a[1].close,br=b[1].close;
   var ac=(ar===null||typeof ar==="boolean"||(typeof ar==="string"&&!ar.trim()))?NaN:Number(ar);
@@ -7443,16 +7462,14 @@ function loadPres(){if(!INS){fetchINS();}
   ac=isFinite(ac)?ac:-Infinity;
   bc=isFinite(bc)?bc:-Infinity;
   if(bc!==ac)return bc-ac;
-  var al=Number(a[1].last_ago),bl=Number(b[1].last_ago);
-  al=isFinite(al)?al:Infinity;
-  bl=isFinite(bl)?bl:Infinity;
+  var al=contactAgeSec(a[1]),bl=contactAgeSec(b[1]);
   if(al!==bl)return al-bl;
   return a[0]<b[0]?-1:(a[0]>b[0]?1:0);
  });
  var hh="";for(i=0;i<here.length&&i<20;i++){
   hh+='<span class="chip hot" data-k="'+here[i][0]+'">'+esc(here[i][1].label)+' '+here[i][1].close+' dBm</span>';}
  $("presNow").innerHTML=hh||'<div class="quiet">NOBODY IN RANGE RIGHT NOW</div>';
- keys.sort(function(a,b){return cs[a].last_ago-cs[b].last_ago;});
+ keys.sort(function(a,b){var aa=contactAgeSec(cs[a]),ba=contactAgeSec(cs[b]);if(aa===ba)return 0;return aa<ba?-1:1;});
  A11Y.renderPresLegend();
  var rh="";
  for(i=0;i<keys.length&&i<36;i++){var k2=keys[i],d2=cs[k2],hrs=(d2&&Array.isArray(d2.hours)&&d2.hours.length===24)?d2.hours:null;
@@ -7478,9 +7495,9 @@ function loadPres(){if(!INS){fetchINS();}
     var disp=n>99?"99+":String(n);
     cells+='<i class="ph-hit'+hiCls+'" title="'+esc(tip)+'" aria-label="'+esc(tip)+'" style="background:rgba(45,204,211,'+alpha.toFixed(2)+')"><b class="ph-bar" style="height:'+barPct+'%"></b><span class="ph-n">'+disp+'</span></i>';
    }}
-  var tr=trMark(k2),lbl2=d2.label||k2.slice(2,16);
+  var tr=trMark(k2),lbl2=d2.label||k2.slice(2,16),age2=contactAgeSec(d2);
   rh+='<div class="prow" data-k="'+esc(k2)+'"><div class="pl" title="'+esc(lbl2)+'">'+esc(lbl2)+'</div>'+
-   '<div class="ph">'+cells+'</div><div class="pt">'+(d2.last_ago<90?"HERE":d2.last_ago+"s")+' '+tr+'</div>'+
+   '<div class="ph">'+cells+'</div><div class="pt">'+(age2<=HERE_THRESHOLD_S?"HERE":fmtDur(age2))+' '+tr+'</div>'+
    '<div class="pw">'+d2.dwell_h+'h · '+d2.slope+' dB/h</div></div>';}
  $("presGrid").innerHTML=rh;
  $("presCount").textContent=here.length+" here now · 24h rhythm →";
