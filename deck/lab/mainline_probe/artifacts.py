@@ -55,6 +55,19 @@ def _strip_dts_comments(text: str) -> str:
     return _LINE_COMMENT_RE.sub("", without_block)
 
 
+def _has_valid_gpio_pin_specifier(entry: Dict[str, Any]) -> bool:
+    for key in ("placeholder", "specifier", "pin_specifier", "gpio", "value"):
+        val = entry.get(key)
+        if isinstance(val, str) and val.strip():
+            return True
+    pin = entry.get("pin")
+    if isinstance(pin, str) and pin.strip():
+        return True
+    if isinstance(pin, int) and not isinstance(pin, bool) and pin >= 0:
+        return True
+    return False
+
+
 def validate_dts_draft(
     dts_path: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
@@ -221,6 +234,17 @@ def validate_panel_manifest(
             errors.append("physical.verified must be a boolean")
         else:
             physical_verified = raw_physical_verified
+        if physical_verified:
+            for dim_key in ("width_mm", "height_mm"):
+                dim_val = physical.get(dim_key)
+                if (
+                    not isinstance(dim_val, int)
+                    or isinstance(dim_val, bool)
+                    or dim_val <= 0
+                ):
+                    errors.append(
+                        f"Verified physical.{dim_key} must be a positive integer"
+                    )
     elif "physical" in data:
         errors.append("physical section must be a JSON object")
 
@@ -232,6 +256,22 @@ def validate_panel_manifest(
             errors.append("dsi.verified must be a boolean")
         else:
             dsi_verified = raw_dsi_verified
+        if dsi_verified:
+            lanes = dsi.get("lanes")
+            if not isinstance(lanes, int) or isinstance(lanes, bool) or lanes <= 0:
+                errors.append("Verified dsi.lanes must be a positive integer")
+            dsi_format = dsi.get("format")
+            if not isinstance(dsi_format, str) or not dsi_format.strip():
+                errors.append("Verified dsi.format must be a non-empty string")
+            mode_flags = dsi.get("mode_flags")
+            if not isinstance(mode_flags, list) or len(mode_flags) == 0:
+                errors.append("Verified dsi.mode_flags must be a non-empty list")
+            elif any(
+                not isinstance(flag, str) or not flag.strip() for flag in mode_flags
+            ):
+                errors.append(
+                    "Verified dsi.mode_flags entries must be non-empty strings"
+                )
     elif "dsi" in data:
         errors.append("dsi section must be a JSON object")
 
@@ -288,11 +328,28 @@ def validate_panel_manifest(
                     regulators_flags.append(False)
                 else:
                     regulators_flags.append(raw_reg_verified)
+                    if raw_reg_verified:
+                        reg_name = entry.get("name")
+                        if not isinstance(reg_name, str) or not reg_name.strip():
+                            errors.append(
+                                f"Verified regulators[{idx}].name must be a non-empty string"
+                            )
+                        has_supply = any(
+                            isinstance(entry.get(key), str)
+                            and bool(entry[key].strip())
+                            for key in ("supply", "supply_hint")
+                        )
+                        if not has_supply:
+                            errors.append(
+                                f"Verified regulators[{idx}] must define a non-empty "
+                                "'supply' or 'supply_hint' string"
+                            )
     elif "regulators" in data:
         errors.append("regulators section must be a non-empty list")
 
     gpios = data.get("gpios")
     gpios_flags: List[bool] = []
+    verified_gpios_with_pin = 0
     if isinstance(gpios, dict):
         if len(gpios) == 0:
             errors.append("gpios must be a non-empty JSON object")
@@ -308,6 +365,27 @@ def validate_panel_manifest(
                     gpios_flags.append(False)
                 else:
                     gpios_flags.append(raw_gpio_verified)
+                    if raw_gpio_verified:
+                        gpio_prop = entry.get("property")
+                        if not isinstance(gpio_prop, str) or not gpio_prop.strip():
+                            errors.append(
+                                f"Verified gpios.{gpio_name}.property must be a non-empty string"
+                            )
+                        placeholder = entry.get("placeholder")
+                        if placeholder is not None and (
+                            not isinstance(placeholder, str) or not placeholder.strip()
+                        ):
+                            errors.append(
+                                f"Verified gpios.{gpio_name}.placeholder must be a "
+                                "non-empty string or null"
+                            )
+                        if _has_valid_gpio_pin_specifier(entry):
+                            verified_gpios_with_pin += 1
+            if any(gpios_flags) and verified_gpios_with_pin == 0:
+                errors.append(
+                    "Verified gpios must include at least one entry with a "
+                    "non-empty 'placeholder' or pin specifier"
+                )
     elif "gpios" in data:
         errors.append("gpios section must be a non-empty JSON object")
 
