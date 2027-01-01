@@ -17,6 +17,10 @@ Isolated Python 3 standard-library R&D spike for tuning field battery endurance,
    - Applies 40%–80% charge hysteresis using only PMIC attributes confirmed writable by Stage 1 (`charging_enabled`, `input_suspend`, or `constant_charge_current_max`).
    - Atomically updates `/var/log/sentinel/guard.state` in the whitespace-delimited format expected by `deck/deck_server.py:L343` (`<state_token> <capacity> <unix_ts>`).
    - Enters `STANDBY` with a clear diagnostic if no writable PMIC attribute exists, and restores original PMIC charging control on `SIGINT`/`SIGTERM` or daemon exit.
+4. **Shared Budget Evaluator (`budgets.py`)**:
+   - Evaluates Stage 1 benchmarks, Stage 2 profile sessions, and saved offline JSONL logs against a versioned JSON budget (`schema_version: 1`) supporting `max_mean_mw`, `max_peak_mw`, `max_mean_temp_c`, `max_peak_temp_c`, `min_voltage_now`, `min_samples`, `min_valid_mw_samples`, `min_valid_temp_samples`, `min_valid_voltage_samples`, `max_mean_delta_mw`, and `max_mean_delta_max_temp_c`.
+   - Emits a structured `budget_verdict` payload with explicit `PASS` (exit `0`), `FAIL` (exit `1`), and `INSUFFICIENT_DATA` (exit `3`) verdicts (exit `2` reserved for invalid CLI or budget arguments).
+   - Preserves ZERO-MOCK: missing or unreadable telemetry is never defaulted to `0` and triggers `INSUFFICIENT_DATA`.
 
 ## Guardrails
 
@@ -49,6 +53,18 @@ DECK_LAB_POWER_PROFILE=1 python3 /root/deck/lab/power_profile/profiles.py \
 # 3. Versioned 40%-80% tethered kiosk battery guard
 DECK_LAB_POWER_PROFILE=1 python3 /root/deck/lab/power_profile/battery_guard.py \
   --low-pct 40 --high-pct 80 --interval 30
+
+# 4. Inline budget gating on Stage 1 / Stage 2 runs (exit: 0=PASS, 1=FAIL, 2=INVALID, 3=INSUFFICIENT_DATA)
+DECK_LAB_POWER_PROFILE=1 python3 /root/deck/lab/power_profile/probe.py \
+  --benchmark-seconds 300 --interval 5 --budget /path/to/budget.json
+DECK_LAB_POWER_PROFILE=1 python3 /root/deck/lab/power_profile/profiles.py \
+  --profile recon_low_heat --deadman-seconds 600 --interval 5 --budget /path/to/budget.json
+
+# 5. Offline soak log audit against Stage 1 and Stage 2 JSONL logs
+python3 /root/deck/lab/power_profile/budgets.py \
+  --budget /path/to/budget.json \
+  --stage1-log /data/local/lab/power_profile/baseline_benchmark.jsonl \
+  --stage2-log /data/local/lab/power_profile/profile_session.jsonl
 ```
 
 ## Graduation Criteria

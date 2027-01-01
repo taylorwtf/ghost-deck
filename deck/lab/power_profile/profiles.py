@@ -29,7 +29,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 if __package__ in (None, ""):
     sys.path.insert(
@@ -41,6 +41,7 @@ from deck.lab.power_profile import (
     DEFAULT_DEADMAN_SECONDS,
     DEFAULT_PROFILES_LOCK_NAME,
     ENV_OPT_IN,
+    EXIT_CODE_INVALID_ARGS,
     MODULE_NAME,
     PROFILES,
     STANDBY_LOCK_CONTENTION,
@@ -51,6 +52,13 @@ from deck.lab.power_profile import (
     STATUS_OK,
     STATUS_STANDBY,
     lab_runtime_dir,
+)
+from deck.lab.power_profile.budgets import (
+    BudgetValidationError,
+    evaluate_samples,
+    load_budget,
+    parse_voltage_now,
+    verdict_to_exit_code,
 )
 from deck.lab.power_profile.io_utils import (
     LockBusyError,
@@ -597,6 +605,7 @@ class PowerProfileSession:
         access_fn: Callable[[str, int], bool] = os.access,
         write_fn: Callable[[str, str], Tuple[bool, Optional[str]]] = safe_write_text,
         install_signals: bool = True,
+        budget: Optional[Union[str, os.PathLike[str], Mapping[str, Any]]] = None,
     ) -> None:
         if profile not in PROFILES:
             raise ValueError(f"Unsupported profile {profile!r}; expected one of {PROFILES}")
@@ -606,6 +615,7 @@ class PowerProfileSession:
         validated_interval = validate_finite_seconds(
             interval_seconds, "interval_seconds"
         )
+        validated_budget = load_budget(budget) if budget is not None else None
 
         resolved_out_dir = (
             out_dir if out_dir is not None else str(lab_runtime_dir(MODULE_NAME, env=env))
@@ -635,6 +645,7 @@ class PowerProfileSession:
         self.access_fn = access_fn
         self.write_fn = write_fn
         self.install_signals = install_signals
+        self.budget = validated_budget
 
         self._restore_lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -918,6 +929,7 @@ class PowerProfileSession:
             sample_count = 0
             mw_deltas: List[float] = []
             temp_deltas: List[float] = []
+            collected_samples: List[Dict[str, Any]] = []
 
             while not self._stop_event.is_set():
                 snap = sample_telemetry(sys_root=self.sys_root)
@@ -925,26 +937,33 @@ class PowerProfileSession:
                 delta_temp = _compute_delta(
                     snap["max_temp_c"], baseline_telemetry["max_temp_c"]
                 )
+                bat = snap.get("battery")
+                voltage_now = (
+                    parse_voltage_now(bat.get("voltage_now"))
+                    if isinstance(bat, Mapping)
+                    else None
+                )
                 if delta_mw is not None:
                     mw_deltas.append(delta_mw)
                 if delta_temp is not None:
                     temp_deltas.append(delta_temp)
+                sample_record = {
+                    "event": "profile_sample",
+                    "profile": self.profile,
+                    "sample_index": sample_count,
+                    "mW": snap["mW"],
+                    "delta_mW": delta_mw,
+                    "max_temp_c": snap["max_temp_c"],
+                    "delta_max_temp_c": delta_temp,
+                    "voltage_now": voltage_now,
+                    "cpu_governors": snap["cpu_governors"],
+                    "devfreq_governors": snap["devfreq_governors"],
+                    "utc": snap["utc"],
+                }
+                if self.budget is not None:
+                    collected_samples.append(sample_record)
                 try:
-                    append_jsonl(
-                        self.log_path,
-                        {
-                            "event": "profile_sample",
-                            "profile": self.profile,
-                            "sample_index": sample_count,
-                            "mW": snap["mW"],
-                            "delta_mW": delta_mw,
-                            "max_temp_c": snap["max_temp_c"],
-                            "delta_max_temp_c": delta_temp,
-                            "cpu_governors": snap["cpu_governors"],
-                            "devfreq_governors": snap["devfreq_governors"],
-                            "utc": snap["utc"],
-                        },
-                    )
+                    append_jsonl(self.log_path, sample_record)
                 except OSError:
                     pass
                 sample_count += 1
@@ -958,7 +977,7 @@ class PowerProfileSession:
                 self._stop_event.wait(timeout=min(self.interval_seconds, remaining))
 
             restore_res = self.restore_baseline(trigger=self._exit_reason)
-            return {
+            result: Dict[str, Any] = {
                 "stage": "stage2_profile",
                 "profile": self.profile,
                 "status": STATUS_OK,
@@ -982,6 +1001,11 @@ class PowerProfileSession:
                 ),
                 "restore": restore_res,
             }
+            if self.budget is not None:
+                result["budget_verdict"] = evaluate_samples(
+                    collected_samples, self.budget
+                )
+            return result
         finally:
             if self._deadman_timer is not None:
                 self._deadman_timer.cancel()
@@ -1206,12 +1230,32 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help=f"Session JSONL log path (default: {default_log_path}).",
     )
+    parser.add_argument(
+        "--budget",
+        default=None,
+        help="Optional path to versioned JSON budget file for inline pass/fail gating.",
+    )
     return parser
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = _build_parser().parse_args(argv)
     if args.restore:
+        if args.budget is not None:
+            print(
+                json.dumps(
+                    {
+                        "stage": "stage2_profile",
+                        "mode": "restore",
+                        "status": STATUS_STANDBY,
+                        "reason": "invalid_budget_argument",
+                        "message": "--budget cannot be combined with --restore.",
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+            return EXIT_CODE_INVALID_ARGS
         result = restore_saved_baseline(
             sys_root=args.sys_root,
             proc_root=args.proc_root,
@@ -1239,7 +1283,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 sort_keys=True,
             )
         )
-        return 2
+        return EXIT_CODE_INVALID_ARGS
     try:
         validate_finite_seconds(args.interval, "--interval")
         if args.duration_seconds is not None:
@@ -1257,7 +1301,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 sort_keys=True,
             )
         )
-        return 2
+        return EXIT_CODE_INVALID_ARGS
+
+    loaded_budget: Optional[Dict[str, Any]] = None
+    if args.budget is not None:
+        try:
+            loaded_budget = load_budget(args.budget)
+        except BudgetValidationError as exc:
+            print(
+                json.dumps(
+                    {
+                        "stage": "stage2_profile",
+                        "status": STATUS_STANDBY,
+                        "reason": "invalid_budget",
+                        "budget_path": args.budget,
+                        "message": str(exc),
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+            return EXIT_CODE_INVALID_ARGS
+
     session = PowerProfileSession(
         profile=args.profile,
         deadman_seconds=args.deadman_seconds,
@@ -1268,9 +1333,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         lock_path=args.lock_path,
         snapshot_path=args.snapshot_path,
         log_path=args.log_path,
+        budget=loaded_budget,
     )
     result = session.run(duration_seconds=args.duration_seconds)
     print(json.dumps(result, indent=2, sort_keys=True))
+    if "budget_verdict" in result:
+        return verdict_to_exit_code(result["budget_verdict"]["verdict"])
     return 0
 
 
