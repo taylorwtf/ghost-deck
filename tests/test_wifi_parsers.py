@@ -1894,12 +1894,15 @@ class TestFreqToChanAndMultiBandChannels(unittest.TestCase):
             res = deck_server.fleet_ingest(payload, now=now_ts)
 
         self.assertTrue(res["ok"])
-        conn = sqlite3.connect(fleet_db_path)
+        self.assertFalse(os.path.exists(fleet_db_path))
+        shard_path = deck_server.FLEET_SHARDS.shard_path(
+            "scout-6e", rfdb_path=fleet_db_path
+        )
+        conn = sqlite3.connect(shard_path)
         try:
             rows = dict(
                 conn.execute(
-                    "SELECT bssid, chan FROM wifi WHERE node_id=?",
-                    ("scout-6e",),
+                    "SELECT bssid, chan FROM wifi",
                 ).fetchall()
             )
         finally:
